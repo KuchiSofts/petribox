@@ -10,6 +10,7 @@
 use petribox_core::config::MAX_CPU_NAME;
 use petribox_core::engine::GuestFacts;
 use petribox_core::{Error, Result};
+use petribox_proto::{Frame, GuestMsg, MAGIC_LINE, decode, take_frame};
 use std::io::{self, Read};
 use std::thread::sleep;
 use std::time::Duration;
@@ -60,6 +61,10 @@ pub fn parse_idle(line: &str) -> Option<u64> {
 pub struct GuestPort<S: Read> {
     stream: S,
     buffer: Vec<u8>,
+    /// Set once the agent's magic line has arrived; from then on the port
+    /// carries frames, not lines.
+    framed: bool,
+    agent: Option<u32>,
 }
 
 impl<S: Read> GuestPort<S> {
@@ -67,6 +72,8 @@ impl<S: Read> GuestPort<S> {
         GuestPort {
             stream,
             buffer: Vec::new(),
+            framed: false,
+            agent: None,
         }
     }
 
@@ -82,6 +89,16 @@ impl<S: Read> GuestPort<S> {
         if let Some(line) = self.take_line() {
             return Ok(Some(line));
         }
+        self.read_once()?;
+        let line = self.take_line();
+        if line.is_none() && self.buffer.len() > MAX_LINE {
+            self.buffer.clear();
+        }
+        Ok(line)
+    }
+
+    /// Reads what the stream has, at most once.
+    fn read_once(&mut self) -> Result<()> {
         let mut chunk = [0u8; READ_CHUNK];
         match self.stream.read(&mut chunk) {
             Ok(0) => sleep(CLOSED_PORT_WAIT),
@@ -94,21 +111,63 @@ impl<S: Read> GuestPort<S> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(Error::io("reading from the guest", e)),
         }
-        let line = self.take_line();
-        if line.is_none() && self.buffer.len() > MAX_LINE {
-            self.buffer.clear();
-        }
-        Ok(line)
+        Ok(())
     }
 
-    /// The guest's ready report, if it is among the lines that have arrived.
+    /// The agent's protocol version, once its hello has arrived.
+    pub fn agent_version(&self) -> Option<u32> {
+        self.agent
+    }
+
+    /// The guest's ready report, if it has arrived: a `READY` line from an
+    /// image without the agent, or the agent's `Hello`. Reads from the
+    /// stream at most once.
     pub fn poll_ready(&mut self) -> Result<Option<GuestFacts>> {
-        while let Some(line) = self.next_line()? {
-            if let Some(facts) = parse_ready(&line) {
-                return Ok(Some(facts));
+        let mut read = false;
+        loop {
+            if !self.framed {
+                let line = match self.take_line() {
+                    Some(line) => line,
+                    None if read => return Ok(None),
+                    None => match self.next_line()? {
+                        Some(line) => {
+                            read = true;
+                            line
+                        }
+                        None => return Ok(None),
+                    },
+                };
+                if line == MAGIC_LINE {
+                    self.framed = true;
+                } else if let Some(facts) = parse_ready(&line) {
+                    return Ok(Some(facts));
+                }
+                continue;
+            }
+            let bad = |e: String| Error::Engine(format!("the guest agent sent {e}"));
+            match take_frame(&mut self.buffer).map_err(|e| bad(e.to_string()))? {
+                Some(Frame::Msg(bytes)) => {
+                    if let GuestMsg::Hello { version, facts } =
+                        decode::<GuestMsg>(&bytes).map_err(|e| bad(e.to_string()))?
+                    {
+                        self.agent = Some(version);
+                        return Ok(Some(GuestFacts {
+                            cpus: facts.cpus,
+                            mem_total_kb: facts.mem_kb,
+                            mem_used_kb: facts.used_kb,
+                            nics: facts.nics,
+                            cpu_name: plain_ascii(&facts.cpu_name, MAX_CPU_NAME),
+                        }));
+                    }
+                }
+                Some(Frame::Chunk(_)) => {}
+                None if read => return Ok(None),
+                None => {
+                    self.read_once()?;
+                    read = true;
+                }
             }
         }
-        Ok(None)
     }
 
     #[cfg(test)]
@@ -123,6 +182,89 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::ErrorKind;
     use std::time::Instant;
+
+    fn hello_bytes(cpu_name: &str) -> Vec<u8> {
+        use petribox_proto::{AgentFacts, Frame, GuestMsg, encode, write_frame};
+        let hello = GuestMsg::Hello {
+            version: 1,
+            facts: AgentFacts {
+                cpus: 4,
+                mem_kb: 4005432,
+                used_kb: 612344,
+                nics: 1,
+                cpu_name: cpu_name.into(),
+            },
+        };
+        let mut bytes = b"PETRIBOX-AGENT 1\n".to_vec();
+        write_frame(&mut bytes, &Frame::Msg(encode(&hello))).unwrap();
+        bytes
+    }
+
+    fn ready_from(bytes: Vec<u8>) -> (Option<GuestFacts>, Option<u32>) {
+        let mut port = GuestPort::new(Chunked(bytes.chunks(7).map(<[u8]>::to_vec).collect()));
+        for _ in 0..200 {
+            if let Some(facts) = port.poll_ready().unwrap() {
+                return (Some(facts), port.agent_version());
+            }
+        }
+        (None, port.agent_version())
+    }
+
+    /// Hands out its chunks one read at a time, then reports a timeout.
+    struct Chunked(VecDeque<Vec<u8>>);
+    impl Read for Chunked {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                Some(chunk) => {
+                    buf[..chunk.len()].copy_from_slice(&chunk);
+                    Ok(chunk.len())
+                }
+                None => Err(io::Error::new(ErrorKind::TimedOut, "nothing yet")),
+            }
+        }
+    }
+
+    #[test]
+    fn a_hello_frame_gives_the_same_facts_as_a_ready_line() {
+        let name = "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz";
+        let line = format!("READY cpus=4 mem_kb=4005432 used_kb=612344 nics=1 cpu={name}\n");
+        let (from_line, no_agent) = ready_from(line.into_bytes());
+        let (from_hello, agent) = ready_from(hello_bytes(name));
+        assert_eq!(from_hello, from_line);
+        assert!(from_hello.is_some());
+        assert_eq!((no_agent, agent), (None, Some(1)));
+    }
+
+    #[test]
+    fn a_step_one_ready_line_still_works() {
+        let bytes = b"booting\nREADY cpus=2 mem_kb=10 used_kb=5 nics=0 cpu=X\n".to_vec();
+        let (facts, agent) = ready_from(bytes);
+        assert_eq!(facts.unwrap().cpus, 2);
+        assert_eq!(agent, None);
+    }
+
+    #[test]
+    fn a_hello_with_a_dirty_cpu_name_is_cleaned() {
+        let (facts, _) = ready_from(hello_bytes("Evil\x1b]52;c;aGk=\x07 CPU\u{202e}"));
+        assert_eq!(facts.unwrap().cpu_name, "Evil]52;c;aGk= CPU");
+        let (facts, _) = ready_from(hello_bytes(&"x".repeat(500)));
+        assert_eq!(facts.unwrap().cpu_name.len(), MAX_CPU_NAME);
+    }
+
+    #[test]
+    fn a_broken_frame_after_the_magic_line_is_an_error() {
+        let mut bytes = b"PETRIBOX-AGENT 1\n".to_vec();
+        bytes.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        let mut port = GuestPort::new(Chunked(VecDeque::from([bytes])));
+        let mut outcome = Ok(None);
+        for _ in 0..5 {
+            outcome = port.poll_ready();
+            if outcome.is_err() {
+                break;
+            }
+        }
+        assert!(outcome.is_err());
+    }
 
     /// Any program in the guest can write to the port. `petri run` prints the
     /// CPU name in the host's terminal, where escape codes could set the

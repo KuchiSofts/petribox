@@ -84,6 +84,9 @@ pub struct Status {
     /// Milliseconds from the start of `petri run` to the guest's report.
     pub start_ms: Option<u64>,
     pub facts: Option<GuestFacts>,
+    /// The guest agent's protocol version, once it has said hello.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<u32>,
     pub uptime_s: u64,
 }
 
@@ -269,6 +272,7 @@ mod tests {
                 nics: 1,
                 cpu_name: "x".into(),
             }),
+            agent: None,
             uptime_s: 12,
         }
     }

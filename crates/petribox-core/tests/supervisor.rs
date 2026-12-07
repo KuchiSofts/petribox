@@ -28,6 +28,7 @@ struct FakeEngine {
     exit_after: Option<Duration>,
     fail_launch: bool,
     fail_overlay: bool,
+    agent: Option<u32>,
     fail_screenshot: bool,
     shutdown_takes: Duration,
     shutdowns: Arc<Mutex<Vec<ShutdownMode>>>,
@@ -135,6 +136,10 @@ impl Vm for FakeVm {
             return Ok(Some(facts()));
         }
         Ok(None)
+    }
+
+    fn agent_version(&self) -> Option<u32> {
+        self.reported.then_some(self.engine.agent).flatten()
     }
 
     fn try_wait_exit(&mut self) -> Result<Option<i32>> {
@@ -292,6 +297,26 @@ fn throwaway_run_leaves_nothing() {
         !paths.sandboxes().exists(),
         "a throwaway sandbox keeps nothing"
     );
+}
+
+#[test]
+fn the_agent_version_reaches_the_status() {
+    let paths = setup();
+    let eng = FakeEngine {
+        agent: Some(1),
+        ..FakeEngine::ready_then_exit(50, 300)
+    };
+    let mut ready_agent = None;
+    supervise(job(&paths, &eng, spec()), &mut |s| {
+        if s.state == State::Ready {
+            ready_agent = s.agent;
+        }
+    })
+    .unwrap();
+    assert_eq!(ready_agent, Some(1));
+    let old = FakeEngine::ready_then_exit(50, 300);
+    let last = supervise(job(&paths, &old, spec()), &mut |_| {}).unwrap();
+    assert_eq!(last.agent, None, "an image without the agent reports none");
 }
 
 #[test]

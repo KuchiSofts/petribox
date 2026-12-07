@@ -200,6 +200,7 @@ fn run_sandbox(
         headless: job.spec.headless,
         start_ms: None,
         facts: None,
+        agent: None,
         uptime_s: 0,
     };
     let mut session = Session {
@@ -221,6 +222,7 @@ fn run_sandbox(
                     let since_start = job.started.elapsed().as_millis();
                     session.status.start_ms = Some(since_start.try_into().unwrap_or(u64::MAX));
                     session.status.facts = Some(facts);
+                    session.status.agent = vm.agent_version();
                     session.enter(State::Ready);
                 }
                 Ok(None) => {}

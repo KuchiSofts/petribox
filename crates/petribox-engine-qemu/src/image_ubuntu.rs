@@ -2,7 +2,7 @@
 //! desktop, a terminal and a file manager, set up to log in by itself.
 
 use crate::args::{Firmware, Tuning};
-use crate::locate::QemuInstall;
+use crate::locate::{AGENT_FILE, QemuInstall, agent_binary};
 use crate::ready::parse_idle;
 use crate::seed::{copy_from_volume, write_export_disk, write_seed};
 use crate::vm::{BootExtras, QemuEngine, QemuVm, SERIAL_LOG, qemu_img};
@@ -303,6 +303,8 @@ pub fn build_ubuntu(
     fs::create_dir_all(&dir).map_err(|e| Error::io("creating the image folder", e))?;
     let _lock = lock_sandbox(&dir, BUILD_LOCK)?;
     check_not_built(paths, OS)?;
+    // Found before the long download, so a missing agent fails at once.
+    let agent = fs::read(agent_binary()?).map_err(|e| Error::io("reading the guest agent", e))?;
 
     let source_url = format!("{UBUNTU_BASE_URL}/{UBUNTU_FILE}");
     let sums = fetch_text(&format!("{UBUNTU_BASE_URL}/SHA256SUMS"))?;
@@ -331,7 +333,7 @@ pub fn build_ubuntu(
     let resize = ["resize", "-q"].map(OsStr::new);
     let resize = [&resize[..], &[disk.as_os_str(), OsStr::new(DISK_SIZE)]].concat();
     qemu_img(q, &resize, "qemu-img could not resize the disk")?;
-    write_seed(&seed, USER_DATA, META_DATA)?;
+    write_seed(&seed, USER_DATA, META_DATA, &[(AGENT_FILE, &agent)])?;
     write_export_disk(&export)?;
 
     let log = dir.join(LOG_FILE);
@@ -397,6 +399,7 @@ pub fn build_ubuntu(
         kernel: Some(KERNEL_FILE.to_string()),
         initrd: Some(INITRD_FILE.to_string()),
         root: Some(ROOT.to_string()),
+        agent: Some(petribox_proto::VERSION),
     };
     if boot_files(paths, &manifest).is_none() {
         let _ = fs::remove_file(&golden);
@@ -601,6 +604,36 @@ mod tests {
     /// The second removal list takes server tools a desktop test machine
     /// does not need. apt may pull more packages along with them, so the
     /// list runs only when a dry run shows nothing the system needs goes too.
+    #[test]
+    fn user_data_installs_the_agent_from_the_seed() {
+        let y: serde_yaml::Value = serde_yaml::from_str(USER_DATA).unwrap();
+        let steps = serde_yaml::to_string(&y["runcmd"]).unwrap();
+        let install = steps
+            .lines()
+            .find(|l| l.contains("petribox-agent"))
+            .expect("a step installs the agent");
+        assert!(install.contains("mount -o ro LABEL=CIDATA"), "{install}");
+        assert!(install.contains("install -m 0755"), "{install}");
+        assert!(
+            install.contains("/usr/local/bin/petribox-agent"),
+            "{install}"
+        );
+        assert!(install.contains("umount"), "{install}");
+    }
+
+    #[test]
+    fn the_ready_script_hands_over_to_the_agent() {
+        let script = ready_script();
+        let last = script.lines().rev().find(|l| !l.trim().is_empty()).unwrap();
+        assert_eq!(last.trim(), "exec /usr/local/bin/petribox-agent");
+        let idle = script
+            .find("IDLE used_kb")
+            .expect("the build still measures memory");
+        assert!(idle < script.find("exec /usr/local/bin/petribox-agent").unwrap());
+        // The build path ends before the agent starts.
+        assert!(script.contains("exit 0"));
+    }
+
     #[test]
     fn the_second_removal_runs_only_after_a_dry_run_passes() {
         let y: serde_yaml::Value = serde_yaml::from_str(USER_DATA).unwrap();

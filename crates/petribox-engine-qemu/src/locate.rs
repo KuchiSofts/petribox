@@ -232,8 +232,65 @@ pub fn install_pinned(
     }
 }
 
+/// The guest agent's file name. It is a Linux program, so it has no
+/// extension.
+pub const AGENT_FILE: &str = "petribox-agent";
+
+/// Where the guest agent is: next to `petri.exe` in a release, or where
+/// `cargo xtask agent` puts it during development.
+pub fn agent_binary() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| Error::io("finding petri.exe", e))?;
+    agent_binary_near(&exe)
+}
+
+pub fn agent_binary_near(exe: &Path) -> Result<PathBuf> {
+    let beside = exe.with_file_name(AGENT_FILE);
+    // A development build sits in target/<profile>/petri.exe.
+    let dev = exe.parent().and_then(Path::parent).map(|target| {
+        target
+            .join("x86_64-unknown-linux-musl")
+            .join("release")
+            .join(AGENT_FILE)
+    });
+    [Some(beside), dev]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            Error::Engine(format!(
+                "{AGENT_FILE} is missing next to petri.exe; run `cargo xtask agent`"
+            ))
+        })
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_agent_next_to_the_program_comes_first() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("target").join("debug").join("petri.exe");
+        let dev = d.path().join("target/x86_64-unknown-linux-musl/release");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join(AGENT_FILE), b"dev").unwrap();
+        assert_eq!(agent_binary_near(&exe).unwrap(), dev.join(AGENT_FILE));
+        fs::write(exe.with_file_name(AGENT_FILE), b"release").unwrap();
+        assert_eq!(
+            agent_binary_near(&exe).unwrap(),
+            exe.with_file_name(AGENT_FILE)
+        );
+    }
+
+    #[test]
+    fn a_missing_agent_says_how_to_build_it() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("petri.exe");
+        let error = agent_binary_near(&exe).unwrap_err().to_string();
+        assert!(error.contains("cargo xtask agent"), "{error}");
+        assert!(!error.contains(&d.path().display().to_string()), "{error}");
+    }
+
     use super::*;
     use petribox_core::Error;
     use petribox_core::paths::DataPaths;

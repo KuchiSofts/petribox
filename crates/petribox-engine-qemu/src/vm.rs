@@ -290,6 +290,10 @@ impl Vm for QemuVm {
         self.port.poll_ready()
     }
 
+    fn agent_version(&self) -> Option<u32> {
+        self.port.agent_version()
+    }
+
     fn try_wait_exit(&mut self) -> Result<Option<i32>> {
         let status = self
             .child

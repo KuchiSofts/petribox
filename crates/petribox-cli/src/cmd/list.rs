@@ -77,6 +77,7 @@ mod tests {
             headless: false,
             start_ms: None,
             facts: None,
+            agent: None,
             uptime_s,
         }
     }

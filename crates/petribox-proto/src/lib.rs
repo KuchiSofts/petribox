@@ -8,7 +8,7 @@ pub mod frame;
 pub mod msg;
 pub mod path;
 
-pub use frame::{Frame, FrameReader, ProtoError, write_frame};
+pub use frame::{Frame, FrameReader, ProtoError, take_frame, write_frame};
 pub use msg::{AgentFacts, ErrorCode, GuestMsg, GuestStats, HostMsg, decode, encode};
 pub use path::{PathError, check_relative, unique_name};
 

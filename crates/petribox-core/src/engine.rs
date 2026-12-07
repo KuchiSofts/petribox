@@ -60,6 +60,12 @@ pub trait Vm: Send {
     /// The guest's report once it has sent one. Returns within about 100 ms.
     fn poll_ready(&mut self) -> Result<Option<GuestFacts>>;
 
+    /// The guest agent's protocol version, once it has said hello. Images
+    /// built before the agent existed have none.
+    fn agent_version(&self) -> Option<u32> {
+        None
+    }
+
     /// The engine's exit code if it has ended.
     fn try_wait_exit(&mut self) -> Result<Option<i32>>;
 

@@ -39,18 +39,23 @@ write_files:
       # The session starts this script about a second before the desktop is
       # drawn. Wait until the picture of the desktop exists.
       sudo -n sh -c 'n=0; until grep -qs "allocated by = gnome-shell" /sys/kernel/debug/dri/*/framebuffer || [ $n -ge 200 ]; do sleep 0.05; n=$((n+1)); done'
-      used() { awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print t-a}' /proc/meminfo; }
-      total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
-      nics=$(ls /sys/class/net | grep -vc '^lo$')
-      cpu=$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)
-      printf 'READY cpus=%s mem_kb=%s used_kb=%s nics=%s cpu=%s\n' "$(nproc)" "$total" "$(used)" "$nics" "$cpu" > "$port"
+      # While the image is built, report the desktop and its settled memory
+      # with plain lines, then shut down for sealing.
       if [ -e /etc/petri/seal-pending ]; then
+        used() { awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print t-a}' /proc/meminfo; }
+        total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+        nics=$(ls /sys/class/net | grep -vc '^lo$')
+        cpu=$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)
+        printf 'READY cpus=%s mem_kb=%s used_kb=%s nics=%s cpu=%s\n' "$(nproc)" "$total" "$(used)" "$nics" "$cpu" > "$port"
         sleep 45
         printf 'IDLE used_kb=%s\n' "$(used)" > "$port"
         sudo rm -f /etc/petri/seal-pending
         sudo fstrim -av
         sudo systemctl poweroff
+        exit 0
       fi
+      # In a sandbox the agent says hello and then serves the host.
+      exec /usr/local/bin/petribox-agent
   - path: /etc/xdg/autostart/petribox-ready.desktop
     content: |
       [Desktop Entry]
@@ -118,6 +123,8 @@ runcmd:
   - apt-get clean
   - rm -rf /var/lib/apt/lists/*
   - journalctl --vacuum-size=1M
+  # Install the guest agent, which the host put on the settings disk.
+  - mkdir -p /run/petribox-seed && mount -o ro LABEL=CIDATA /run/petribox-seed && install -m 0755 /run/petribox-seed/petribox-agent /usr/local/bin/petribox-agent; umount /run/petribox-seed
   # Hand the kernel and its ramdisk to the host, which starts them directly.
   - |
     mkdir -p /run/petribox-export

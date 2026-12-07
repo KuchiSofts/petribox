@@ -44,6 +44,10 @@ pub struct ImageManifest {
     /// How the kernel finds the root file system, such as `LABEL=cloudimg-rootfs`.
     #[serde(default)]
     pub root: Option<String>,
+    /// The guest agent's protocol version in the image. Images built before
+    /// the agent existed have none.
+    #[serde(default)]
+    pub agent: Option<u32>,
 }
 
 /// The files for starting an image's kernel directly.
@@ -363,6 +367,7 @@ mod tests {
             kernel: None,
             initrd: None,
             root: None,
+            agent: None,
         }
     }
 

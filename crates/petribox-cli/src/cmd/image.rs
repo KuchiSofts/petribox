@@ -268,6 +268,7 @@ mod tests {
             kernel: None,
             initrd: None,
             root: None,
+            agent: None,
         }
     }
 

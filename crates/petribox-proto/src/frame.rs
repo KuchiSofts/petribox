@@ -101,6 +101,33 @@ impl<R: Read> FrameReader<R> {
     }
 }
 
+/// Takes one whole frame off the front of `buf`, if one is there. For
+/// readers that collect bytes themselves, such as a port with a read
+/// timeout.
+pub fn take_frame(buf: &mut Vec<u8>) -> Result<Option<Frame>, ProtoError> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if len > MAX_FRAME {
+        return Err(ProtoError::TooLong(len));
+    }
+    if len == 0 {
+        return Err(ProtoError::Empty);
+    }
+    if buf.len() < 4 + len {
+        return Ok(None);
+    }
+    let kind = buf[4];
+    let payload = buf[5..4 + len].to_vec();
+    buf.drain(..4 + len);
+    match kind {
+        KIND_MSG => Ok(Some(Frame::Msg(payload))),
+        KIND_CHUNK => Ok(Some(Frame::Chunk(payload))),
+        other => Err(ProtoError::UnknownKind(other)),
+    }
+}
+
 /// Reads until `buf` is full or the stream ends; returns the bytes read.
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<usize, ProtoError> {
     let mut filled = 0;
@@ -185,6 +212,26 @@ mod tests {
     }
 
     #[test]
+    fn take_frame_waits_for_a_whole_frame() {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &Frame::Chunk(vec![5; 10])).unwrap();
+        write_frame(&mut bytes, &Frame::Msg(b"{}".to_vec())).unwrap();
+        let mut buf = Vec::new();
+        for (i, b) in bytes.iter().enumerate() {
+            buf.push(*b);
+            let got = take_frame(&mut buf).unwrap();
+            match i {
+                14 => assert_eq!(got, Some(Frame::Chunk(vec![5; 10]))),
+                21 => assert_eq!(got, Some(Frame::Msg(b"{}".to_vec()))),
+                _ => assert_eq!(got, None, "byte {i}"),
+            }
+        }
+        assert!(buf.is_empty());
+        let mut huge = ((MAX_FRAME + 1) as u32).to_be_bytes().to_vec();
+        assert!(matches!(take_frame(&mut huge), Err(ProtoError::TooLong(_))));
+    }
+
+    #[test]
     fn random_bytes_never_panic() {
         let mut rng = XorShift(0x5eed_1234_abcd_0001);
         for _ in 0..100_000 {
@@ -196,6 +243,8 @@ mod tests {
                 }
             }
             let _ = decode::<GuestMsg>(&bytes);
+            let mut buf = bytes.clone();
+            while let Ok(Some(_)) = take_frame(&mut buf) {}
         }
     }
 }
