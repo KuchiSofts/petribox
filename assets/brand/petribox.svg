@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Petribox</title>
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#123047"/>
+      <stop offset="1" stop-color="#07111C"/>
+    </linearGradient>
+    <radialGradient id="agar" cx="0.38" cy="0.32" r="0.8">
+      <stop offset="0" stop-color="#2DD4BF" stop-opacity="0.42"/>
+      <stop offset="0.6" stop-color="#0E7490" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#083344" stop-opacity="0.35"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0" stop-color="#F0FDFA"/>
+      <stop offset="0.45" stop-color="#5EEAD4"/>
+      <stop offset="1" stop-color="#0E7490"/>
+    </linearGradient>
+    <linearGradient id="pane" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#D5F5EF"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#14B8A6"/>
+      <stop offset="1" stop-color="#0891B2"/>
+    </linearGradient>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <clipPath id="dish"><circle cx="256" cy="256" r="160"/></clipPath>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#plate)"/>
+  <rect x="16.5" y="16.5" width="479" height="479" rx="111.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.07"/>
+  <circle cx="256" cy="270" r="174" fill="#000000" opacity="0.35" filter="url(#soft)"/>
+  <circle cx="256" cy="256" r="168" fill="url(#agar)"/>
+  <g clip-path="url(#dish)">
+    <circle cx="214" cy="160" r="120" fill="#5EEAD4" opacity="0.08"/>
+  </g>
+  <circle cx="256" cy="256" r="168" fill="none" stroke="url(#rim)" stroke-width="16"/>
+  <circle cx="256" cy="256" r="148" fill="none" stroke="#99F6E4" stroke-opacity="0.28" stroke-width="3"/>
+  <path d="M 132 196 A 136 136 0 0 1 232 122" fill="none" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="324" cy="362" r="15" fill="#5EEAD4"/>
+  <circle cx="354" cy="330" r="7" fill="#99F6E4"/>
+  <circle cx="184" cy="350" r="9" fill="#2DD4BF" opacity="0.85"/>
+  <circle cx="352" cy="190" r="5" fill="#99F6E4" opacity="0.8"/>
+  <g transform="translate(0 6)">
+    <rect x="160" y="184" width="192" height="140" rx="20" fill="#000000" opacity="0.28" transform="translate(0 8)"/>
+    <rect x="160" y="184" width="192" height="140" rx="20" fill="url(#pane)"/>
+    <path d="M 180 184 H 332 A 20 20 0 0 1 352 204 V 218 H 160 V 204 A 20 20 0 0 1 180 184 Z" fill="url(#bar)"/>
+    <rect x="300" y="198" width="10" height="5" rx="2.5" fill="#ECFEFF"/>
+    <rect x="318" y="196" width="9" height="9" rx="2.5" fill="none" stroke="#ECFEFF" stroke-width="2.5"/>
+    <path d="M 334 196.5 L 342 204.5 M 342 196.5 L 334 204.5" stroke="#ECFEFF" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M 186 248 L 208 266 L 186 284" fill="none" stroke="#0E7490" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="220" y="278" width="40" height="10" rx="5" fill="#14B8A6"/>
+  </g>
+</svg>
