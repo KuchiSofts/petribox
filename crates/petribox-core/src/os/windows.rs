@@ -274,10 +274,8 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     }
     // Protected (P), so nothing is inherited from the folder above; one
     // entry with full access for this user, passed on to files (OI) and
-    // folders (CI) inside. Auto-inherited (AI) makes Windows mark those
-    // copies as inherited everywhere; without it Windows Server wrote them
-    // as entries of their own.
-    let sddl = wide(&format!("D:PAI(A;OICI;FA;;;{sid})"));
+    // folders (CI) inside.
+    let sddl = wide(&format!("D:P(A;OICI;FA;;;{sid})"));
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: `sddl` is NUL-terminated and lives past the call; on success
     // `descriptor` is allocated by Windows and freed below with LocalFree.
