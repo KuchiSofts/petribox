@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod args;
+pub mod host_check;
 pub mod image_ubuntu;
 pub mod locate;
 pub mod qmp;

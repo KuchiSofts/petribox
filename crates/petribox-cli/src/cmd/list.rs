@@ -3,8 +3,7 @@
 use crate::cmd::{REQUEST_TIMEOUT, data_paths};
 use crate::output;
 use petribox_core::Result;
-use petribox_core::control::{Request, Status, request};
-use petribox_core::rundir::{LOCKLESS_GRACE, list_ids, sweep};
+use petribox_core::control::{Status, running};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -14,16 +13,7 @@ pub struct Args {
 }
 
 pub fn run(args: &Args) -> Result<bool> {
-    let paths = data_paths()?;
-    sweep(&paths, LOCKLESS_GRACE)?;
-    let mut all = Vec::new();
-    for id in list_ids(&paths)? {
-        // A sandbox that does not answer is on its way out, or it died a
-        // moment ago and the next sweep takes its folder.
-        if let Ok(status) = request(&paths.run().join(&id), &Request::Status, REQUEST_TIMEOUT) {
-            all.push(status);
-        }
-    }
+    let all = running(&data_paths()?, REQUEST_TIMEOUT)?;
     if args.json {
         output::print_json(&all);
     } else {

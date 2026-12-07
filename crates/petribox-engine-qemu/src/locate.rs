@@ -57,7 +57,7 @@ const WHPX_PROBE_ARGS: [&str; 10] = [
     "-S",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QemuInstall {
     pub dir: PathBuf,
     pub version: Version,
@@ -239,26 +239,32 @@ pub const AGENT_FILE: &str = "petribox-agent";
 /// Where the guest agent is: next to `petri.exe` in a release, or where
 /// `cargo xtask agent` puts it during development.
 pub fn agent_binary() -> Result<PathBuf> {
-    let exe = std::env::current_exe().map_err(|e| Error::io("finding petri.exe", e))?;
+    let exe = std::env::current_exe().map_err(|e| Error::io("finding the running program", e))?;
     agent_binary_near(&exe)
 }
 
 pub fn agent_binary_near(exe: &Path) -> Result<PathBuf> {
     let beside = exe.with_file_name(AGENT_FILE);
-    // A development build sits in target/<profile>/petri.exe.
-    let dev = exe.parent().and_then(Path::parent).map(|target| {
-        target
-            .join("x86_64-unknown-linux-musl")
-            .join("release")
-            .join(AGENT_FILE)
-    });
+    // A development build and its tests sit somewhere under cargo's `target`
+    // folder, where `cargo xtask agent` puts the agent. Only that folder is
+    // searched, never any other parent.
+    let dev = exe
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "target"))
+        .map(|target| {
+            target
+                .join("x86_64-unknown-linux-musl")
+                .join("release")
+                .join(AGENT_FILE)
+        });
     [Some(beside), dev]
         .into_iter()
         .flatten()
         .find(|path| path.is_file())
         .ok_or_else(|| {
+            let program = exe.file_name().unwrap_or_default().to_string_lossy();
             Error::Engine(format!(
-                "{AGENT_FILE} is missing next to petri.exe; run `cargo xtask agent`"
+                "{AGENT_FILE} is missing next to {program}; run `cargo xtask agent`"
             ))
         })
 }
@@ -285,10 +291,48 @@ mod tests {
     #[test]
     fn a_missing_agent_says_how_to_build_it() {
         let d = tempfile::tempdir().unwrap();
-        let exe = d.path().join("petri.exe");
+        let exe = d.path().join("Petribox.exe");
         let error = agent_binary_near(&exe).unwrap_err().to_string();
         assert!(error.contains("cargo xtask agent"), "{error}");
+        assert!(
+            error.contains("next to Petribox.exe"),
+            "names the program running: {error}"
+        );
         assert!(!error.contains(&d.path().display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_test_build_finds_the_development_agent() {
+        let d = tempfile::tempdir().unwrap();
+        let dev = d.path().join("target/x86_64-unknown-linux-musl/release");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join(AGENT_FILE), b"dev").unwrap();
+        for test_exe in [
+            "target/release/deps/petribox_gui-1a2b.exe",
+            "target/release/build/petribox-gui/c493/out/Petribox-c493.exe",
+        ] {
+            let exe = d.path().join(test_exe);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            assert_eq!(
+                agent_binary_near(&exe).unwrap(),
+                dev.join(AGENT_FILE),
+                "{test_exe}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_folder_named_target_is_searched() {
+        let d = tempfile::tempdir().unwrap();
+        let stray = d.path().join("x86_64-unknown-linux-musl/release");
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(stray.join(AGENT_FILE), b"someone else's").unwrap();
+        let exe = d.path().join("apps/Petribox/Petribox.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert!(
+            agent_binary_near(&exe).is_err(),
+            "a file in some parent folder is never used"
+        );
     }
 
     use super::*;

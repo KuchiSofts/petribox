@@ -47,7 +47,7 @@ const TICK: Duration = Duration::from_millis(100);
 const TAIL_BYTES: u64 = 4096;
 const CONSOLE_LINE_CHARS: usize = 100;
 /// Where the console output of the last build is kept, in the image folder.
-const LOG_FILE: &str = "last-build.log";
+pub const LOG_FILE: &str = "last-build.log";
 /// The guest copies its kernel and ramdisk onto this disk, under these
 /// names, and the host keeps them beside the image under the same names.
 const EXPORT_DISK: &str = "export.img";
@@ -250,6 +250,10 @@ fn append_log(serial: &Path, log: &Path) {
 
 /// The same error, with where to find the console output added to its text.
 fn with_log(error: Error, log: &Path) -> Error {
+    // The user asked for this one; there is nothing in the log to read.
+    if matches!(error, Error::Cancelled) {
+        return error;
+    }
     let text = format!(
         "{error}. The console output of the system is in {}",
         log.display()
@@ -618,6 +622,17 @@ mod tests {
         assert!(took < Duration::from_millis(2300), "{took:?}");
         drop(partial);
         assert_eq!(files_under(&dir), [format!("download/{UBUNTU_FILE}")]);
+    }
+
+    #[test]
+    fn a_cancel_is_not_turned_into_a_failure() {
+        let log = Path::new("images/ubuntu/last-build.log");
+        assert!(matches!(with_log(Error::Cancelled, log), Error::Cancelled));
+        let failed = with_log(Error::Engine("boom".into()), log).to_string();
+        assert!(
+            failed.contains("boom") && failed.contains("last-build.log"),
+            "{failed}"
+        );
     }
 
     #[test]

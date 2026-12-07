@@ -3,7 +3,10 @@
 
 mod app;
 mod mode;
+mod picker;
 mod settings;
+mod setup;
+mod systems;
 mod theme;
 mod vnc;
 
@@ -16,9 +19,11 @@ const ICON: &[u8] = include_bytes!("../../../assets/brand/petribox-256.png");
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = mode::parse(&args);
-    let settings_path = DataPaths::resolve(&|key| std::env::var(key).ok())
+    let paths = DataPaths::resolve(&|key| std::env::var(key).ok()).ok();
+    let settings_path = paths
+        .as_ref()
         .map(|paths| paths.root.join(settings::FILE))
-        .unwrap_or_else(|_| settings::FILE.into());
+        .unwrap_or_else(|| settings::FILE.into());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Petribox")
         .with_inner_size([1024.0, 700.0])
@@ -35,13 +40,13 @@ fn main() {
             renderer,
             ..Default::default()
         };
-        let (mode_once, path) = (mode.take(), settings_path.clone());
+        let (mode_once, path, paths) = (mode.take(), settings_path.clone(), paths.clone());
         let started = eframe::run_native(
             "Petribox",
             options,
             Box::new(move |cc| {
                 let mode = mode_once.unwrap_or(Ok(mode::Mode::Picker));
-                Ok(Box::new(app::App::new(cc, mode, path)))
+                Ok(Box::new(app::App::new(cc, mode, paths, path)))
             }),
         );
         if started.is_ok() {

@@ -8,7 +8,8 @@
 use crate::dropplan::CopyReport;
 use crate::engine::GuestFacts;
 use crate::os::{UnixListener, UnixStream};
-use crate::paths::scrub;
+use crate::paths::{DataPaths, scrub};
+use crate::rundir::{LOCKLESS_GRACE, list_ids, sweep};
 use crate::spec::{GuestOs, NetworkMode};
 use crate::{Error, Result};
 use petribox_proto::GuestStats;
@@ -346,6 +347,20 @@ impl Drop for Listener {
             let _ = thread.join();
         }
     }
+}
+
+/// The status of every running sandbox. A sandbox that does not answer
+/// within `timeout` is on its way out, or it died a moment ago and the next
+/// sweep takes its folder, so it is left out.
+pub fn running(paths: &DataPaths, timeout: Duration) -> Result<Vec<Status>> {
+    sweep(paths, LOCKLESS_GRACE)?;
+    let mut all = Vec::new();
+    for id in list_ids(paths)? {
+        if let Ok(status) = request(&paths.run().join(&id), &Request::Status, timeout) {
+            all.push(status);
+        }
+    }
+    Ok(all)
 }
 
 /// A status from a step-1 supervisor, which had only the internet mode.

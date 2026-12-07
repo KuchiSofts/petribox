@@ -1,8 +1,9 @@
 //! `petri setup`: checks that this PC can run sandboxes and installs what is missing.
 
 use crate::output;
+use petribox_core::Result;
 use petribox_core::paths::DataPaths;
-use petribox_core::{Error, Result, os};
+use petribox_engine_qemu::host_check;
 use petribox_engine_qemu::locate::{self, QemuInstall, Whpx};
 use serde::Serialize;
 use std::io::{IsTerminal, Write};
@@ -16,7 +17,6 @@ const NEXT_RESTART: &str =
 const ASK_INSTALL: &str = "Download QEMU 11.1.0 (197 MB) and install it?";
 const ASK_FEATURE: &str =
     "Turn on the Windows Hypervisor Platform feature? Windows will ask for permission.";
-const WHPX_FEATURE: &str = "HypervisorPlatform";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -142,18 +142,14 @@ pub fn run(args: &Args) -> Result<bool> {
     let can_ask = !args.json && std::io::stdin().is_terminal();
     let allowed = |question: &str| args.yes || (can_ask && confirm(question));
 
-    let mut qemu = match locate::find(&paths) {
-        Ok(found) => Some(found),
-        Err(Error::MissingEngine) => None,
-        Err(other) => return Err(other),
-    };
+    let mut qemu = host_check::find_qemu(&paths)?;
     if qemu.is_none() && allowed(ASK_INSTALL) {
         qemu = Some(locate::install_pinned(&paths, &mut progress_printer())?);
     }
     let whpx = qemu.as_ref().map(locate::check_whpx);
     let mut feature_turned_on = false;
     if whpx == Some(Whpx::FeatureOff) && allowed(ASK_FEATURE) {
-        os::enable_windows_feature(WHPX_FEATURE)?;
+        host_check::turn_on_whpx()?;
         feature_turned_on = true;
     }
 
@@ -169,6 +165,13 @@ pub fn run(args: &Args) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_install_question_names_the_pinned_size() {
+        let size = format!("({} MB)", host_check::QEMU_DOWNLOAD_MB);
+        assert!(ASK_INSTALL.contains(&size), "{ASK_INSTALL}");
+        assert!(ASK_INSTALL.contains(locate::pin::VERSION));
+    }
     use serde_json::json;
 
     fn q() -> QemuInstall {
