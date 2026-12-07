@@ -1,0 +1,420 @@
+//! Windows implementations of the host layer.
+
+use crate::{Error, Result};
+use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+};
+
+pub use uds_windows::{UnixListener, UnixStream};
+
+/// A Windows job object that ends every process in it when it is dropped,
+/// and also when this process dies without dropping it.
+pub struct KillOnDropJob {
+    handle: HANDLE,
+}
+
+// SAFETY: a job object handle may be used and closed from any thread.
+unsafe impl Send for KillOnDropJob {}
+
+impl KillOnDropJob {
+    pub fn new() -> Result<Self> {
+        // SAFETY: null attributes and a null name are valid and make an unnamed job.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(last_os_error("creating a job object"));
+        }
+        let job = KillOnDropJob { handle };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` is the struct this information class expects, with its true size.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.handle,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(last_os_error("configuring a job object"));
+        }
+        Ok(job)
+    }
+
+    pub fn assign(&self, child: &Child) -> Result<()> {
+        // SAFETY: both handles are open; `child` is borrowed for the whole call.
+        let ok = unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle()) };
+        if ok == 0 {
+            return Err(last_os_error("adding a process to a job object"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for KillOnDropJob {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and owned by this value alone.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+fn last_os_error(context: &str) -> Error {
+    Error::io(context, io::Error::last_os_error())
+}
+
+/// Starts `cmd` with no console and in its own process group, so it lives on
+/// after this process and its console are gone. Stdio the caller set is kept.
+/// Stdio left at the default is inherited: give a background process null or
+/// piped stdio, or it keeps the caller's pipes open for as long as it runs.
+pub fn spawn_detached(cmd: &mut Command) -> Result<Child> {
+    keep_std_handles_private();
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    cmd.spawn()
+        .map_err(|e| Error::io("starting a background process", e))
+}
+
+/// Stops this process's own standard handles from being copied into the
+/// children it starts from now on. Windows copies every inheritable handle
+/// into a child, even when the child's stdio points somewhere else, so a
+/// background child would hold the caller's output pipe open and the caller
+/// would wait for it. Children that share our stdio still work, because the
+/// standard library hands each of them a fresh copy.
+fn keep_std_handles_private() {
+    let handles = [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ];
+    for handle in handles {
+        // SAFETY: only a flag on our own handle changes. A missing or closed
+        // handle makes the call fail, which changes nothing.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
+/// Puts the child in its own process group, so Ctrl+C in this console does not reach it.
+pub fn own_process_group(cmd: &mut Command) {
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+}
+
+/// The Windows system folder, asked from Windows itself so that neither PATH
+/// nor an emptied environment changes which tools run.
+fn system_dir() -> PathBuf {
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer is writable for the length passed.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return PathBuf::from(r"C:\Windows\System32");
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))
+}
+
+/// A system tool, run with no console window and no input.
+fn system_tool(relative: &str) -> Command {
+    let mut cmd = Command::new(system_dir().join(relative));
+    cmd.stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn powershell(script: &str) -> Command {
+    let mut cmd = system_tool(r"WindowsPowerShell\v1.0\powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd
+}
+
+fn parse_sid(whoami_csv: &str) -> Option<String> {
+    let sid = whoami_csv.trim().rsplit(',').next()?.trim_matches('"');
+    let digits_and_dashes = sid.bytes().skip(1).all(|b| b.is_ascii_digit() || b == b'-');
+    (sid.starts_with("S-1-") && digits_and_dashes).then(|| sid.to_string())
+}
+
+/// Leaves the current user as the only account with access to `dir` and
+/// everything created in it later.
+pub fn restrict_to_current_user(dir: &Path) -> Result<()> {
+    const CONTEXT: &str = "setting folder permissions";
+    let whoami = system_tool("whoami.exe")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .map_err(|e| Error::io(CONTEXT, e))?;
+    let sid = parse_sid(&String::from_utf8_lossy(&whoami.stdout)).ok_or_else(|| {
+        Error::io(
+            CONTEXT,
+            io::Error::other("could not read the current user id"),
+        )
+    })?;
+    let icacls = system_tool("icacls.exe")
+        .arg(dir)
+        .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")])
+        .output()
+        .map_err(|e| Error::io(CONTEXT, e))?;
+    if !icacls.status.success() {
+        return Err(Error::io(
+            CONTEXT,
+            io::Error::other("icacls reported a failure"),
+        ));
+    }
+    Ok(())
+}
+
+/// Quotes one argument the way Windows programs split their command line.
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            other => {
+                quoted.push_str(&"\\".repeat(backslashes));
+                quoted.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    quoted.push_str(&"\\".repeat(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+fn join_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const ELEVATE_CONTEXT: &str = "running a program as administrator";
+/// The program and its arguments reach the script through the environment,
+/// so nothing from the caller is ever parsed as PowerShell.
+const ELEVATE_SCRIPT: &str = "try { \
+    $a = @{ FilePath = $env:VSB_ELEVATE_EXE; Verb = 'RunAs'; Wait = $true; PassThru = $true; ErrorAction = 'Stop' }; \
+    if ($env:VSB_ELEVATE_ARGS) { $a.ArgumentList = $env:VSB_ELEVATE_ARGS }; \
+    $p = Start-Process @a; \
+    Write-Output ('exit=' + $p.ExitCode) \
+    } catch { Write-Output 'failed' }";
+
+fn parse_elevated_output(stdout: &str) -> Result<i32> {
+    stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("exit="))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| {
+            let reason = "the administrator prompt was declined or the program could not start";
+            Error::io(
+                ELEVATE_CONTEXT,
+                io::Error::new(io::ErrorKind::PermissionDenied, reason),
+            )
+        })
+}
+
+/// Runs `exe` as administrator with an already joined argument string. Shows
+/// the Windows permission prompt, waits for the program and returns its exit code.
+fn run_elevated_line(exe: &Path, arguments: &str) -> Result<i32> {
+    let output = powershell(ELEVATE_SCRIPT)
+        .env("VSB_ELEVATE_EXE", exe)
+        .env("VSB_ELEVATE_ARGS", arguments)
+        .output()
+        .map_err(|e| Error::io(ELEVATE_CONTEXT, e))?;
+    parse_elevated_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Runs `exe` as administrator. Shows the Windows permission prompt, waits
+/// for the program and returns its exit code.
+pub fn run_elevated(exe: &Path, args: &[String]) -> Result<i32> {
+    run_elevated_line(exe, &join_args(args))
+}
+
+/// Whether an optional Windows feature is on. `None` when Windows has no
+/// feature of that name or the question could not be asked.
+pub fn windows_feature_enabled(name: &str) -> Option<bool> {
+    const ENABLED: &str = "1";
+    let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !plain {
+        return None;
+    }
+    let script = "(Get-CimInstance -ClassName Win32_OptionalFeature \
+        -Filter ('Name=''' + $env:VSB_FEATURE + '''')).InstallState";
+    let output = powershell(script).env("VSB_FEATURE", name).output().ok()?;
+    let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let known = !state.is_empty() && state.bytes().all(|b| b.is_ascii_digit());
+    known.then(|| state == ENABLED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn job_kills_child_when_dropped() {
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = KillOnDropJob::new().unwrap();
+        job.assign(&child).unwrap();
+        drop(job);
+        let started = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "child outlived its job"
+            );
+            sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn detached_child_reports_its_exit_code() {
+        let mut child = spawn_detached(Command::new("cmd").args(["/c", "exit 7"])).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn restricted_folder_has_one_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        restrict_to_current_user(dir.path()).unwrap();
+        let out = Command::new("icacls").arg(dir.path()).output().unwrap();
+        let listing = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            listing.lines().filter(|l| l.contains(":(")).count(),
+            1,
+            "{listing}"
+        );
+    }
+
+    #[test]
+    fn feature_query_rejects_odd_names() {
+        assert_eq!(windows_feature_enabled("x'; Remove-Item y"), None);
+    }
+
+    #[test]
+    fn feature_query_has_no_answer_for_an_unknown_feature() {
+        assert_eq!(windows_feature_enabled("No-Such-Feature-Vsb"), None);
+    }
+
+    #[test]
+    #[ignore = "needs a Windows edition that has the HypervisorPlatform feature"]
+    fn feature_query_reads_a_real_feature() {
+        assert!(windows_feature_enabled("HypervisorPlatform").is_some());
+    }
+
+    const HELPER_ENV: &str = "VSB_TEST_DETACH_HELPER";
+
+    /// The middle process of `detached_child_does_not_hold_the_callers_pipe`.
+    /// Does nothing when run as a normal test.
+    #[test]
+    #[expect(
+        clippy::zombie_processes,
+        reason = "the child is meant to outlive this process"
+    )]
+    fn detach_helper() {
+        if std::env::var_os(HELPER_ENV).is_none() {
+            return;
+        }
+        let child = spawn_detached(
+            Command::new("ping")
+                .args(["-n", "8", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        println!("child-pid={}", child.id());
+        // A later child that shares our output must still reach it.
+        Command::new("cmd")
+            .args(["/c", "echo shared-output-works"])
+            .status()
+            .unwrap();
+    }
+
+    /// A tool that starts a sandbox in the background reads our output until
+    /// the pipe closes. The background process must not keep that pipe open.
+    #[test]
+    fn detached_child_does_not_hold_the_callers_pipe() {
+        let started = Instant::now();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "os::windows::tests::detach_helper",
+                "--nocapture",
+            ])
+            .env(HELPER_ENV, "1")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output() // returns when every holder of the stdout pipe has closed it
+            .unwrap();
+        let waited = started.elapsed();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let pid: String = text
+            .split("child-pid=")
+            .nth(1)
+            .expect("the helper printed its child")
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        Command::new("taskkill")
+            .args(["/pid", &pid, "/f"])
+            .output()
+            .unwrap();
+        assert!(
+            waited < Duration::from_secs(4),
+            "the caller waited {waited:?} for its pipe"
+        );
+        assert!(text.contains("shared-output-works"), "{text}");
+    }
+
+    #[test]
+    fn arguments_are_quoted_only_when_needed() {
+        let args =
+            |list: &[&str]| join_args(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(args(&["/S", "/all"]), "/S /all");
+        assert_eq!(args(&["a b", ""]), r#""a b" """#);
+        assert_eq!(args(&[r"C:\dir one\"]), r#""C:\dir one\\""#);
+        assert_eq!(args(&[r#"say "hi""#]), r#""say \"hi\"""#);
+    }
+
+    #[test]
+    fn reads_the_exit_code_of_an_elevated_run() {
+        assert_eq!(parse_elevated_output("exit=0\r\n").unwrap(), 0);
+        assert_eq!(parse_elevated_output("noise\r\nexit=-5\r\n").unwrap(), -5);
+        assert!(matches!(
+            parse_elevated_output("failed\r\n"),
+            Err(Error::Io { .. })
+        ));
+        assert!(matches!(parse_elevated_output(""), Err(Error::Io { .. })));
+    }
+
+    #[test]
+    fn reads_the_user_id_from_whoami() {
+        let line = format!("\"pc\\someone\",\"{}\"\r\n", "S-1-5-21-1-2-3-1001");
+        assert_eq!(parse_sid(&line).as_deref(), Some("S-1-5-21-1-2-3-1001"));
+        assert_eq!(parse_sid("\"a\",\"S-1-5; calc\""), None);
+        assert_eq!(parse_sid(""), None);
+    }
+}

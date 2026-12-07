@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod error;
+pub mod os;
 pub mod spec;
 
 pub use error::{Error, Result};
