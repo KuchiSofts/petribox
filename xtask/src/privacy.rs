@@ -56,9 +56,8 @@ static WINDOWS_PROFILE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static UNIX_HOME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"/(?:home|Users)/([^\\/\s"'<>|:*?{}$%]+)"#).unwrap());
-static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})").unwrap()
-});
+static EMAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})").unwrap());
 static PRODUCT_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}\b").unwrap());
 
@@ -75,7 +74,10 @@ pub fn scan_text(path: &str, text: &str, deny: &[String]) -> Vec<Finding> {
             continue;
         }
         let mut rules = Vec::new();
-        if WINDOWS_PROFILE.captures_iter(line).any(|c| !is_generic(&c[1])) {
+        if WINDOWS_PROFILE
+            .captures_iter(line)
+            .any(|c| !is_generic(&c[1]))
+        {
             rules.push(Rule::WindowsProfilePath);
         } else if UNIX_HOME.captures_iter(line).any(|c| !is_generic(&c[1])) {
             rules.push(Rule::UnixHomePath);
@@ -111,7 +113,10 @@ pub fn deny_list(env: &dyn Fn(&str) -> Option<String>, extra: Option<&str>) -> V
         .filter_map(env)
         .filter(|value| {
             let value = value.trim();
-            !is_generic(value) && !COMMON_ACCOUNTS.iter().any(|c| c.eq_ignore_ascii_case(value))
+            !is_generic(value)
+                && !COMMON_ACCOUNTS
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(value))
         });
     let from_file = extra.unwrap_or_default().lines().map(str::to_string);
     let mut words: Vec<String> = Vec::new();
@@ -126,7 +131,11 @@ pub fn deny_list(env: &dyn Fn(&str) -> Option<String>, extra: Option<&str>) -> V
 }
 
 fn git(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let output = Command::new("git").arg("-C").arg(root).args(args).output()?;
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(io::Error::other(message));
@@ -139,7 +148,10 @@ pub fn scan_repo(root: &Path, staged: bool) -> io::Result<Vec<Finding>> {
     let local_list = std::fs::read_to_string(root.join(".privacy-denylist")).ok();
     let deny = deny_list(&|key| std::env::var(key).ok(), local_list.as_deref());
     let listing = if staged {
-        git(root, &["diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"])?
+        git(
+            root,
+            &["diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"],
+        )?
     } else {
         git(root, &["ls-files", "-z"])?
     };
@@ -178,10 +190,19 @@ mod tests {
     #[test]
     fn finds_profile_paths() {
         let bs = '\\';
-        assert_eq!(rules(&format!("C:{bs}Users{bs}alice{bs}x")), [Rule::WindowsProfilePath]);
-        assert_eq!(rules(&format!("c:/users/{}/x", "alice")), [Rule::WindowsProfilePath]);
+        assert_eq!(
+            rules(&format!("C:{bs}Users{bs}alice{bs}x")),
+            [Rule::WindowsProfilePath]
+        );
+        assert_eq!(
+            rules(&format!("c:/users/{}/x", "alice")),
+            [Rule::WindowsProfilePath]
+        );
         assert_eq!(rules(&format!("/{}/alice/x", "home")), [Rule::UnixHomePath]);
-        assert_eq!(rules(&format!("/{}/alice/x", "Users")), [Rule::UnixHomePath]);
+        assert_eq!(
+            rules(&format!("/{}/alice/x", "Users")),
+            [Rule::UnixHomePath]
+        );
     }
 
     #[test]
@@ -212,7 +233,11 @@ mod tests {
 
     #[test]
     fn allow_marker_skips_the_line() {
-        let line = format!("alice{}mail.test  {}", '@', ["privacy-check:", "allow"].join(" "));
+        let line = format!(
+            "alice{}mail.test  {}",
+            '@',
+            ["privacy-check:", "allow"].join(" ")
+        );
         assert!(rules(&line).is_empty());
     }
 
@@ -230,7 +255,10 @@ mod tests {
             _ => None,
         };
         // Entries under 3 characters are dropped.
-        assert_eq!(deny_list(&env, Some("Real Name\n\n")), ["Alice", "Real Name"]);
+        assert_eq!(
+            deny_list(&env, Some("Real Name\n\n")),
+            ["Alice", "Real Name"]
+        );
     }
 
     #[test]
@@ -246,7 +274,9 @@ mod tests {
 
     #[test]
     fn tracked_files_are_clean() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
         let findings = scan_repo(root, false).unwrap();
         let report: Vec<String> = findings.iter().map(|f| f.to_string()).collect();
         assert!(findings.is_empty(), "{}", report.join("\n"));

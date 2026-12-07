@@ -54,11 +54,17 @@ impl Error {
     }
 
     pub fn config(field: &str, reason: impl Into<String>) -> Error {
-        Error::Config { field: field.to_string(), reason: reason.into() }
+        Error::Config {
+            field: field.to_string(),
+            reason: reason.into(),
+        }
     }
 
     pub fn io(context: impl Into<String>, source: std::io::Error) -> Error {
-        Error::Io { context: context.into(), source }
+        Error::Io {
+            context: context.into(),
+            source,
+        }
     }
 }
 
