@@ -5,7 +5,7 @@ use crate::{Error, Result};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 
 pub use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -47,4 +47,19 @@ pub fn run_elevated(_exe: &Path, _args: &[String]) -> Result<i32> {
 
 pub fn windows_feature_enabled(_name: &str) -> Option<bool> {
     None
+}
+
+/// A command that reads no input.
+pub fn quiet_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
+pub fn run_as_invoker(_exe: &Path, _arguments: &str) -> Result<i32> {
+    Err(unsupported())
+}
+
+pub fn enable_windows_feature(_name: &str) -> Result<()> {
+    Err(unsupported())
 }

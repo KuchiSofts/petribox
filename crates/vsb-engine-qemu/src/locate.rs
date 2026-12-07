@@ -1,0 +1,427 @@
+//! Finds a QEMU that is new enough, checks that it can use the Windows
+//! hypervisor, and installs the pinned version when there is none.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use vsb_core::fetch::{Digest, download_verified};
+use vsb_core::paths::DataPaths;
+use vsb_core::{Error, Result, os};
+
+/// A QEMU version as major, minor and patch.
+pub type Version = (u32, u32, u32);
+
+/// The oldest QEMU that works. Earlier versions do not pass the CPU name to
+/// the guest under the Windows hypervisor.
+pub const MIN_VERSION: Version = (11, 1, 0);
+
+/// The one QEMU release `vsb setup` installs.
+pub mod pin {
+    pub const VERSION: &str = "11.1.0";
+    pub const URL: &str = "https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe";
+    pub const SHA512: &str = "5bcf9eed634e8575a37b74f445af41a2fe4106da512d0c30c368301d4c105037fdfab40a5287367a28a957624cddebbc8c07e16c88ab6634f554cdf3d16bf543";
+}
+
+const SYSTEM_PROGRAM: &str = if cfg!(windows) {
+    "qemu-system-x86_64.exe"
+} else {
+    "qemu-system-x86_64"
+};
+const IMG_PROGRAM: &str = if cfg!(windows) {
+    "qemu-img.exe"
+} else {
+    "qemu-img"
+};
+/// Installed copies live in `<data>/engines/qemu-<version>`.
+const ENGINE_FOLDER_PREFIX: &str = "qemu-";
+const INSTALLER_NAME: &str = "qemu-setup.exe";
+/// A QEMU that is still running after this long has its accelerator.
+const WHPX_PROBE_TIME: Duration = Duration::from_secs(3);
+const WHPX_POLL: Duration = Duration::from_millis(50);
+const WHPX_FEATURE: &str = "HypervisorPlatform";
+
+#[derive(Clone, Debug)]
+pub struct QemuInstall {
+    pub dir: PathBuf,
+    pub version: Version,
+}
+
+impl QemuInstall {
+    /// The program that runs a virtual machine.
+    pub fn system(&self) -> PathBuf {
+        self.dir.join(SYSTEM_PROGRAM)
+    }
+
+    /// The disk image tool.
+    pub fn img(&self) -> PathBuf {
+        self.dir.join(IMG_PROGRAM)
+    }
+
+    /// The UEFI firmware, shared read-only by all sandboxes.
+    pub fn firmware_code(&self) -> PathBuf {
+        self.dir.join("share").join("edk2-x86_64-code.fd")
+    }
+
+    /// The empty UEFI settings store each sandbox gets its own copy of.
+    pub fn firmware_vars_template(&self) -> PathBuf {
+        self.dir.join("share").join("edk2-i386-vars.fd")
+    }
+}
+
+/// Reads `(11, 1, 0)` out of the first line of `qemu-system-x86_64 --version`.
+pub fn parse_version(output: &str) -> Option<Version> {
+    let mut words = output.lines().next()?.split_whitespace();
+    words.find(|word| *word == "version")?;
+    let mut numbers = words.next()?.split('.').map(|n| n.parse::<u32>().ok());
+    Some((numbers.next()??, numbers.next()??, numbers.next()??))
+}
+
+/// The folders in `engines` named `qemu-<version>`, highest version first.
+fn installed_engines(engines: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(engines) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(Version, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = name.to_str()?.strip_prefix(ENGINE_FOLDER_PREFIX)?;
+            Some((parse_version(&format!("version {version}"))?, entry.path()))
+        })
+        .collect();
+    found.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Looks for QEMU in `VSB_QEMU_DIR`, then in the engines folder, then on
+/// `PATH`, then in Program Files. A folder counts when it holds the program
+/// and `version_of` reports at least `MIN_VERSION` for it.
+pub fn find_with(
+    paths: &DataPaths,
+    env: &dyn Fn(&str) -> Option<String>,
+    version_of: &dyn Fn(&Path) -> Option<Version>,
+) -> Result<QemuInstall> {
+    let set = |key: &str| env(key).filter(|value| !value.is_empty());
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.extend(set("VSB_QEMU_DIR").map(PathBuf::from));
+    candidates.extend(installed_engines(&paths.engines()));
+    if let Some(search_path) = set("PATH") {
+        candidates.extend(std::env::split_paths(&search_path));
+    }
+    candidates.extend(set("ProgramFiles").map(|folder| PathBuf::from(folder).join("qemu")));
+    candidates
+        .into_iter()
+        .find_map(|dir| {
+            let program = dir.join(SYSTEM_PROGRAM);
+            let version = program.is_file().then(|| version_of(&program)).flatten()?;
+            (version >= MIN_VERSION).then_some(QemuInstall { dir, version })
+        })
+        .ok_or(Error::MissingEngine)
+}
+
+fn version_of(program: &Path) -> Option<Version> {
+    let output = os::quiet_command(program)
+        .arg("--version")
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    parse_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub fn find(paths: &DataPaths) -> Result<QemuInstall> {
+    find_with(paths, &|key| std::env::var(key).ok(), &version_of)
+}
+
+/// Whether QEMU can use the Windows hypervisor on this PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whpx {
+    Ok,
+    /// The Windows Hypervisor Platform feature is turned off.
+    FeatureOff,
+    /// QEMU stopped for another reason; the text is its first error line.
+    Failed(String),
+}
+
+/// `exited_stderr` is what QEMU wrote if it stopped by itself, `None` if it
+/// was still running when the probe time was up.
+fn whpx_verdict(exited_stderr: Option<&str>, feature_on: Option<bool>) -> Whpx {
+    match (exited_stderr, feature_on) {
+        (None, _) => Whpx::Ok,
+        (Some(_), Some(false)) => Whpx::FeatureOff,
+        (Some(stderr), _) => {
+            let first_line = stderr.lines().map(str::trim).find(|line| !line.is_empty());
+            Whpx::Failed(
+                first_line
+                    .unwrap_or("QEMU stopped without a message")
+                    .to_string(),
+            )
+        }
+    }
+}
+
+/// Starts QEMU with the Windows hypervisor and no machine. Without the
+/// hypervisor it stops at once with an error.
+pub fn check_whpx(q: &QemuInstall) -> Whpx {
+    let spawned = os::quiet_command(&q.system())
+        .args([
+            "-accel", "whpx", "-machine", "none", "-display", "none", "-S",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => return Whpx::Failed(error.to_string()),
+    };
+    let deadline = Instant::now() + WHPX_PROBE_TIME;
+    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        sleep(WHPX_POLL);
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Whpx::Ok;
+    }
+    let stderr = child
+        .wait_with_output()
+        .map(|output| String::from_utf8_lossy(&output.stderr).into_owned())
+        .unwrap_or_default();
+    whpx_verdict(Some(&stderr), os::windows_feature_enabled(WHPX_FEATURE))
+}
+
+/// `/S` installs without questions. The installer takes everything after
+/// `/D=` as the folder, so it must come last and must not be quoted.
+fn installer_arguments(dir: &Path) -> String {
+    format!("/S /D={}", dir.display())
+}
+
+/// Downloads the pinned QEMU, checks it and installs it into the engines
+/// folder as the current user. No permission prompt is shown.
+pub fn install_pinned(
+    paths: &DataPaths,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<QemuInstall> {
+    let engines = paths.engines();
+    let installer = engines.join(INSTALLER_NAME);
+    let dir = engines.join(format!("{ENGINE_FOLDER_PREFIX}{}", pin::VERSION));
+    let digest = Digest::Sha512(pin::SHA512.to_string());
+    download_verified(pin::URL, &digest, &installer, progress)?;
+    let code = os::run_as_invoker(&installer, &installer_arguments(&dir))?;
+    let _ = fs::remove_file(&installer);
+    match version_of(&dir.join(SYSTEM_PROGRAM)) {
+        Some(version) if version >= MIN_VERSION => Ok(QemuInstall { dir, version }),
+        _ => Err(Error::Engine(format!(
+            "the QEMU installer ended with code {code} and QEMU does not start"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use vsb_core::Error;
+    use vsb_core::paths::DataPaths;
+
+    fn fake(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(SYSTEM_PROGRAM), "").unwrap();
+    }
+
+    /// Reads the version from a folder name such as `qemu-11.2.0`.
+    fn by_folder_name(program: &Path) -> Option<Version> {
+        let folder = program.parent()?.file_name()?.to_str()?;
+        parse_version(&format!("version {}", folder.strip_prefix("qemu-")?))
+    }
+
+    #[test]
+    fn parses_version() {
+        assert_eq!(
+            parse_version("QEMU emulator version 11.1.0 (v11.1.0-12345-gabcdef)\nCopyright"),
+            Some((11, 1, 0))
+        );
+        assert_eq!(
+            parse_version("QEMU emulator version 12.0.50\n"),
+            Some((12, 0, 50))
+        );
+        assert_eq!(parse_version("QEMU emulator version 11.1\n"), None);
+        assert_eq!(parse_version("nonsense"), None);
+    }
+
+    #[test]
+    fn search_order() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: d.path().join("home"),
+        };
+        let (a, b) = (d.path().join("a"), paths.engines().join("qemu-11.1.0"));
+        let (c, pf) = (d.path().join("c"), d.path().join("pf"));
+        fake(&a);
+        fake(&b);
+        fake(&c);
+        fake(&pf.join("qemu"));
+        let new = |_: &Path| Some((11, 1, 0));
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let on_path = std::env::join_paths([d.path().join("empty"), c.clone()]).unwrap();
+        let env = |with_dir: bool| {
+            let (a, pf, on_path) = (text(&a), text(&pf), text(Path::new(&on_path)));
+            move |k: &str| match k {
+                "VSB_QEMU_DIR" if with_dir => Some(a.clone()),
+                "PATH" => Some(on_path.clone()),
+                "ProgramFiles" => Some(pf.clone()),
+                _ => None,
+            }
+        };
+        assert_eq!(find_with(&paths, &env(true), &new).unwrap().dir, a);
+        assert_eq!(find_with(&paths, &env(false), &new).unwrap().dir, b);
+        fs::remove_dir_all(paths.engines()).unwrap();
+        assert_eq!(find_with(&paths, &env(false), &new).unwrap().dir, c);
+        fs::remove_dir_all(&c).unwrap();
+        assert_eq!(
+            find_with(&paths, &env(false), &new).unwrap().dir,
+            pf.join("qemu")
+        );
+        assert_eq!(
+            find_with(&paths, &env(false), &new).unwrap().version,
+            (11, 1, 0)
+        );
+    }
+
+    #[test]
+    fn too_old_counts_as_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: d.path().into(),
+        };
+        fake(&paths.engines().join("qemu-10.2.0"));
+        assert!(matches!(
+            find_with(&paths, &|_| None, &|_| Some((10, 2, 0))),
+            Err(Error::MissingEngine)
+        ));
+    }
+
+    #[test]
+    fn the_highest_installed_version_wins() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: d.path().into(),
+        };
+        for name in [
+            "qemu-11.1.0",
+            "qemu-11.10.0",
+            "qemu-11.2.0",
+            "qemu-9.0.0",
+            "notes",
+        ] {
+            fake(&paths.engines().join(name));
+        }
+        let found = find_with(&paths, &|_| None, &by_folder_name).unwrap();
+        assert_eq!(
+            (found.dir, found.version),
+            (paths.engines().join("qemu-11.10.0"), (11, 10, 0))
+        );
+    }
+
+    #[test]
+    fn a_folder_without_the_program_is_passed_over() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: d.path().join("home"),
+        };
+        let empty = d.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        fake(&paths.engines().join("qemu-11.1.0"));
+        let env = |k: &str| (k == "VSB_QEMU_DIR").then(|| empty.to_string_lossy().into_owned());
+        let found = find_with(&paths, &env, &by_folder_name).unwrap();
+        assert_eq!(found.dir, paths.engines().join("qemu-11.1.0"));
+    }
+
+    #[test]
+    fn install_files_sit_in_the_install_folder() {
+        let q = QemuInstall {
+            dir: "Q".into(),
+            version: (11, 1, 0),
+        };
+        assert_eq!(q.system(), Path::new("Q").join(SYSTEM_PROGRAM));
+        assert_eq!(q.img(), Path::new("Q").join(IMG_PROGRAM));
+        assert_eq!(q.firmware_code(), Path::new("Q/share/edk2-x86_64-code.fd"));
+        assert_eq!(
+            q.firmware_vars_template(),
+            Path::new("Q/share/edk2-i386-vars.fd")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn program_names_end_in_exe_on_windows() {
+        assert_eq!(
+            (SYSTEM_PROGRAM, IMG_PROGRAM),
+            ("qemu-system-x86_64.exe", "qemu-img.exe")
+        );
+    }
+
+    #[test]
+    fn the_pin_is_one_release() {
+        assert!(pin::URL.starts_with("https://"));
+        assert_eq!(pin::SHA512.len(), 128);
+        assert_eq!(
+            parse_version(&format!("version {}", pin::VERSION)),
+            Some(MIN_VERSION)
+        );
+    }
+
+    #[test]
+    fn installer_gets_the_folder_last_and_without_quotes() {
+        // The installer reads everything after `/D=` as the folder, spaces included.
+        let args = installer_arguments(Path::new(r"C:\some folder\qemu-11.1.0"));
+        assert_eq!(args, r"/S /D=C:\some folder\qemu-11.1.0");
+    }
+
+    #[test]
+    fn whpx_answer_follows_what_qemu_did() {
+        assert_eq!(whpx_verdict(None, Some(false)), Whpx::Ok);
+        assert_eq!(
+            whpx_verdict(Some("WHPX: No accelerator found\nmore"), Some(false)),
+            Whpx::FeatureOff
+        );
+        assert_eq!(
+            whpx_verdict(Some("  \nfailed to initialize whpx\nmore"), Some(true)),
+            Whpx::Failed("failed to initialize whpx".into())
+        );
+        assert_eq!(
+            whpx_verdict(Some(""), None),
+            Whpx::Failed("QEMU stopped without a message".into())
+        );
+    }
+
+    #[test]
+    #[ignore = "needs QEMU installed; run `vsb setup --yes` first"]
+    fn whpx_check_on_this_machine() {
+        let paths = DataPaths::resolve(&|k| std::env::var(k).ok()).unwrap();
+        let verdict = check_whpx(&find(&paths).unwrap());
+        assert!(!matches!(verdict, Whpx::Failed(_)), "{verdict:?}");
+    }
+
+    #[test]
+    #[ignore = "runs the real installer for 30 s; put the pinned installer in VSB_TEST_INSTALLER"]
+    fn installs_the_pinned_qemu_without_a_permission_prompt() {
+        let installer = std::env::var("VSB_TEST_INSTALLER").expect("VSB_TEST_INSTALLER is set");
+        let d = tempfile::tempdir().unwrap();
+        // A space in the path, as in a Windows account name with two words.
+        let paths = DataPaths {
+            root: d.path().join("two words"),
+        };
+        fs::create_dir_all(paths.engines()).unwrap();
+        fs::copy(installer, paths.engines().join(INSTALLER_NAME)).unwrap();
+        let found = install_pinned(&paths, &mut |_, _| {}).unwrap();
+        assert_eq!(found.version, MIN_VERSION);
+        assert!(found.system().is_file() && found.firmware_code().is_file());
+        assert!(
+            !paths.engines().join(INSTALLER_NAME).exists(),
+            "the installer is deleted"
+        );
+    }
+}
