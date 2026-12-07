@@ -7,7 +7,7 @@
 
 use clap::{Parser, Subcommand};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     Picker,
     Run(RunArgs),
@@ -15,7 +15,7 @@ pub enum Mode {
 }
 
 /// The hardware and network options of `petri run`.
-#[derive(clap::Args, Debug, Default, PartialEq, Eq)]
+#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunArgs {
     /// A system name such as ubuntu, or a config file
     pub target: String,

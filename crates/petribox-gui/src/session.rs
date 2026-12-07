@@ -1,0 +1,344 @@
+//! The sandbox behind a window: starting it (the owner) or finding it (a
+//! viewer), its CPU and memory numbers, and stopping it. Everything that waits
+//! runs on a thread; the window polls.
+
+use crate::mode::RunArgs;
+use crate::sandbox::Usage;
+use crate::settings::RunChoice;
+use eframe::egui;
+use petribox_core::config::{self, Overrides};
+use petribox_core::control::{self, Request, Status};
+use petribox_core::engine::Engine;
+use petribox_core::launch::start_supervisor;
+use petribox_core::paths::{DataPaths, scrub};
+use petribox_core::rundir::list_ids;
+use petribox_core::spec::NetworkMode;
+use petribox_core::{Error, Result, os};
+use petribox_proto::GuestStats;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+/// How often the guest's CPU and memory are read.
+pub const STATS_EVERY: Duration = Duration::from_secs(2);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const PETRI: &str = if cfg!(windows) { "petri.exe" } else { "petri" };
+
+/// What the starting thread says.
+pub enum News {
+    /// The sandbox has its id; it is still starting.
+    Id(String),
+    Running(Status),
+    Failed(String),
+}
+
+/// `petri run`'s options for the app's `run` mode.
+pub fn overrides(args: &RunArgs) -> Overrides {
+    Overrides {
+        cpus: args.cpus,
+        memory: args.memory.clone(),
+        cpu_name: args.cpu_name.clone(),
+        display: args.display.clone(),
+        no_net: args.no_net,
+        net: args.net.as_deref().and_then(network_named),
+        headless: false,
+    }
+}
+
+fn network_named(text: &str) -> Option<NetworkMode> {
+    NetworkMode::ALL.into_iter().find(|m| m.as_str() == text)
+}
+
+/// The app's command line for starting `key` with the choices saved for it,
+/// program name left out.
+pub fn run_command(key: &str, choice: Option<&RunChoice>) -> Vec<String> {
+    let mut args = vec!["run".to_string(), key.to_string()];
+    if let Some(choice) = choice {
+        if let Some(cpus) = choice.cpus {
+            args.extend(["--cpus".into(), cpus.to_string()]);
+        }
+        if let Some(memory) = &choice.memory {
+            args.extend(["--memory".into(), memory.clone()]);
+        }
+        if let Some(net) = choice
+            .network
+            .as_deref()
+            .filter(|n| network_named(n).is_some())
+        {
+            args.extend(["--net".into(), net.to_string()]);
+        }
+    }
+    args
+}
+
+/// The app's command line for a window on a running sandbox.
+pub fn view_command(id: &str) -> Vec<String> {
+    vec!["view".to_string(), id.to_string()]
+}
+
+/// Starts this program again with `args`, as a window of its own.
+pub fn open_window(args: &[String]) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    std::process::Command::new(exe).args(args).spawn().map(drop)
+}
+
+/// `petri` next to this program: it runs the sandbox's supervisor.
+pub fn petri_near(exe: &Path) -> Result<PathBuf> {
+    let petri = exe.with_file_name(PETRI);
+    if petri.is_file() {
+        Ok(petri)
+    } else {
+        let program = exe.file_name().unwrap_or_default().to_string_lossy();
+        Err(Error::Engine(format!(
+            "{PETRI} is missing next to {program}"
+        )))
+    }
+}
+
+/// The run folder of sandbox `id`, when it is one that is running. Nothing
+/// typed as an id is ever used as a path otherwise.
+pub fn run_dir_of(paths: &DataPaths, id: &str) -> Result<PathBuf> {
+    if list_ids(paths)?.iter().any(|known| known == id) {
+        Ok(paths.run().join(id))
+    } else {
+        Err(Error::Engine(format!("no sandbox {id} is running")))
+    }
+}
+
+/// Starts a sandbox owned by this process: it closes when the app does.
+pub fn start(args: RunArgs, paths: DataPaths, ctx: egui::Context) -> Receiver<News> {
+    let (tx, rx) = channel();
+    let spawned = std::thread::Builder::new()
+        .name("petribox-start".into())
+        .spawn({
+            let tx = tx.clone();
+            move || {
+                let news = match start_owned(&args, &paths, &tx, &ctx) {
+                    Ok(status) => News::Running(status),
+                    Err(e) => News::Failed(scrub(&e.to_string())),
+                };
+                let _ = tx.send(news);
+                ctx.request_repaint();
+            }
+        });
+    if let Err(e) = spawned {
+        let _ = tx.send(News::Failed(format!("the sandbox could not start: {e}")));
+    }
+    rx
+}
+
+fn start_owned(
+    args: &RunArgs,
+    paths: &DataPaths,
+    tx: &Sender<News>,
+    ctx: &egui::Context,
+) -> Result<Status> {
+    let mut spec = config::resolve(&args.target, &overrides(args), os::host_cpus())?;
+    spec.owner_pid = Some(std::process::id());
+    let engine = petribox_engine_qemu::host_check::engine(paths, &|k| std::env::var(k).ok())?;
+    if spec.hardware.cpu_name.is_some() && !engine.capabilities().cpu_name {
+        return Err(Error::Unsupported("a CPU name on this engine".into()));
+    }
+    let exe = std::env::current_exe().map_err(|e| Error::io("finding the running program", e))?;
+    let petri = petri_near(&exe)?;
+    start_supervisor(&petri, paths, &spec, &mut |id| {
+        let _ = tx.send(News::Id(id.to_string()));
+        ctx.request_repaint();
+    })
+}
+
+/// Finds a sandbox started elsewhere.
+pub fn find(id: String, paths: DataPaths, ctx: egui::Context) -> Receiver<News> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new()
+        .name("petribox-find".into())
+        .spawn(move || {
+            let news = run_dir_of(&paths, &id)
+                .and_then(|dir| control::request(&dir, &Request::Status, REQUEST_TIMEOUT))
+                .map_or_else(|e| News::Failed(scrub(&e.to_string())), News::Running);
+            let _ = tx.send(news);
+            ctx.request_repaint();
+        });
+    rx
+}
+
+/// The numbers shown in the toolbar.
+pub fn usage(stats: &GuestStats) -> Usage {
+    Usage {
+        cpu_percent: stats.cpu_percent.clamp(0.0, 100.0).round() as u32,
+        mem_used_mb: stats.mem_used_kb / 1024,
+    }
+}
+
+/// What the stats thread hears from the sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    Usage(Usage),
+    /// The sandbox is gone.
+    Gone,
+}
+
+/// Reads the guest's numbers every two seconds until the receiver is
+/// dropped. Only a change is sent, so a steady guest repaints nothing.
+pub fn watch(run_dir: PathBuf, ctx: egui::Context) -> Receiver<Reading> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new()
+        .name("petribox-stats".into())
+        .spawn(move || {
+            let mut last = None;
+            loop {
+                let reading = if run_dir.is_dir() {
+                    control::stats(&run_dir, REQUEST_TIMEOUT)
+                        .ok()
+                        .map(|s| Reading::Usage(usage(&s)))
+                } else {
+                    Some(Reading::Gone)
+                };
+                if let Some(now) = reading
+                    && reading != last
+                {
+                    if tx.send(now).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                    last = reading;
+                }
+                if last == Some(Reading::Gone) {
+                    return;
+                }
+                std::thread::sleep(STATS_EVERY);
+            }
+        });
+    rx
+}
+
+/// Asks the sandbox to close, then closes the window.
+pub fn stop_then_close(run_dir: PathBuf, force: bool, ctx: egui::Context) {
+    let _ = std::thread::Builder::new()
+        .name("petribox-stop".into())
+        .spawn(move || {
+            // A sandbox that does not answer is closed by its supervisor once
+            // this process ends, as it owns or watches it.
+            let _ = control::request(&run_dir, &Request::Stop { force }, REQUEST_TIMEOUT);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        });
+}
+
+/// Saves the guest's screen as a PNG at `path`.
+pub fn screenshot(
+    run_dir: PathBuf,
+    path: PathBuf,
+) -> Receiver<std::result::Result<PathBuf, String>> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new()
+        .name("petribox-screenshot".into())
+        .spawn(move || {
+            let result = control::request(
+                &run_dir,
+                &Request::Screenshot { path: path.clone() },
+                Duration::from_secs(10),
+            )
+            .map(|_| path)
+            .map_err(|e| scrub(&e.to_string()));
+            let _ = tx.send(result);
+        });
+    rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(net: Option<&str>) -> RunArgs {
+        RunArgs {
+            target: "ubuntu".into(),
+            cpus: Some(4),
+            memory: Some("6G".into()),
+            cpu_name: None,
+            display: Some("1600x900".into()),
+            no_net: false,
+            net: net.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn run_options_become_petri_run_overrides() {
+        let o = overrides(&args(Some("host")));
+        assert_eq!(o.cpus, Some(4));
+        assert_eq!(o.memory.as_deref(), Some("6G"));
+        assert_eq!(o.display.as_deref(), Some("1600x900"));
+        assert_eq!(o.net, Some(NetworkMode::Host));
+        assert!(!o.headless, "the app always shows the screen");
+        assert_eq!(overrides(&args(None)).net, None);
+    }
+
+    #[test]
+    fn start_uses_the_saved_choices() {
+        assert_eq!(run_command("ubuntu", None), ["run", "ubuntu"]);
+        let choice = RunChoice {
+            cpus: Some(2),
+            memory: Some("3G".into()),
+            network: Some("none".into()),
+        };
+        assert_eq!(
+            run_command("ubuntu", Some(&choice)),
+            [
+                "run", "ubuntu", "--cpus", "2", "--memory", "3G", "--net", "none"
+            ]
+        );
+        let odd = RunChoice {
+            network: Some("--evil".into()),
+            ..RunChoice::default()
+        };
+        assert_eq!(
+            run_command("ubuntu", Some(&odd)),
+            ["run", "ubuntu"],
+            "only known networks"
+        );
+        assert_eq!(view_command("d2f610d8"), ["view", "d2f610d8"]);
+    }
+
+    #[test]
+    fn the_app_runs_petri_from_its_own_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("Petribox.exe");
+        let error = petri_near(&exe).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{PETRI} is missing next to Petribox.exe")),
+            "{error}"
+        );
+        assert!(!error.contains(&d.path().display().to_string()), "{error}");
+        std::fs::write(d.path().join(PETRI), b"").unwrap();
+        assert_eq!(petri_near(&exe).unwrap(), d.path().join(PETRI));
+    }
+
+    #[test]
+    fn only_a_running_id_is_used_as_a_path() {
+        let d = tempfile::tempdir().unwrap();
+        let paths =
+            DataPaths::resolve(&|k| (k == "PETRIBOX_HOME").then(|| d.path().display().to_string()))
+                .unwrap();
+        for id in ["d2f610d8", "..", "../images", "C:\\Windows"] {
+            assert!(run_dir_of(&paths, id).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn usage_is_rounded_and_capped() {
+        let stats = |cpu: f32, kb: u64| GuestStats {
+            cpu_percent: cpu,
+            mem_used_kb: kb,
+            mem_total_kb: 4 << 20,
+            disk_free_kb: 0,
+        };
+        assert_eq!(
+            usage(&stats(12.6, 700 * 1024)),
+            Usage {
+                cpu_percent: 13,
+                mem_used_mb: 700
+            }
+        );
+        assert_eq!(usage(&stats(250.0, 0)).cpu_percent, 100);
+        assert_eq!(usage(&stats(f32::NAN, 0)).cpu_percent, 0);
+    }
+}

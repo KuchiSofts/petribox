@@ -2,12 +2,17 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod display;
 mod mode;
 mod picker;
+mod sandbox;
+mod screen;
+mod session;
 mod settings;
 mod setup;
 mod systems;
 mod theme;
+mod toolbar;
 mod vnc;
 
 use eframe::egui;

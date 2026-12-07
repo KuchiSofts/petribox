@@ -1,8 +1,11 @@
 //! The app's window: the picker, the setup jobs it starts, and starting
-//! sandboxes.
+//! sandboxes; or, started as `run` or `view`, one sandbox's window.
 
+use crate::display::Display;
 use crate::mode::Mode;
 use crate::picker::{Action, Host, Picker};
+use crate::sandbox::{Out, Phase, Role, Sandbox};
+use crate::session::{self, News, Reading};
 use crate::settings::Settings;
 use crate::setup::{Job, JobKind, Outcome, Progress};
 use crate::systems::{CardState, catalog, issue_url};
@@ -11,6 +14,7 @@ use eframe::egui;
 use petribox_core::control::{Status, running};
 use petribox_core::images::list_images;
 use petribox_core::paths::DataPaths;
+use petribox_core::spec::NetworkMode;
 use petribox_engine_qemu::host_check::{self, HostCheck};
 use petribox_engine_qemu::locate::Whpx;
 use std::path::PathBuf;
@@ -36,6 +40,18 @@ pub struct App {
     running_read: Option<Instant>,
     /// The hypervisor feature was turned on while the app was open.
     whp_turned_on: bool,
+    /// Started as `run` or `view`: the sandbox this window shows.
+    window: Option<Window>,
+}
+
+/// A sandbox window and the threads that feed it.
+struct Window {
+    sandbox: Sandbox,
+    starting: Option<Receiver<News>>,
+    stats: Option<Receiver<Reading>>,
+    shot: Option<Receiver<Result<PathBuf, String>>>,
+    run_dir: Option<PathBuf>,
+    title: String,
 }
 
 impl App {
@@ -48,10 +64,21 @@ impl App {
         let settings = Settings::load(&settings_path);
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, settings.theme);
-        let (mode, mut problem) = match mode {
+        let (mut mode, mut problem) = match mode {
             Ok(mode) => (mode, None),
             Err(message) => (Mode::Picker, Some(message)),
         };
+        // "Open my last system right away" skips the picker.
+        if matches!(mode, Mode::Picker)
+            && settings.open_last_right_away
+            && let Some(last) = &settings.last_system
+        {
+            let mut line = vec!["Petribox".to_string()];
+            line.extend(session::run_command(last, settings.per_system.get(last)));
+            if let Ok(run) = crate::mode::parse(&line) {
+                mode = run;
+            }
+        }
         if paths.is_none() && problem.is_none() {
             problem = Some("Petribox cannot find its data folder.".into());
         }
@@ -72,8 +99,30 @@ impl App {
             running_check: None,
             running_read: None,
             whp_turned_on: false,
+            window: None,
         };
-        app.check_host(&cc.egui_ctx);
+        let ctx = &cc.egui_ctx;
+        match (app.mode.clone(), app.paths.clone()) {
+            (Mode::Run(args), Some(paths)) if app.problem.is_none() => {
+                let network = if args.no_net {
+                    NetworkMode::None
+                } else {
+                    session::overrides(&args)
+                        .net
+                        .unwrap_or(NetworkMode::Internet)
+                };
+                let sandbox = Sandbox::new(&args.target, Role::Owner { keep: false }, network);
+                let starting = session::start(args, paths, ctx.clone());
+                app.window = Some(Window::new(sandbox, starting));
+            }
+            (Mode::View { id }, Some(paths)) if app.problem.is_none() => {
+                let mut sandbox = Sandbox::new("", Role::Viewer, NetworkMode::Internet);
+                sandbox.id = Some(id.clone());
+                let found = session::find(id, paths, ctx.clone());
+                app.window = Some(Window::new(sandbox, found));
+            }
+            _ => app.check_host(ctx),
+        }
         app
     }
 
@@ -251,11 +300,19 @@ impl App {
                 }
             }
             Action::Start(key) => {
+                let line = session::run_command(&key, self.settings.per_system.get(&key));
                 self.settings.last_system = Some(key);
-                // Starting a sandbox from the picker comes with the sandbox
-                // window, in the next part of the app.
+                // Each sandbox gets a window and a process of its own; the
+                // picker stays open.
+                self.picker.notice = session::open_window(&line)
+                    .err()
+                    .map(|e| format!("The sandbox window could not open: {e}"));
             }
-            Action::OpenWindow(_id) => {}
+            Action::OpenWindow(id) => {
+                self.picker.notice = session::open_window(&session::view_command(&id))
+                    .err()
+                    .map(|e| format!("The sandbox window could not open: {e}"));
+            }
             Action::OpenIssue(issue) => {
                 ctx.open_url(egui::OpenUrl::new_tab(issue_url(issue)));
             }
@@ -271,9 +328,134 @@ fn job_line(progress: &Progress) -> String {
     }
 }
 
+impl Window {
+    fn new(sandbox: Sandbox, starting: Receiver<News>) -> Window {
+        Window {
+            sandbox,
+            starting: Some(starting),
+            stats: None,
+            shot: None,
+            run_dir: None,
+            title: String::new(),
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, paths: &DataPaths) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx, paths);
+        let title = self.sandbox.title();
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        match self.sandbox.ui(ui) {
+            Some(Out::Close) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(Out::StopAndClose { force }) => match &self.run_dir {
+                Some(dir) => session::stop_then_close(dir.clone(), force, ctx),
+                None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            },
+            Some(Out::Screenshot) => self.screenshot(),
+            None => {}
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context, paths: &DataPaths) {
+        while let Some(news) = self.starting.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            match news {
+                News::Id(id) => self.sandbox.id = Some(id),
+                News::Running(status) => {
+                    self.starting = None;
+                    self.running(status, ctx, paths);
+                }
+                News::Failed(why) => {
+                    self.starting = None;
+                    self.sandbox.phase = Phase::Failed(why);
+                }
+            }
+        }
+        while let Some(reading) = self.stats.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            match reading {
+                Reading::Usage(usage) => self.sandbox.usage = Some(usage),
+                Reading::Gone => {
+                    self.stats = None;
+                    self.sandbox.phase = Phase::Ended;
+                    self.sandbox.display = None;
+                }
+            }
+        }
+        if let Some(result) = self.shot.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.shot = None;
+            self.sandbox.notice(match result {
+                Ok(path) => format!(
+                    "Saved {}",
+                    petribox_core::paths::scrub(&path.display().to_string())
+                ),
+                Err(why) => format!("The screenshot failed: {why}"),
+            });
+        }
+    }
+
+    fn running(&mut self, status: Status, ctx: &egui::Context, paths: &DataPaths) {
+        let run_dir = paths.run().join(&status.id);
+        if let Role::Owner { .. } = self.sandbox.role {
+            self.sandbox.role = Role::Owner {
+                keep: status.persist.is_some(),
+            };
+        }
+        self.sandbox.system = status.os.to_string();
+        self.sandbox.id = Some(status.id.clone());
+        self.sandbox.network = status.network;
+        self.sandbox.phase = Phase::Running;
+        match &status.display {
+            Some(socket) => match Display::connect(socket, ctx.clone()) {
+                Ok(display) => self.sandbox.display = Some(display),
+                Err(e) => {
+                    self.sandbox.phase =
+                        Phase::Failed(format!("The screen could not be opened: {e}"))
+                }
+            },
+            None => self.sandbox.phase = Phase::Failed("This sandbox has no screen.".into()),
+        }
+        self.stats = Some(session::watch(run_dir.clone(), ctx.clone()));
+        self.run_dir = Some(run_dir);
+    }
+
+    fn screenshot(&mut self) {
+        let (Some(dir), None) = (&self.run_dir, &self.shot) else {
+            return;
+        };
+        let name = format!(
+            "{} screenshot.png",
+            crate::systems::title_of(&self.sandbox.system)
+        );
+        if let Some(path) = save_dialog(&name) {
+            self.shot = Some(session::screenshot(dir.clone(), path));
+        }
+    }
+}
+
+/// Where to save a screenshot, asked with Windows' own save dialog.
+#[cfg(windows)]
+fn save_dialog(name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Save the screenshot")
+        .set_file_name(name)
+        .add_filter("PNG picture", &["png"])
+        .save_file()
+}
+
+#[cfg(not(windows))]
+fn save_dialog(_name: &str) -> Option<PathBuf> {
+    None
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let (Some(window), Some(paths)) = (&mut self.window, &self.paths) {
+            window.ui(ui, paths);
+            return;
+        }
         egui::Panel::top("toolbar")
             .exact_size(theme::TOOLBAR_HEIGHT)
             .show(ui, |ui| {
@@ -303,6 +485,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.window.is_some() {
+            // A sandbox window changes no settings.
+            return;
+        }
         if let Some(job) = &self.job {
             job.cancel();
         }

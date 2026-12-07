@@ -101,16 +101,30 @@ impl<S: Read + Write> Client<S> {
     }
 
     pub fn request_update(&mut self, incremental: bool) -> Result<()> {
-        let mut m = vec![3, u8::from(incremental)];
-        for v in [0, 0, self.width, self.height] {
-            m.extend_from_slice(&v.to_be_bytes());
-        }
-        self.send(&m)
+        self.send(&update_request(incremental, self.width, self.height))
+    }
+
+    /// The server takes QEMU's extended key events, with scan codes.
+    pub fn ext_keys(&self) -> bool {
+        self.ext_keys
     }
 
     pub fn read_message(&mut self, fb: &mut Framebuffer) -> Result<Update> {
+        self.read_message_with(fb, &mut || Ok(()))
+    }
+
+    /// As `read_message`, and runs `on_update` as soon as a screen update
+    /// begins, before its pixels are read.
+    pub fn read_message_with(
+        &mut self,
+        fb: &mut Framebuffer,
+        on_update: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Update> {
         match read_u8(&mut self.stream)? {
-            0 => self.read_update(fb),
+            0 => {
+                on_update()?;
+                self.read_update(fb)
+            }
             1 => {
                 // Colour map entries, unused with true colour.
                 let mut head = [0u8; 5];
@@ -181,24 +195,11 @@ impl<S: Read + Write> Client<S> {
     }
 
     pub fn key(&mut self, down: bool, keysym: u32, scancode: u32) -> Result<()> {
-        let mut m;
-        if self.ext_keys {
-            m = vec![255, 0];
-            m.extend_from_slice(&u16::from(down).to_be_bytes());
-            m.extend_from_slice(&keysym.to_be_bytes());
-            m.extend_from_slice(&scancode.to_be_bytes());
-        } else {
-            m = vec![4, u8::from(down), 0, 0];
-            m.extend_from_slice(&keysym.to_be_bytes());
-        }
-        self.send(&m)
+        self.send(&key_event(self.ext_keys, down, keysym, scancode))
     }
 
     pub fn pointer(&mut self, buttons: u8, x: u16, y: u16) -> Result<()> {
-        let mut m = vec![5, buttons];
-        m.extend_from_slice(&x.to_be_bytes());
-        m.extend_from_slice(&y.to_be_bytes());
-        self.send(&m)
+        self.send(&pointer_event(buttons, x, y))
     }
 
     fn send(&mut self, message: &[u8]) -> Result<()> {
@@ -215,6 +216,41 @@ impl<S: Read + Write> Client<S> {
         }
         Ok(())
     }
+}
+
+/// A request for what changed (`incremental`) or all of a `width` x `height`
+/// screen.
+pub fn update_request(incremental: bool, width: u16, height: u16) -> Vec<u8> {
+    let mut m = vec![3, u8::from(incremental)];
+    for v in [0, 0, width, height] {
+        m.extend_from_slice(&v.to_be_bytes());
+    }
+    m
+}
+
+/// A key going down or up: with its scan code when the server takes
+/// QEMU's extended key events (`ext_keys`), else with its keysym only.
+pub fn key_event(ext_keys: bool, down: bool, keysym: u32, scancode: u32) -> Vec<u8> {
+    let mut m;
+    if ext_keys {
+        m = vec![255, 0];
+        m.extend_from_slice(&u16::from(down).to_be_bytes());
+        m.extend_from_slice(&keysym.to_be_bytes());
+        m.extend_from_slice(&scancode.to_be_bytes());
+    } else {
+        m = vec![4, u8::from(down), 0, 0];
+        m.extend_from_slice(&keysym.to_be_bytes());
+    }
+    m
+}
+
+/// The pointer at (`x`, `y`) with `buttons` held: bit 0 left, 1 middle,
+/// 2 right, 3 wheel up, 4 wheel down.
+pub fn pointer_event(buttons: u8, x: u16, y: u16) -> Vec<u8> {
+    let mut m = vec![5, buttons];
+    m.extend_from_slice(&x.to_be_bytes());
+    m.extend_from_slice(&y.to_be_bytes());
+    m
 }
 
 fn read_u8(r: &mut impl Read) -> Result<u8> {
@@ -601,5 +637,54 @@ pub(crate) mod tests {
             let (mut client, mut fb) = connect(&bytes);
             while client.read_message(&mut fb).is_ok() {}
         }
+    }
+
+    /// Connects to a running sandbox's screen and reports whether QEMU takes
+    /// extended key events. Start one first: `petri run ubuntu -d`.
+    #[test]
+    #[ignore = "needs a running sandbox"]
+    fn real_qemu_takes_extended_keys() {
+        use petribox_core::paths::DataPaths;
+        use std::time::Duration;
+        let paths = DataPaths::resolve(&|k| std::env::var(k).ok()).unwrap();
+        let running = petribox_core::control::running(&paths, Duration::from_secs(2)).unwrap();
+        let socket = running[0].display.clone().expect("a screen");
+        let stream = petribox_core::os::connect_retry(&socket, Duration::from_secs(2)).unwrap();
+        let mut client = Client::handshake(stream).unwrap();
+        client.set_encodings().unwrap();
+        let mut fb = Framebuffer::new(client.width, client.height).unwrap();
+        client.request_update(false).unwrap();
+        for n in 0..3 {
+            let update = client.read_message(&mut fb).unwrap();
+            eprintln!("message {n}: {update:?}, ext_keys {}", client.ext_keys());
+        }
+        assert!(client.ext_keys());
+        // How many changed frames QEMU sends a second, read as fast as they
+        // come, with the next one asked for as each begins.
+        let writer = std::sync::Mutex::new(client.stream.get_ref().try_clone().unwrap());
+        let (w, h) = (client.width, client.height);
+        client.request_update(true).unwrap();
+        let (mut frames, mut rects, began) = (0u32, 0usize, std::time::Instant::now());
+        while began.elapsed() < Duration::from_secs(5) {
+            let mut ask = || {
+                writer
+                    .lock()
+                    .unwrap()
+                    .write_all(&update_request(true, w, h))?;
+                Ok(())
+            };
+            if let Update::Rects(r) = client.read_message_with(&mut fb, &mut ask).unwrap()
+                && !r.is_empty()
+            {
+                frames += 1;
+                rects += r.len();
+            }
+        }
+        let secs = began.elapsed().as_secs_f64();
+        eprintln!(
+            "raw: {:.1} frames a second, {:.1} rects a frame",
+            f64::from(frames) / secs,
+            rects as f64 / f64::from(frames.max(1))
+        );
     }
 }

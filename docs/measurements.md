@@ -59,3 +59,18 @@ Measured on 2026-12-07 with the `internet` mode, Petribox's own network.
 | Image build, which installs the desktop packages with apt over this network | worked, 2.1 GB image, 694 MB idle | works |
 
 Cloudflare's test service refuses a single 100 MB request (HTTP 403), so the download is measured in four parts. A 100 MB file from Hetzner's test servers came at 17 MB/s on the host itself, which is the limit of that route, not of Petribox.
+
+## Sandbox window
+
+Measured on 2026-12-07 with Ubuntu 26.04 in the app's own window, 1920x1080 guest screen, 100% Windows scaling.
+
+| What | Result | Goal |
+|------|--------|------|
+| App window CPU with the guest at rest, over 10 s | 0 ms (owner window and a second viewer window) | no CPU when nothing changes |
+| App window memory | 121 MB (owner), 111 MB (viewer) | small |
+| Picker window CPU at rest, over 10 s | 0 ms, 86 MB | no CPU when nothing changes |
+| Frames a second the window shows, a guest window dragged in circles | 18.8 to 21.4 | 30 |
+| Frames a second QEMU sends for scrolling terminal text, read with the bare protocol client | 16.5 | for comparison |
+| Close (throwaway) to app, QEMU and run folder gone | 0.5 s | everything gone |
+
+The guest draws its desktop in software, with no GPU, and its CPU reaches 66% while a window is dragged. QEMU sends about 20 frames a second in that case, and the window shows each of them: the bare protocol client and the window measure the same rate. The 30 frames a second goal is not met, and the limit is in the guest. Asking QEMU's next frame as soon as one starts to arrive, and letting Windows keep QEMU's 1 ms timers, did not change the rate.

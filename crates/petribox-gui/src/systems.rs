@@ -73,6 +73,14 @@ pub fn catalog(images: &[ImageManifest]) -> Vec<SystemCard> {
     ]
 }
 
+/// The name a system is shown by, such as "Ubuntu 26.04" for "ubuntu".
+pub fn title_of(key: &str) -> String {
+    catalog(&[])
+        .into_iter()
+        .find(|card| card.key == key)
+        .map_or_else(|| key.to_string(), |card| card.title.to_string())
+}
+
 /// The GitHub page of an issue.
 pub fn issue_url(issue: u32) -> String {
     format!("https://github.com/KuchiSofts/petribox/issues/{issue}")
