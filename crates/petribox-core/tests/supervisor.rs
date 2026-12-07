@@ -390,7 +390,7 @@ fn copy_in_streams_progress_then_the_report() {
         let mut seen = vec![];
         let report = copy_in(
             &paths.run().join(&id),
-            &[file.clone()],
+            std::slice::from_ref(&file),
             &mut |done, total| {
                 seen.push((done, total));
                 true
@@ -422,7 +422,7 @@ fn a_caller_that_hangs_up_cancels_the_copy() {
     fs::write(&file, "hello").unwrap();
     while_running(&paths, &eng, spec(), || {
         let id = wait_for_state(&paths, State::Ready);
-        let answer = copy_in(&paths.run().join(&id), &[file.clone()], &mut |_, _| false);
+        let answer = copy_in(&paths.run().join(&id), std::slice::from_ref(&file), &mut |_, _| false);
         assert_eq!(answer.unwrap_err().code(), "cancelled");
         let deadline = Instant::now() + 5 * SECOND;
         while !eng.copy_cancelled.load(Ordering::SeqCst) {
