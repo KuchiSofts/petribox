@@ -14,8 +14,12 @@ pub enum GuestOs {
 }
 
 impl GuestOs {
-    pub const ALL: [GuestOs; 4] =
-        [GuestOs::Ubuntu, GuestOs::Windows11, GuestOs::WindowsXp, GuestOs::Android];
+    pub const ALL: [GuestOs; 4] = [
+        GuestOs::Ubuntu,
+        GuestOs::Windows11,
+        GuestOs::WindowsXp,
+        GuestOs::Android,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -37,7 +41,10 @@ impl FromStr for GuestOs {
     type Err = ();
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        GuestOs::ALL.into_iter().find(|os| os.as_str() == s).ok_or(())
+        GuestOs::ALL
+            .into_iter()
+            .find(|os| os.as_str() == s)
+            .ok_or(())
     }
 }
 

@@ -19,14 +19,19 @@ fn main() -> ExitCode {
 }
 
 fn privacy_check(staged: bool) -> ExitCode {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask sits in the repo");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repo");
     match privacy::scan_repo(root, staged) {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
         Ok(findings) => {
             for finding in &findings {
                 eprintln!("{finding}");
             }
-            eprintln!("privacy-check: {} finding(s). Nothing personal may be committed.", findings.len());
+            eprintln!(
+                "privacy-check: {} finding(s). Nothing personal may be committed.",
+                findings.len()
+            );
             ExitCode::FAILURE
         }
         Err(error) => {
