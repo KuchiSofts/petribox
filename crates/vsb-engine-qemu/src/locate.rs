@@ -123,7 +123,8 @@ pub fn find_with(
     candidates.extend(set("VSB_QEMU_DIR").map(PathBuf::from));
     candidates.extend(installed_engines(&paths.engines()));
     if let Some(search_path) = set("PATH") {
-        candidates.extend(std::env::split_paths(&search_path));
+        // A relative entry points into whatever folder vsb was started from.
+        candidates.extend(std::env::split_paths(&search_path).filter(|dir| dir.is_absolute()));
     }
     candidates.extend(set("ProgramFiles").map(|folder| PathBuf::from(folder).join("qemu")));
     candidates
@@ -262,6 +263,40 @@ mod tests {
         );
         assert_eq!(parse_version("QEMU emulator version 11.1\n"), None);
         assert_eq!(parse_version("nonsense"), None);
+    }
+
+    /// A relative folder on PATH, such as `.`, means "the current folder".
+    /// A QEMU someone left there must never be run.
+    #[test]
+    fn a_relative_folder_on_path_is_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: d.path().join("home"),
+        };
+        // Tests run in the crate folder, so this name is a real relative path.
+        let here = tempfile::Builder::new()
+            .prefix(".vsb-test-")
+            .tempdir_in(".")
+            .unwrap();
+        fake(here.path());
+        let relative = here
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(Path::new(&relative).join(SYSTEM_PROGRAM).is_file());
+        let asked = std::cell::Cell::new(0);
+        let new = |_: &Path| {
+            asked.set(asked.get() + 1);
+            Some((11, 1, 0))
+        };
+        let env = |k: &str| (k == "PATH").then(|| relative.clone());
+        assert!(matches!(
+            find_with(&paths, &env, &new),
+            Err(Error::MissingEngine)
+        ));
+        assert_eq!(asked.get(), 0, "the program in the relative folder was run");
     }
 
     #[test]
