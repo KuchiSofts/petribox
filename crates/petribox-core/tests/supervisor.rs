@@ -1,0 +1,686 @@
+//! The whole life of a sandbox, driven with an engine that starts no real
+//! virtual machine.
+
+use petribox_core::config::resolve;
+use petribox_core::control::{Request, State, Status, request};
+use petribox_core::engine::{Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
+use petribox_core::os::UnixStream;
+use petribox_core::paths::DataPaths;
+use petribox_core::rundir::{RunDir, list_ids};
+use petribox_core::spec::{GuestOs, VmSpec};
+use petribox_core::supervisor::{GRACEFUL_WAIT, Supervise, supervise};
+use petribox_core::{Error, Result};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Default)]
+struct FakeEngine {
+    ready_after: Option<Duration>,
+    exit_after: Option<Duration>,
+    fail_launch: bool,
+    fail_overlay: bool,
+    fail_screenshot: bool,
+    shutdown_takes: Duration,
+    shutdowns: Arc<Mutex<Vec<ShutdownMode>>>,
+    overlays: Arc<AtomicUsize>,
+    vms_alive: Arc<AtomicUsize>,
+}
+
+impl FakeEngine {
+    fn ready_then_exit(ready_ms: u64, exit_ms: u64) -> Self {
+        FakeEngine {
+            ready_after: Some(Duration::from_millis(ready_ms)),
+            exit_after: Some(Duration::from_millis(exit_ms)),
+            ..Default::default()
+        }
+    }
+
+    fn ready_forever(ready_ms: u64) -> Self {
+        FakeEngine {
+            ready_after: Some(Duration::from_millis(ready_ms)),
+            ..Default::default()
+        }
+    }
+
+    fn silent() -> Self {
+        FakeEngine::default()
+    }
+
+    fn failing() -> Self {
+        FakeEngine {
+            fail_launch: true,
+            ..Default::default()
+        }
+    }
+
+    fn shutdowns(&self) -> Vec<ShutdownMode> {
+        self.shutdowns.lock().unwrap().clone()
+    }
+}
+
+impl Engine for FakeEngine {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            cpu_name: true,
+            agent: false,
+            snapshot_start: false,
+        }
+    }
+
+    fn create_overlay(&self, backing: &Path, overlay: &Path) -> Result<()> {
+        assert!(backing.is_file(), "the overlay is made on the image");
+        self.overlays.fetch_add(1, Ordering::SeqCst);
+        fs::write(overlay, "").unwrap();
+        if self.fail_overlay {
+            return Err(Error::Engine("the disk could not be made".into()));
+        }
+        Ok(())
+    }
+
+    fn launch(&self, _spec: &VmSpec, run: &RunDir, disk: &Path) -> Result<Box<dyn Vm>> {
+        assert!(disk.is_file(), "the disk exists before the machine starts");
+        let socket = fs::symlink_metadata(run.path.join("ctl.sock"));
+        assert!(socket.is_ok(), "the control socket comes first");
+        if self.fail_launch {
+            return Err(Error::Engine("the machine did not start".into()));
+        }
+        self.vms_alive.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeVm {
+            engine: self.clone(),
+            born: Instant::now(),
+            reported: false,
+            stopped: false,
+        }))
+    }
+}
+
+struct FakeVm {
+    engine: FakeEngine,
+    born: Instant,
+    reported: bool,
+    stopped: bool,
+}
+
+fn facts() -> GuestFacts {
+    GuestFacts {
+        cpus: 4,
+        mem_total_kb: 4_005_432,
+        mem_used_kb: 612_344,
+        nics: 1,
+        cpu_name: "Fake CPU".into(),
+    }
+}
+
+impl Vm for FakeVm {
+    fn pid(&self) -> u32 {
+        4242
+    }
+
+    fn poll_ready(&mut self) -> Result<Option<GuestFacts>> {
+        let due = self
+            .engine
+            .ready_after
+            .is_some_and(|after| self.born.elapsed() >= after);
+        if due && !self.reported {
+            self.reported = true;
+            return Ok(Some(facts()));
+        }
+        Ok(None)
+    }
+
+    fn try_wait_exit(&mut self) -> Result<Option<i32>> {
+        let ended = self
+            .engine
+            .exit_after
+            .is_some_and(|after| self.born.elapsed() >= after);
+        Ok((self.stopped || ended).then_some(0))
+    }
+
+    fn screenshot(&mut self, dest: &Path) -> Result<()> {
+        if self.engine.fail_screenshot {
+            return Err(Error::Engine(format!("could not write {}", dest.display())));
+        }
+        fs::write(dest, "png").unwrap();
+        Ok(())
+    }
+
+    fn shutdown(&mut self, mode: ShutdownMode) -> Result<()> {
+        self.engine.shutdowns.lock().unwrap().push(mode);
+        thread::sleep(self.engine.shutdown_takes);
+        self.stopped = true;
+        Ok(())
+    }
+}
+
+impl Drop for FakeVm {
+    fn drop(&mut self) {
+        self.engine.vms_alive.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A data folder in a temporary place that already holds an Ubuntu image.
+struct Home {
+    _dir: tempfile::TempDir,
+    paths: DataPaths,
+}
+
+impl Deref for Home {
+    type Target = DataPaths;
+    fn deref(&self) -> &DataPaths {
+        &self.paths
+    }
+}
+
+fn setup() -> Home {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = DataPaths {
+        root: dir.path().join("data"),
+    };
+    let golden = paths.golden_disk(GuestOs::Ubuntu);
+    fs::create_dir_all(golden.parent().unwrap()).unwrap();
+    fs::write(golden, "").unwrap();
+    Home { _dir: dir, paths }
+}
+
+fn spec() -> VmSpec {
+    resolve("ubuntu", &Default::default(), 16).unwrap()
+}
+
+fn kept(name: &str) -> VmSpec {
+    VmSpec {
+        persist: Some(name.into()),
+        ..spec()
+    }
+}
+
+fn job<'a>(paths: &'a DataPaths, engine: &'a FakeEngine, spec: VmSpec) -> Supervise<'a> {
+    Supervise {
+        paths,
+        engine,
+        spec,
+        started: Instant::now(),
+        ready_timeout: Duration::from_millis(300),
+        stop: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+/// Everything in the run folder, whatever its name.
+fn run_ids(paths: &DataPaths) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(paths.run()) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn ask(paths: &DataPaths, id: &str, req: &Request) -> Result<Status> {
+    request(&paths.run().join(id), req, SECOND)
+}
+
+fn wait_for_state(paths: &DataPaths, state: State) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        for id in list_ids(paths).unwrap_or_default() {
+            if ask(paths, &id, &Request::Status).is_ok_and(|status| status.state == state) {
+                return id;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no sandbox reached {state:?}");
+}
+
+/// Runs a sandbox on another thread while `client` talks to it. The sandbox
+/// is told to stop when `client` is done, however it ended.
+fn with_running<R>(
+    paths: &DataPaths,
+    engine: &FakeEngine,
+    spec: VmSpec,
+    client: impl FnOnce() -> R,
+) -> (Result<Status>, R) {
+    let job = job(paths, engine, spec);
+    let stop = job.stop.clone();
+    thread::scope(|scope| {
+        let sandbox = scope.spawn(move || supervise(job, &mut |_| {}));
+        let outcome = catch_unwind(AssertUnwindSafe(client));
+        stop.store(true, Ordering::SeqCst);
+        let result = sandbox.join().unwrap();
+        match outcome {
+            Ok(value) => (result, value),
+            Err(panic) => resume_unwind(panic),
+        }
+    })
+}
+
+/// `with_running` for a sandbox that must close without an error.
+fn while_running<R>(
+    paths: &DataPaths,
+    engine: &FakeEngine,
+    spec: VmSpec,
+    client: impl FnOnce() -> R,
+) -> R {
+    let (result, value) = with_running(paths, engine, spec, client);
+    result.unwrap();
+    value
+}
+
+#[test]
+fn throwaway_run_leaves_nothing() {
+    let (paths, eng) = (setup(), FakeEngine::ready_then_exit(50, 300));
+    let mut seen = vec![];
+    let last = supervise(job(&paths, &eng, spec()), &mut |s| seen.push(s.state)).unwrap();
+    assert!(run_ids(&paths).is_empty());
+    assert_eq!(seen, [State::Starting, State::Ready, State::Closing]);
+    assert_eq!(last.state, State::Closing);
+    assert_eq!(last.facts, Some(facts()));
+    assert!(
+        eng.shutdowns().is_empty(),
+        "the machine had ended by itself"
+    );
+    assert_eq!(eng.vms_alive.load(Ordering::SeqCst), 0);
+    assert!(
+        !paths.sandboxes().exists(),
+        "a throwaway sandbox keeps nothing"
+    );
+}
+
+#[test]
+fn persistent_disk_survives() {
+    let (paths, eng) = (setup(), FakeEngine::ready_then_exit(50, 300));
+    supervise(job(&paths, &eng, kept("box-1")), &mut |_| {}).unwrap();
+    let dir = paths.sandbox_dir("box-1");
+    assert!(dir.join("disk.qcow2").exists() && dir.join("sandbox.json").exists());
+    assert!(
+        fs::read_to_string(dir.join("sandbox.json"))
+            .unwrap()
+            .contains("ubuntu")
+    );
+    assert!(run_ids(&paths).is_empty());
+
+    fs::write(dir.join("disk.qcow2"), "what the guest wrote").unwrap();
+    supervise(job(&paths, &eng, kept("box-1")), &mut |_| {}).unwrap();
+    assert_eq!(
+        eng.overlays.load(Ordering::SeqCst),
+        1,
+        "the second run uses the same disk"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("disk.qcow2")).unwrap(),
+        "what the guest wrote"
+    );
+}
+
+#[test]
+fn stop_request_closes_a_throwaway_with_kill() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    let (result, reply) = with_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        ask(&paths, &id, &Request::Stop { force: false }).unwrap()
+    });
+    assert_eq!(reply.state, State::Closing);
+    assert_eq!(result.unwrap().state, State::Closing);
+    assert_eq!(eng.shutdowns(), [ShutdownMode::Kill]);
+    assert!(run_ids(&paths).is_empty());
+}
+
+#[test]
+fn persistent_stop_is_graceful_unless_forced() {
+    for (force, expected) in [
+        (
+            false,
+            ShutdownMode::Graceful {
+                wait: GRACEFUL_WAIT,
+            },
+        ),
+        (true, ShutdownMode::Kill),
+    ] {
+        let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+        let (result, _) = with_running(&paths, &eng, kept("box-1"), || {
+            let id = wait_for_state(&paths, State::Ready);
+            ask(&paths, &id, &Request::Stop { force }).unwrap();
+        });
+        result.unwrap();
+        assert_eq!(eng.shutdowns(), [expected], "force = {force}");
+    }
+}
+
+#[test]
+fn same_name_twice_is_busy() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    while_running(&paths, &eng, kept("box-1"), || {
+        let first = wait_for_state(&paths, State::Ready);
+        let second = supervise(job(&paths, &eng, kept("box-1")), &mut |_| {});
+        assert!(matches!(second, Err(Error::Busy(name)) if name == "box-1"));
+        assert_eq!(run_ids(&paths), [first], "the refused start left no folder");
+    });
+    // The name is free again once the first one has closed.
+    let again = FakeEngine::ready_then_exit(10, 50);
+    supervise(job(&paths, &again, kept("box-1")), &mut |_| {}).unwrap();
+}
+
+#[test]
+fn stop_flag_closes() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    let job = job(&paths, &eng, spec());
+    let stop = job.stop.clone();
+    let (last, waited) = thread::scope(|scope| {
+        let helper = scope.spawn(|| {
+            // Set the flag also when the wait fails, or `supervise` never ends.
+            let waited = catch_unwind(AssertUnwindSafe(|| wait_for_state(&paths, State::Ready)));
+            stop.store(true, Ordering::SeqCst);
+            waited
+        });
+        let last = supervise(job, &mut |_| {});
+        (last, helper.join().unwrap())
+    });
+    if let Err(panic) = waited {
+        resume_unwind(panic);
+    }
+    assert_eq!(last.unwrap().state, State::Closing);
+    assert_eq!(eng.shutdowns(), [ShutdownMode::Kill]);
+    assert!(run_ids(&paths).is_empty());
+}
+
+#[test]
+fn missing_image_is_reported() {
+    let paths = setup();
+    fs::remove_file(paths.golden_disk(GuestOs::Ubuntu)).unwrap();
+    let result = supervise(
+        job(&paths, &FakeEngine::ready_forever(50), spec()),
+        &mut |_| {},
+    );
+    assert!(matches!(result, Err(Error::MissingImage(GuestOs::Ubuntu))));
+    assert!(run_ids(&paths).is_empty());
+}
+
+#[test]
+fn failed_launch_cleans_up() {
+    let paths = setup();
+    let mut seen = vec![];
+    let result = supervise(job(&paths, &FakeEngine::failing(), spec()), &mut |s| {
+        seen.push(s.state)
+    });
+    assert!(matches!(result, Err(Error::Engine(_))));
+    assert!(run_ids(&paths).is_empty());
+    assert!(
+        seen.is_empty(),
+        "a sandbox that never started reports no state"
+    );
+}
+
+#[test]
+fn a_failed_overlay_leaves_no_disk() {
+    let paths = setup();
+    let eng = FakeEngine {
+        fail_overlay: true,
+        ..FakeEngine::ready_forever(50)
+    };
+    let result = supervise(job(&paths, &eng, kept("box-1")), &mut |_| {});
+    assert!(matches!(result, Err(Error::Engine(_))));
+    assert!(
+        !paths.sandbox_dir("box-1").join("disk.qcow2").exists(),
+        "a half-made disk is never used"
+    );
+    assert!(run_ids(&paths).is_empty());
+}
+
+#[test]
+fn silent_guest_becomes_unresponsive_and_can_be_stopped() {
+    let (paths, eng) = (setup(), FakeEngine::silent());
+    let (result, status) = with_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Unresponsive);
+        let status = ask(&paths, &id, &Request::Status).unwrap();
+        ask(&paths, &id, &Request::Stop { force: false }).unwrap();
+        status
+    });
+    assert_eq!((status.facts, status.start_ms), (None, None));
+    result.unwrap();
+    assert!(run_ids(&paths).is_empty());
+}
+
+#[test]
+fn a_late_guest_still_becomes_ready() {
+    let (paths, eng) = (setup(), FakeEngine::ready_then_exit(600, 900));
+    let mut seen = vec![];
+    supervise(job(&paths, &eng, spec()), &mut |s| seen.push(s.state)).unwrap();
+    assert_eq!(
+        seen,
+        [
+            State::Starting,
+            State::Unresponsive,
+            State::Ready,
+            State::Closing
+        ]
+    );
+}
+
+#[test]
+fn status_reports_the_sandbox() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    let headless = VmSpec {
+        headless: true,
+        ..kept("box-1")
+    };
+    let before = Instant::now();
+    let (_, (id, status, seen)) = with_running(&paths, &eng, headless, || {
+        let id = wait_for_state(&paths, State::Ready);
+        let status = ask(&paths, &id, &Request::Status).unwrap();
+        (id, status, before.elapsed())
+    });
+    assert_eq!(
+        (status.id, status.os, status.state),
+        (id, GuestOs::Ubuntu, State::Ready)
+    );
+    assert_eq!(
+        (status.pid, status.supervisor_pid),
+        (4242, std::process::id())
+    );
+    assert_eq!(
+        (status.persist.as_deref(), status.headless),
+        (Some("box-1"), true)
+    );
+    assert_eq!(status.facts, Some(facts()));
+    // From the supervisor's start, so at least the engine's 50 ms, and
+    // never more than the test saw pass. Setup is counted too, and it takes
+    // seconds when many tests start sandboxes at once.
+    let start_ms = u128::from(status.start_ms.unwrap());
+    assert!(
+        (50..=seen.as_millis()).contains(&start_ms),
+        "{start_ms} {seen:?}"
+    );
+}
+
+#[test]
+fn screenshot_request_reaches_the_vm() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    let shot = paths.root.join("shot.png");
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let status = ask(&paths, &id, &Request::Screenshot { path: shot.clone() }).unwrap();
+        assert_eq!(status.state, State::Ready);
+        assert!(shot.exists());
+    });
+}
+
+#[test]
+fn a_failed_screenshot_is_only_the_callers_problem() {
+    let paths = setup();
+    let eng = FakeEngine {
+        fail_screenshot: true,
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let shot = paths.root.join("shot.png");
+        let error = ask(&paths, &id, &Request::Screenshot { path: shot }).unwrap_err();
+        assert_eq!(error.code(), "engine");
+        assert!(error.to_string().contains("could not write"), "{error}");
+        assert_eq!(
+            ask(&paths, &id, &Request::Status).unwrap().state,
+            State::Ready
+        );
+    });
+}
+
+#[test]
+fn errors_and_the_log_do_not_name_the_home_folder() {
+    let Some(home) = petribox_core::paths::home_dir() else {
+        return;
+    };
+    let home_text = home.to_string_lossy().into_owned();
+    let paths = setup();
+    let eng = FakeEngine {
+        fail_screenshot: true,
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let error = ask(
+            &paths,
+            &id,
+            &Request::Screenshot {
+                path: home.join("shot.png"),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            !error.to_string().contains(&home_text),
+            "the reply names the home folder"
+        );
+        assert!(error.to_string().contains('~'), "{error}");
+        let log = fs::read_to_string(paths.run().join(&id).join("supervisor.log")).unwrap();
+        assert!(log.contains("ready") && log.contains("screenshot"), "{log}");
+        assert!(!log.contains(&home_text), "the log names the home folder");
+    });
+}
+
+fn raw_exchange(paths: &DataPaths, id: &str, line: &str) -> String {
+    let mut stream = UnixStream::connect(paths.run().join(id).join("ctl.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream.write_all(line.as_bytes()).unwrap();
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn a_request_that_is_not_understood_gets_an_error() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        for line in ["{\"cmd\":\"dance\"}\n", "hello\n"] {
+            let reply: serde_json::Value =
+                serde_json::from_str(&raw_exchange(&paths, &id, line)).unwrap();
+            assert_eq!(reply["error"]["code"], "unsupported", "{line}");
+        }
+        assert_eq!(
+            ask(&paths, &id, &Request::Status).unwrap().state,
+            State::Ready
+        );
+    });
+}
+
+#[test]
+fn a_silent_client_does_not_block_the_others() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let _silent = UnixStream::connect(paths.run().join(&id).join("ctl.sock")).unwrap();
+        let status = request(
+            &paths.run().join(&id),
+            &Request::Status,
+            Duration::from_secs(4),
+        );
+        assert_eq!(status.unwrap().state, State::Ready);
+    });
+}
+
+#[test]
+fn status_answers_while_a_kept_sandbox_closes() {
+    let paths = setup();
+    let eng = FakeEngine {
+        shutdown_takes: Duration::from_millis(1500),
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, kept("box-1"), || {
+        let id = wait_for_state(&paths, State::Ready);
+        ask(&paths, &id, &Request::Stop { force: false }).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            ask(&paths, &id, &Request::Status).unwrap().state,
+            State::Closing
+        );
+        let shot = Request::Screenshot {
+            path: paths.root.join("late.png"),
+        };
+        assert!(
+            ask(&paths, &id, &shot).is_err(),
+            "no screenshot of a machine that is closing"
+        );
+        assert_eq!(
+            ask(&paths, &id, &Request::Stop { force: true })
+                .unwrap()
+                .state,
+            State::Closing
+        );
+    });
+    assert_eq!(
+        eng.shutdowns(),
+        [ShutdownMode::Graceful {
+            wait: GRACEFUL_WAIT
+        }]
+    );
+}
+
+#[test]
+fn a_name_that_holds_another_system_is_refused() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    let dir = paths.sandbox_dir("box-1");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("sandbox.json"), r#"{"os":"windows11"}"#).unwrap();
+    let result = supervise(job(&paths, &eng, kept("box-1")), &mut |_| {});
+    assert!(matches!(result, Err(Error::Config { field, .. }) if field == "name"));
+    assert!(!dir.join("disk.qcow2").exists() && run_ids(&paths).is_empty());
+    assert!(
+        fs::read_to_string(dir.join("sandbox.json"))
+            .unwrap()
+            .contains("windows11")
+    );
+}
+
+#[test]
+fn a_name_that_is_a_path_is_refused() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    for name in ["..", "../out", "a/b", "", "Box"] {
+        let result = supervise(job(&paths, &eng, kept(name)), &mut |_| {});
+        assert!(matches!(result, Err(Error::Config { .. })), "{name:?}");
+    }
+    assert!(run_ids(&paths).is_empty() && !paths.sandboxes().exists());
+    assert_eq!(eng.overlays.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn dead_socket_answers_fast() {
+    let paths = setup();
+    let dir = paths.run().join("aaaa0000");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("ctl.sock"), "").unwrap();
+    let started = Instant::now();
+    let result = request(&dir, &Request::Status, SECOND);
+    assert!(matches!(result, Err(Error::NoSuchSandbox(id)) if id == "aaaa0000"));
+    assert!(started.elapsed() < Duration::from_millis(1500));
+    let missing = request(&paths.run().join("bbbb1111"), &Request::Status, SECOND);
+    assert!(matches!(missing, Err(Error::NoSuchSandbox(id)) if id == "bbbb1111"));
+}

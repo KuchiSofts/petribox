@@ -4,7 +4,7 @@
 *.img
 *.iso
 *.partial
-/vsb-report*
+/petribox-report*
 *.local.toml
 .env
 .claude/settings.local.json

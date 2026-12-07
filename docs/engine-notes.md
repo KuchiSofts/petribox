@@ -32,7 +32,7 @@ QEMU 11.1.0, installer qemu-w64-setup-20260811.exe, checked 2026-12-07 on Window
 
 ## Starting the kernel directly
 
-- The image build attaches a second, writable 128 MiB FAT disk labelled `VSBEXPORT` at the install boot. The last step of the install copies `/boot/vmlinuz` and `/boot/initrd.img` onto it (`cp -L`, because both names are links to the versioned files). The host copies them beside `disk.qcow2` and names them in the manifest.
+- The image build attaches a second, writable 128 MiB FAT disk labelled `PETRIEXPORT` at the install boot. The last step of the install copies `/boot/vmlinuz` and `/boot/initrd.img` onto it (`cp -L`, because both names are links to the versioned files). The host copies them beside `disk.qcow2` and names them in the manifest.
 - Every sandbox, and the build's measuring boot, then starts with `-kernel`, `-initrd` and `-append "root=LABEL=cloudimg-rootfs ro quiet console=tty1 console=ttyS0"`, the words GRUB passes in the built image. QEMU loads the kernel through its own small BIOS, and there is no UEFI firmware, no firmware settings file and no GRUB.
 - The median start went from 20.9 s to 16.1 s (`docs/measurements.md`).
 - An image built before this has no kernel in its manifest and starts through the firmware as before.
@@ -40,7 +40,7 @@ QEMU 11.1.0, installer qemu-w64-setup-20260811.exe, checked 2026-12-07 on Window
 
 ## The Windows hypervisor
 
-- QEMU's `-accel whpx` works when Windows runs on its hypervisor. On the test PC the optional feature "Windows Hypervisor Platform" reads as off and "Virtual Machine Platform" is on, and the accelerator works. So the state of that one feature does not decide it. `vsb setup` starts a paused machine for 3 seconds and takes that as the answer.
+- QEMU's `-accel whpx` works when Windows runs on its hypervisor. On the test PC the optional feature "Windows Hypervisor Platform" reads as off and "Virtual Machine Platform" is on, and the accelerator works. So the state of that one feature does not decide it. `petri setup` starts a paused machine for 3 seconds and takes that as the answer.
 - The check must use a real machine type. `-accel whpx -machine none` stops with an internal error on every host.
 - QEMU prints `warning: Ignoring request for interrupt vector 0` once at each start under this accelerator. It is harmless.
 - A paused machine with the default flags is up, with both sockets open, about 0.4 s after QEMU starts.
