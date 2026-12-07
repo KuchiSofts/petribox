@@ -6,7 +6,7 @@ use smoltcp::wire::{
     DhcpMessageType, DhcpPacket, DhcpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
     EthernetRepr, IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
 };
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 pub const LEASE_SECONDS: u32 = 86_400;
 const SERVER_PORT: u16 = 67;
@@ -63,9 +63,8 @@ pub fn answer(frame: &[u8]) -> Option<Vec<u8>> {
     };
     Some(udp_frame(
         request.client_hardware_address,
-        Ipv4Addr::BROADCAST,
-        SERVER_PORT,
-        CLIENT_PORT,
+        SocketAddrV4::new(GATEWAY, SERVER_PORT),
+        SocketAddrV4::new(Ipv4Addr::BROADCAST, CLIENT_PORT),
         reply.buffer_len(),
         |payload| {
             let _ = reply.emit(&mut DhcpPacket::new_unchecked(payload));
@@ -80,16 +79,19 @@ fn heapless_dns() -> heapless::Vec<Ipv4Addr, 3> {
 /// An Ethernet frame from the gateway carrying one UDP datagram.
 pub(crate) fn udp_frame(
     to_mac: EthernetAddress,
-    to_ip: Ipv4Addr,
-    src_port: u16,
-    dst_port: u16,
+    from: SocketAddrV4,
+    to: SocketAddrV4,
     payload_len: usize,
     emit_payload: impl FnOnce(&mut [u8]),
 ) -> Vec<u8> {
     let caps = ChecksumCapabilities::default();
-    let udp = UdpRepr { src_port, dst_port };
+    let udp = UdpRepr {
+        src_port: from.port(),
+        dst_port: to.port(),
+    };
+    let (from_ip, to_ip) = (*from.ip(), *to.ip());
     let ip = Ipv4Repr {
-        src_addr: GATEWAY,
+        src_addr: from_ip,
         dst_addr: to_ip,
         next_header: IpProtocol::Udp,
         payload_len: udp.header_len() + payload_len,
@@ -108,7 +110,7 @@ pub(crate) fn udp_frame(
     let mut udpp = UdpPacket::new_unchecked(ipp.payload_mut());
     udp.emit(
         &mut udpp,
-        &IpAddress::Ipv4(GATEWAY),
+        &IpAddress::Ipv4(from_ip),
         &IpAddress::Ipv4(to_ip),
         payload_len,
         emit_payload,

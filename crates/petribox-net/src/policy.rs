@@ -23,6 +23,7 @@ pub fn is_public(ip: Ipv4Addr) -> bool {
         .any(|&(net, bits)| ip >> (32 - bits) == net >> (32 - bits))
 }
 
+#[derive(Debug, Clone)]
 pub struct Policy {
     host: Vec<Ipv4Addr>,
 }

@@ -9,6 +9,8 @@ pub mod dhcp;
 pub mod dns;
 pub mod link;
 pub mod policy;
+pub mod serve;
+pub mod tcp;
 pub mod udp;
 
 use smoltcp::wire::EthernetAddress;

@@ -10,3 +10,6 @@ description = "The guest network: internet only, never the host or the local net
 [dependencies]
 heapless = "0.9"
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp"] }
+
+[dev-dependencies]
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"] }
