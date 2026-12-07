@@ -373,13 +373,19 @@ fn stop_flag_closes() {
     let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
     let job = job(&paths, &eng, spec());
     let stop = job.stop.clone();
-    let last = thread::scope(|scope| {
-        scope.spawn(|| {
-            wait_for_state(&paths, State::Ready);
+    let (last, waited) = thread::scope(|scope| {
+        let helper = scope.spawn(|| {
+            // Set the flag also when the wait fails, or `supervise` never ends.
+            let waited = catch_unwind(AssertUnwindSafe(|| wait_for_state(&paths, State::Ready)));
             stop.store(true, Ordering::SeqCst);
+            waited
         });
-        supervise(job, &mut |_| {})
+        let last = supervise(job, &mut |_| {});
+        (last, helper.join().unwrap())
     });
+    if let Err(panic) = waited {
+        resume_unwind(panic);
+    }
     assert_eq!(last.unwrap().state, State::Closing);
     assert_eq!(eng.shutdowns(), [ShutdownMode::Kill]);
     assert!(run_ids(&paths).is_empty());
@@ -465,10 +471,11 @@ fn status_reports_the_sandbox() {
         headless: true,
         ..kept("box-1")
     };
-    let (_, (id, status)) = with_running(&paths, &eng, headless, || {
+    let before = Instant::now();
+    let (_, (id, status, seen)) = with_running(&paths, &eng, headless, || {
         let id = wait_for_state(&paths, State::Ready);
         let status = ask(&paths, &id, &Request::Status).unwrap();
-        (id, status)
+        (id, status, before.elapsed())
     });
     assert_eq!(
         (status.id, status.os, status.state),
@@ -483,8 +490,14 @@ fn status_reports_the_sandbox() {
         (Some("box-1"), true)
     );
     assert_eq!(status.facts, Some(facts()));
-    let start_ms = status.start_ms.unwrap();
-    assert!((50..5000).contains(&start_ms), "{start_ms}");
+    // From the supervisor's start, so at least the engine's 50 ms, and
+    // never more than the test saw pass. Setup is counted too, and it takes
+    // seconds when many tests start sandboxes at once.
+    let start_ms = u128::from(status.start_ms.unwrap());
+    assert!(
+        (50..=seen.as_millis()).contains(&start_ms),
+        "{start_ms} {seen:?}"
+    );
 }
 
 #[test]
