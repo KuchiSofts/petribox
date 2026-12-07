@@ -2,12 +2,15 @@
 //! interface every VM engine implements.
 
 pub mod config;
+pub mod control;
 pub mod engine;
 pub mod error;
 pub mod fetch;
+pub mod images;
 pub mod os;
 pub mod paths;
 pub mod rundir;
 pub mod spec;
+pub mod supervisor;
 
 pub use error::{Error, Result};

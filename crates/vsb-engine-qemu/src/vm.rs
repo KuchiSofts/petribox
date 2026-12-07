@@ -417,4 +417,77 @@ mod tests {
         drop(vm); // no shutdown call: this is what a crash of the owner looks like
         run.remove().unwrap(); // only works once QEMU has let go of its files
     }
+
+    /// The supervisor from the core crate with the real engine: the sandbox
+    /// starts, answers over its control socket and leaves nothing behind.
+    #[test]
+    #[ignore = "needs QEMU"]
+    fn real_sandbox_under_the_supervisor_leaves_nothing() {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vsb_core::control::{Request, State, request};
+        use vsb_core::rundir::list_ids;
+        use vsb_core::supervisor::{Supervise, supervise};
+
+        let real = real("tcg");
+        let image = real.paths.golden_disk(real.spec.os);
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        let made = os::quiet_command(&real.engine.install.img())
+            .args(["create", "-q", "-f", "qcow2"])
+            .arg(&image)
+            .arg("1G")
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let job = Supervise {
+            paths: &real.paths,
+            engine: &real.engine,
+            spec: real.spec.clone(),
+            started: Instant::now(),
+            ready_timeout: Duration::from_millis(500),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let stop = job.stop.clone();
+        let ask = |dir: &Path, req: &Request| request(dir, req, Duration::from_secs(5));
+
+        let (last, seen) = std::thread::scope(|scope| {
+            let sandbox = scope.spawn(move || {
+                let mut seen = Vec::new();
+                let last = supervise(job, &mut |status| seen.push(status.state));
+                (last, seen)
+            });
+            let checked = catch_unwind(AssertUnwindSafe(|| {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let (dir, status) = loop {
+                    assert!(Instant::now() < deadline, "the sandbox never answered");
+                    if let Some(id) = list_ids(&real.paths).unwrap().first() {
+                        let dir = real.paths.run().join(id);
+                        if let Ok(status) = ask(&dir, &Request::Status)
+                            && status.state == State::Unresponsive
+                        {
+                            break (dir, status);
+                        }
+                    }
+                    sleep(POLL);
+                };
+                assert!(status.pid > 0 && status.facts.is_none());
+                let shot = real.paths.root.join("shot.png");
+                ask(&dir, &Request::Screenshot { path: shot.clone() }).unwrap();
+                assert_eq!(&std::fs::read(&shot).unwrap()[..4], b"\x89PNG");
+                let reply = ask(&dir, &Request::Stop { force: false }).unwrap();
+                assert_eq!(reply.state, State::Closing);
+            }));
+            stop.store(true, Ordering::SeqCst);
+            let done = sandbox.join().unwrap();
+            if let Err(panic) = checked {
+                resume_unwind(panic);
+            }
+            done
+        });
+        assert_eq!(last.unwrap().state, State::Closing);
+        assert_eq!(seen, [State::Starting, State::Unresponsive, State::Closing]);
+        let left = std::fs::read_dir(real.paths.run()).unwrap().count();
+        assert_eq!(left, 0, "the run folder is gone");
+    }
 }

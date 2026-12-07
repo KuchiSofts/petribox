@@ -112,6 +112,62 @@ pub fn redact_home(path: &Path, home: &Path) -> String {
     }
 }
 
+/// The current user's home folder, as the environment gives it.
+pub fn home_dir() -> Option<PathBuf> {
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// A home folder shorter than this is a root or close to one. Replacing it
+/// would garble ordinary text.
+const MIN_HOME_CHARS: usize = 4;
+
+/// Free text, such as an error from the engine, with every mention of the
+/// home folder written as `~`. On Windows the match ignores letter case and
+/// the direction of the slashes.
+pub fn redact_text(text: &str, home: &Path) -> String {
+    let home = home.to_string_lossy();
+    let home: Vec<char> = home
+        .trim_end_matches(std::path::is_separator)
+        .chars()
+        .collect();
+    if home.len() < MIN_HOME_CHARS {
+        return text.to_string();
+    }
+    let same = |a: char, b: char| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(&b) || (std::path::is_separator(a) && std::path::is_separator(b))
+        } else {
+            a == b
+        }
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < chars.len() {
+        let rest = &chars[at..];
+        if rest.len() >= home.len() && home.iter().zip(rest).all(|(h, c)| same(*h, *c)) {
+            out.push('~');
+            at += home.len();
+        } else {
+            out.push(chars[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// `redact_text` with this user's home folder. Everything that is logged or
+/// sent to another process goes through this.
+pub fn scrub(text: &str) -> String {
+    match home_dir() {
+        Some(home) => redact_text(text, &home),
+        None => text.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +256,60 @@ mod tests {
             redact_home(Path::new(r"H:\people\me2\a"), home),
             r"H:\people\me2\a"
         );
+    }
+
+    /// A home folder in this system's style, built from parts.
+    fn a_home() -> PathBuf {
+        let sep = std::path::MAIN_SEPARATOR;
+        let text = if cfg!(windows) {
+            format!("C:{sep}Users{sep}tester")
+        } else {
+            "/home/tester".to_string()
+        };
+        PathBuf::from(text)
+    }
+
+    #[test]
+    fn text_is_scrubbed_of_the_home_folder() {
+        let (home, sep) = (a_home(), std::path::MAIN_SEPARATOR);
+        let shown = home.display();
+        let text = format!("could not open '{shown}{sep}a{sep}b.png': denied");
+        assert_eq!(
+            redact_text(&text, &home),
+            format!("could not open '~{sep}a{sep}b.png': denied")
+        );
+        assert_eq!(
+            redact_text(&format!("{shown} and {shown}"), &home),
+            "~ and ~"
+        );
+        assert_eq!(redact_text("nothing to hide", &home), "nothing to hide");
+        assert_eq!(redact_text("", &home), "");
+    }
+
+    #[test]
+    fn a_home_that_is_empty_or_a_root_changes_nothing() {
+        let drive_root = format!("C:{}", '\u{5c}');
+        for home in ["", "/", "/a", drive_root.as_str()] {
+            let text = "see /a/b and C:/x";
+            assert_eq!(redact_text(text, Path::new(home)), text, "{home}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn text_scrubbing_ignores_case_and_slash_direction() {
+        assert_eq!(
+            redact_text("at c:/users/TESTER/x.png", &a_home()),
+            "at ~/x.png"
+        );
+    }
+
+    #[test]
+    fn the_home_folder_comes_from_the_environment() {
+        let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let expected = std::env::var_os(variable)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        assert_eq!(home_dir(), expected);
     }
 }
