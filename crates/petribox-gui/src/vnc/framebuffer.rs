@@ -63,8 +63,13 @@ impl Framebuffer {
     pub(super) fn put_row(&mut self, x: u16, y: u16, bgrx: &[u8]) {
         let start = (usize::from(y) * usize::from(self.width) + usize::from(x)) * 4;
         let to = &mut self.pixels[start..start + bgrx.len()];
-        for (out, px) in to.chunks_exact_mut(4).zip(bgrx.chunks_exact(4)) {
-            out.copy_from_slice(&[px[2], px[1], px[0], 255]);
+        for (out, px) in to
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(bgrx.as_chunks::<4>().0)
+        {
+            *out = [px[2], px[1], px[0], 255];
         }
     }
 

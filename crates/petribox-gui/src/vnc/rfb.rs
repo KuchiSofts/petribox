@@ -515,6 +515,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_update_request_covers_the_whole_screen() {
+        let (mut client, _) = connect(&[]);
+        client.stream.get_mut().output.clear();
+        client.request_update(true).unwrap();
+        assert_eq!(
+            client.stream.get_ref().output,
+            [3, 1, 0, 0, 0, 0, 0, 8, 0, 6]
+        );
+    }
+
+    #[test]
     fn pointer_events_carry_buttons_and_position() {
         let (mut client, _) = connect(&[]);
         client.stream.get_mut().output.clear();
