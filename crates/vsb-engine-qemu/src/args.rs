@@ -1,0 +1,467 @@
+//! Builds the QEMU command line for one sandbox.
+//!
+//! Nothing here opens a TCP port: the control channel and the guest port are
+//! Unix domain sockets, and the network is QEMU's user-mode network, which
+//! only makes outgoing connections.
+
+use crate::locate::QemuInstall;
+use std::path::Path;
+use vsb_core::spec::{NetworkMode, VmSpec};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Firmware {
+    Uefi,
+    Bios,
+}
+
+/// The engine settings that were chosen by measuring on a real machine.
+/// They are recorded in `docs/engine-notes.md`.
+#[derive(Clone, Debug)]
+pub struct Tuning {
+    /// The value of `-accel`.
+    pub accel: String,
+    /// The CPU model the guest's CPU is built from.
+    pub cpu_base: String,
+    pub firmware: Firmware,
+    pub display_device: String,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            accel: "whpx".into(),
+            cpu_base: "host".into(),
+            firmware: Firmware::Uefi,
+            display_device: "virtio-vga".into(),
+        }
+    }
+}
+
+/// The files and sockets of one sandbox.
+#[derive(Clone, Copy, Debug)]
+pub struct VmFiles<'a> {
+    pub disk: &'a Path,
+    /// A second, read-only disk with first-boot settings, used when an image is built.
+    pub seed: Option<&'a Path>,
+    /// This sandbox's own copy of the UEFI settings store.
+    pub vars: Option<&'a Path>,
+    pub qmp_sock: &'a Path,
+    pub agent_sock: &'a Path,
+    pub serial_log: &'a Path,
+}
+
+/// QEMU splits option values at commas. A doubled comma stands for one.
+pub fn escape_opt(value: &str) -> String {
+    value.replace(',', ",,")
+}
+
+fn escape_path(path: &Path) -> String {
+    escape_opt(&path.display().to_string())
+}
+
+pub fn build_args(
+    q: &QemuInstall,
+    spec: &VmSpec,
+    files: &VmFiles,
+    tuning: &Tuning,
+    title: &str,
+) -> Vec<String> {
+    let hardware = &spec.hardware;
+    let mut args: Vec<String> = Vec::new();
+    let mut add = |flag: &str, value: String| args.extend([flag.to_string(), value]);
+
+    add("-name", escape_opt(title));
+    add("-machine", "q35".into());
+    add("-accel", tuning.accel.clone());
+    add(
+        "-cpu",
+        match &hardware.cpu_name {
+            Some(name) => format!("{},model-id={}", tuning.cpu_base, escape_opt(name)),
+            None => tuning.cpu_base.clone(),
+        },
+    );
+    add("-smp", hardware.cpus.to_string());
+    add("-m", format!("{}M", hardware.memory_mib));
+    add("-rtc", "base=utc".into());
+    if tuning.firmware == Firmware::Uefi {
+        let code = escape_path(&q.firmware_code());
+        add(
+            "-drive",
+            format!("if=pflash,format=raw,unit=0,readonly=on,file={code}"),
+        );
+        if let Some(vars) = files.vars {
+            add(
+                "-drive",
+                format!("if=pflash,format=raw,unit=1,file={}", escape_path(vars)),
+            );
+        }
+    }
+    add(
+        "-drive",
+        format!(
+            "if=virtio,format=qcow2,discard=unmap,file={}",
+            escape_path(files.disk)
+        ),
+    );
+    if let Some(seed) = files.seed {
+        add(
+            "-drive",
+            format!(
+                "if=virtio,format=raw,readonly=on,file={}",
+                escape_path(seed)
+            ),
+        );
+    }
+    match spec.network {
+        NetworkMode::Nat => {
+            add("-netdev", "user,id=n0".into());
+            add("-device", "virtio-net-pci,netdev=n0".into());
+        }
+        NetworkMode::None => add("-nic", "none".into()),
+    }
+    let (width, height) = hardware.display;
+    add(
+        "-device",
+        format!("{},xres={width},yres={height}", tuning.display_device),
+    );
+    add(
+        "-display",
+        if spec.headless { "none" } else { "sdl" }.into(),
+    );
+    add("-device", "qemu-xhci".into());
+    add("-device", "usb-tablet".into());
+    add("-device", "virtio-serial-pci".into());
+    add(
+        "-chardev",
+        format!(
+            "socket,id=agent0,path={},server=on,wait=off",
+            escape_path(files.agent_sock)
+        ),
+    );
+    add(
+        "-device",
+        "virtserialport,chardev=agent0,name=vsb.agent".into(),
+    );
+    add(
+        "-qmp",
+        format!("unix:{},server=on,wait=off", escape_path(files.qmp_sock)),
+    );
+    add("-serial", format!("file:{}", escape_path(files.serial_log)));
+
+    // `-nodefaults` takes no value. It goes right after the name.
+    args.insert(2, "-nodefaults".to_string());
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use vsb_core::spec::{Hardware, NetworkMode, VmSpec};
+
+    fn spec() -> VmSpec {
+        vsb_core::config::resolve("ubuntu", &Default::default(), 16).unwrap()
+    }
+
+    fn q() -> QemuInstall {
+        QemuInstall {
+            dir: "Q".into(),
+            version: (11, 1, 0),
+        }
+    }
+
+    fn tuning() -> Tuning {
+        Tuning {
+            accel: "whpx".into(),
+            cpu_base: "host".into(),
+            firmware: Firmware::Uefi,
+            display_device: "virtio-vga".into(),
+        }
+    }
+
+    fn files() -> VmFiles<'static> {
+        VmFiles {
+            disk: Path::new("R/disk.qcow2"),
+            seed: None,
+            vars: Some(Path::new("R/vars.fd")),
+            qmp_sock: Path::new("R/qmp.sock"),
+            agent_sock: Path::new("R/agent.sock"),
+            serial_log: Path::new("R/serial.log"),
+        }
+    }
+
+    fn args(spec: &VmSpec, t: &Tuning) -> Vec<String> {
+        build_args(&q(), spec, &files(), t, "vmsandbox ubuntu 3fa9c2d1")
+    }
+
+    fn has(a: &[String], flag: &str, value: &str) -> bool {
+        a.windows(2).any(|w| w[0] == flag && w[1] == value)
+    }
+
+    #[test]
+    fn default_matches_the_reference() {
+        let a = args(&spec(), &tuning());
+        let code = q().firmware_code().display().to_string();
+        let reference = [
+            "-name",
+            "vmsandbox ubuntu 3fa9c2d1",
+            "-nodefaults",
+            "-machine",
+            "q35",
+            "-accel",
+            "whpx",
+            "-cpu",
+            "host",
+            "-smp",
+            "4",
+            "-m",
+            "4096M",
+            "-rtc",
+            "base=utc",
+            "-drive",
+            &format!("if=pflash,format=raw,unit=0,readonly=on,file={code}"),
+            "-drive",
+            "if=pflash,format=raw,unit=1,file=R/vars.fd",
+            "-drive",
+            "if=virtio,format=qcow2,discard=unmap,file=R/disk.qcow2",
+            "-netdev",
+            "user,id=n0",
+            "-device",
+            "virtio-net-pci,netdev=n0",
+            "-device",
+            "virtio-vga,xres=1920,yres=1080",
+            "-display",
+            "sdl",
+            "-device",
+            "qemu-xhci",
+            "-device",
+            "usb-tablet",
+            "-device",
+            "virtio-serial-pci",
+            "-chardev",
+            "socket,id=agent0,path=R/agent.sock,server=on,wait=off",
+            "-device",
+            "virtserialport,chardev=agent0,name=vsb.agent",
+            "-qmp",
+            "unix:R/qmp.sock,server=on,wait=off",
+            "-serial",
+            "file:R/serial.log",
+        ];
+        assert_eq!(a.len(), 43);
+        assert_eq!(a, reference);
+    }
+
+    #[test]
+    fn hardware_and_switches() {
+        let mut s = spec();
+        s.hardware = Hardware {
+            cpus: 2,
+            memory_mib: 2048,
+            cpu_name: Some("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz".into()),
+            display: (1280, 720),
+        };
+        s.network = NetworkMode::None;
+        s.headless = true;
+        let a = args(
+            &s,
+            &Tuning {
+                firmware: Firmware::Bios,
+                ..tuning()
+            },
+        );
+        assert!(has(
+            &a,
+            "-cpu",
+            "host,model-id=Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"
+        ));
+        assert!(has(&a, "-smp", "2") && has(&a, "-m", "2048M"));
+        assert!(has(&a, "-nic", "none") && has(&a, "-display", "none"));
+        assert!(has(&a, "-device", "virtio-vga,xres=1280,yres=720"));
+        assert!(
+            !a.iter()
+                .any(|x| x.contains("pflash") || x.contains("netdev"))
+        );
+    }
+
+    #[test]
+    fn tuning_reaches_the_command_line() {
+        let t = Tuning {
+            accel: "whpx,kernel-irqchip=off".into(),
+            cpu_base: "max".into(),
+            firmware: Firmware::Uefi,
+            display_device: "virtio-gpu-pci".into(),
+        };
+        let a = args(&spec(), &t);
+        assert!(has(&a, "-accel", "whpx,kernel-irqchip=off") && has(&a, "-cpu", "max"));
+        assert!(has(&a, "-device", "virtio-gpu-pci,xres=1920,yres=1080"));
+    }
+
+    #[test]
+    fn commas_and_spaces_survive() {
+        let mut s = spec();
+        s.hardware.cpu_name = Some("Fast, Cheap CPU".into());
+        let f = VmFiles {
+            disk: Path::new("My Files, old/disk.qcow2"),
+            seed: Some(Path::new("R/seed.img")),
+            ..files()
+        };
+        let a = build_args(&q(), &s, &f, &tuning(), "one, two");
+        assert!(has(&a, "-name", "one,, two"));
+        assert!(has(&a, "-cpu", "host,model-id=Fast,, Cheap CPU"));
+        assert!(has(
+            &a,
+            "-drive",
+            "if=virtio,format=qcow2,discard=unmap,file=My Files,, old/disk.qcow2"
+        ));
+        assert!(has(
+            &a,
+            "-drive",
+            "if=virtio,format=raw,readonly=on,file=R/seed.img"
+        ));
+        let disk = a.iter().position(|x| x.contains("disk.qcow2")).unwrap();
+        assert!(
+            a[disk + 2].contains("seed.img"),
+            "the seed comes right after the main disk"
+        );
+    }
+
+    #[test]
+    fn every_path_is_escaped() {
+        let f = VmFiles {
+            disk: Path::new("a,b/disk"),
+            seed: Some(Path::new("a,b/seed")),
+            vars: Some(Path::new("a,b/vars")),
+            qmp_sock: Path::new("a,b/qmp"),
+            agent_sock: Path::new("a,b/agent"),
+            serial_log: Path::new("a,b/serial"),
+        };
+        let install = QemuInstall {
+            dir: "q,q".into(),
+            version: (11, 1, 0),
+        };
+        let a = build_args(&install, &spec(), &f, &tuning(), "t");
+        for name in ["disk", "seed", "vars", "qmp", "agent", "serial"] {
+            let arg = a.iter().find(|x| x.contains(&format!("/{name}"))).unwrap();
+            assert!(arg.contains(&format!("a,,b/{name}")), "{arg}");
+        }
+        assert!(
+            a.iter().any(|x| x.contains("file=q,,q")),
+            "the firmware path"
+        );
+    }
+
+    #[test]
+    fn bios_ignores_a_vars_file() {
+        let a = args(
+            &spec(),
+            &Tuning {
+                firmware: Firmware::Bios,
+                ..tuning()
+            },
+        );
+        assert_eq!(a.len(), 39);
+        assert!(!a.iter().any(|x| x.contains("vars.fd")));
+    }
+
+    #[test]
+    fn no_tcp_anywhere() {
+        for a in args(&spec(), &tuning()) {
+            for bad in ["tcp", "telnet", "127.0.0.1", "localhost", "hostfwd"] {
+                assert!(!a.contains(bad), "{a}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_tuning_matches_engine_notes() {
+        let notes = include_str!("../../../docs/engine-notes.md");
+        let value = |key: &str| {
+            let line = notes
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("- {key}: ")))
+                .unwrap();
+            line.split_whitespace().next().unwrap().to_string()
+        };
+        let t = Tuning::default();
+        assert_eq!(
+            (t.accel, t.cpu_base, t.display_device),
+            (value("accel"), value("cpu_base"), value("display_device"))
+        );
+        let noted = if value("firmware") == "uefi" {
+            Firmware::Uefi
+        } else {
+            Firmware::Bios
+        };
+        assert_eq!(t.firmware, noted);
+    }
+
+    /// Starts the real program, paused and without acceleration or a window,
+    /// with the full command line, and talks to it over its control socket.
+    #[test]
+    #[ignore = "needs QEMU"]
+    fn real_qemu_accepts_the_command_line() {
+        use crate::{locate, qmp::QmpClient};
+        use std::time::Duration;
+        use vsb_core::os;
+        use vsb_core::paths::DataPaths;
+
+        let qemu = locate::find(&DataPaths::resolve(&|k| std::env::var(k).ok()).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let made = os::quiet_command(&qemu.img())
+            .args(["create", "-q", "-f", "qcow2"])
+            .arg(at("disk.qcow2"))
+            .arg("1G")
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::fs::copy(qemu.firmware_vars_template(), at("vars.fd")).unwrap();
+        std::fs::write(at("seed.img"), vec![0u8; 1024 * 1024]).unwrap();
+        let (disk, seed, vars) = (at("disk.qcow2"), at("seed.img"), at("vars.fd"));
+        let (qmp_sock, agent_sock, serial_log) =
+            (at("qmp.sock"), at("agent.sock"), at("serial.log"));
+        let f = VmFiles {
+            disk: &disk,
+            seed: Some(&seed),
+            vars: Some(&vars),
+            qmp_sock: &qmp_sock,
+            agent_sock: &agent_sock,
+            serial_log: &serial_log,
+        };
+        let mut s = spec();
+        s.headless = true;
+        s.hardware.cpus = 2;
+        s.hardware.cpu_name = Some("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz".into());
+        let t = Tuning {
+            accel: "tcg".into(),
+            cpu_base: "max".into(),
+            ..tuning()
+        };
+        let mut child = os::quiet_command(&qemu.system())
+            .args(build_args(&qemu, &s, &f, &t, "vmsandbox test"))
+            .arg("-S")
+            .stderr(std::fs::File::create(at("qemu.err")).unwrap())
+            .spawn()
+            .unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let stream = os::connect_retry(&qmp_sock, Duration::from_secs(15)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut c = QmpClient::handshake(stream).unwrap();
+            assert_eq!(
+                c.execute("query-status", None).unwrap()["status"],
+                "prelaunch"
+            );
+            os::connect_retry(&agent_sock, Duration::from_secs(5)).unwrap();
+            c.execute("quit", None).unwrap();
+        }));
+        let _ = child.kill();
+        let _ = child.wait();
+        let said = std::fs::read_to_string(at("qemu.err")).unwrap_or_default();
+        assert!(
+            outcome.is_ok() && said.trim().is_empty(),
+            "QEMU said: {said}"
+        );
+    }
+}
