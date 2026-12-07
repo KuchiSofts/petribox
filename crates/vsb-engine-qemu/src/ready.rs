@@ -10,6 +10,7 @@
 use std::io::{self, Read};
 use std::thread::sleep;
 use std::time::Duration;
+use vsb_core::config::MAX_CPU_NAME;
 use vsb_core::engine::GuestFacts;
 use vsb_core::{Error, Result};
 
@@ -37,8 +38,16 @@ pub fn parse_ready(line: &str) -> Option<GuestFacts> {
         mem_total_kb: number("mem_kb")?,
         mem_used_kb: number("used_kb")?,
         nics: number("nics")?.try_into().ok()?,
-        cpu_name: cpu_name.to_string(),
+        cpu_name: plain_ascii(cpu_name, MAX_CPU_NAME),
     })
+}
+
+/// Printable ASCII only, at most `limit` characters. Text from the guest is
+/// shown in the host's terminal, so escape codes and other control
+/// characters must not get through.
+fn plain_ascii(text: &str, limit: usize) -> String {
+    let printable = text.chars().filter(|c| matches!(c, ' '..='~'));
+    printable.take(limit).collect::<String>().trim().to_string()
 }
 
 /// Reads the memory in use, in KiB, from the line a guest sends once it has settled.
@@ -114,6 +123,22 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::ErrorKind;
     use std::time::Instant;
+
+    /// Any program in the guest can write to the port. `vsb run` prints the
+    /// CPU name in the host's terminal, where escape codes could set the
+    /// clipboard or redraw the screen.
+    #[test]
+    fn the_cpu_name_from_the_guest_is_plain_text() {
+        let line = "READY cpus=4 mem_kb=1 used_kb=1 nics=1 \
+                    cpu=Evil\x1b]52;c;aGk=\x07 CPU\u{202e} @ 1.00GHz\x1b[2J";
+        let facts = parse_ready(line).unwrap();
+        assert_eq!(facts.cpu_name, "Evil]52;c;aGk= CPU @ 1.00GHz[2J");
+        let long = format!(
+            "READY cpus=4 mem_kb=1 used_kb=1 nics=1 cpu={}",
+            "x".repeat(500)
+        );
+        assert_eq!(parse_ready(&long).unwrap().cpu_name.len(), MAX_CPU_NAME);
+    }
 
     const READY: &str = "READY cpus=1 mem_kb=2 used_kb=1 nics=0 cpu=x";
 

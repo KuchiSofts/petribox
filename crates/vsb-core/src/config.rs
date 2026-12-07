@@ -11,7 +11,8 @@ const MIN_MEMORY_MIB: u64 = 512;
 const MIN_DISPLAY: (u32, u32) = (640, 480);
 const MAX_DISPLAY: (u32, u32) = (7680, 4320);
 /// The CPUID brand string holds 48 bytes including its terminator.
-const MAX_CPU_NAME: usize = 47;
+/// The longest CPU name a processor reports: 48 bytes with its end mark.
+pub const MAX_CPU_NAME: usize = 47;
 const MAX_SANDBOX_NAME: usize = 32;
 
 /// Values given on the command line. They win over the config file.
