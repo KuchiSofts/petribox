@@ -33,6 +33,11 @@ pub fn own_process_group(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
+/// Elsewhere file names are passed on as bytes, so every name fits.
+pub fn fits_code_page(_path: &Path) -> bool {
+    true
+}
+
 /// Makes the folder `dir` with access for the current user only. Fails
 /// with `AlreadyExists` when `dir` is there.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {

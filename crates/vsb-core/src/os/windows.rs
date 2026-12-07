@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
 };
+use windows_sys::Win32::Globalization::{GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -225,6 +226,41 @@ fn current_user_sid() -> io::Result<String> {
         copy
     };
     Ok(String::from_utf16_lossy(&wide))
+}
+
+/// The code page programs that are not Unicode-aware use for file names.
+pub fn ansi_code_page() -> u32 {
+    // SAFETY: no arguments, no state.
+    unsafe { GetACP() }
+}
+
+/// Whether every letter of `path` exists in that code page. QEMU opens its
+/// files through it, so a path with other letters fails in QEMU.
+pub fn fits_code_page(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let text: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if text.is_empty() {
+        return true;
+    }
+    let Ok(length) = i32::try_from(text.len()) else {
+        return false;
+    };
+    let mut lossy = 0;
+    // SAFETY: `text` holds `length` units; a null output buffer of size 0
+    // only asks for the size and whether a letter had no match.
+    let written = unsafe {
+        WideCharToMultiByte(
+            ansi_code_page(),
+            WC_NO_BEST_FIT_CHARS,
+            text.as_ptr(),
+            length,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            &mut lossy,
+        )
+    };
+    written > 0 && lossy == 0
 }
 
 /// Makes the folder `dir`, with the current user as the only account that
