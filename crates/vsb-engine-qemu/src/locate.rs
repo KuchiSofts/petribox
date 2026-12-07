@@ -41,6 +41,21 @@ const INSTALLER_NAME: &str = "qemu-setup.exe";
 const WHPX_PROBE_TIME: Duration = Duration::from_secs(3);
 const WHPX_POLL: Duration = Duration::from_millis(50);
 const WHPX_FEATURE: &str = "HypervisorPlatform";
+/// A paused machine of the kind a sandbox uses, with no disk, network or
+/// window. The machine type matters: with `-machine none` QEMU's hypervisor
+/// support stops with an internal error on every host.
+const WHPX_PROBE_ARGS: [&str; 10] = [
+    "-accel",
+    "whpx",
+    "-machine",
+    "q35",
+    "-cpu",
+    "host",
+    "-nodefaults",
+    "-display",
+    "none",
+    "-S",
+];
 
 #[derive(Clone, Debug)]
 pub struct QemuInstall {
@@ -165,9 +180,7 @@ fn whpx_verdict(exited_stderr: Option<&str>, feature_on: Option<bool>) -> Whpx {
 /// hypervisor it stops at once with an error.
 pub fn check_whpx(q: &QemuInstall) -> Whpx {
     let spawned = os::quiet_command(&q.system())
-        .args([
-            "-accel", "whpx", "-machine", "none", "-display", "none", "-S",
-        ])
+        .args(WHPX_PROBE_ARGS)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn();
@@ -380,6 +393,17 @@ mod tests {
         assert_eq!(args, r"/S /D=C:\some folder\qemu-11.1.0");
     }
 
+    /// QEMU's hypervisor support only starts with a real PC machine type.
+    /// With `-machine none` it stops with an internal error on every host,
+    /// which once made a working hypervisor look like a missing feature.
+    #[test]
+    fn the_whpx_probe_starts_a_real_machine() {
+        let args = WHPX_PROBE_ARGS;
+        let has = |flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
+        assert!(has("-accel", "whpx") && has("-machine", "q35") && has("-cpu", "host"));
+        assert!(has("-display", "none") && args.contains(&"-S") && args.contains(&"-nodefaults"));
+    }
+
     #[test]
     fn whpx_answer_follows_what_qemu_did() {
         assert_eq!(whpx_verdict(None, Some(false)), Whpx::Ok);
@@ -402,6 +426,9 @@ mod tests {
     fn whpx_check_on_this_machine() {
         let paths = DataPaths::resolve(&|k| std::env::var(k).ok()).unwrap();
         let verdict = check_whpx(&find(&paths).unwrap());
+        if std::env::var("VSB_TEST_EXPECT_WHPX").as_deref() == Ok("ok") {
+            assert_eq!(verdict, Whpx::Ok);
+        }
         assert!(!matches!(verdict, Whpx::Failed(_)), "{verdict:?}");
     }
 
