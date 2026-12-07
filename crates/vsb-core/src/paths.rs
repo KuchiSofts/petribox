@@ -30,6 +30,13 @@ impl DataPaths {
         };
         let root =
             std::path::absolute(&root).map_err(|e| Error::io("resolving the data folder", e))?;
+        if !crate::os::fits_code_page(&root) {
+            return Err(Error::config(
+                HOME_VARIABLE,
+                "the data folder's path has letters QEMU cannot open on this PC; \
+                 set VSB_HOME to a folder whose path uses plain letters, such as C:\\vmsandbox",
+            ));
+        }
         Ok(DataPaths { root })
     }
 
@@ -248,6 +255,36 @@ mod tests {
         })
         .unwrap();
         assert_eq!(p.root, PathBuf::from(r"X:\local\vmsandbox"));
+    }
+
+    /// QEMU on Windows opens files through the PC's code page, and a folder
+    /// name with letters outside it makes QEMU fail with "Invalid argument".
+    /// Such a data folder is refused before anything is made in it.
+    #[test]
+    #[cfg(windows)]
+    fn a_data_folder_the_engine_cannot_open_is_refused() {
+        if crate::os::ansi_code_page() == 65001 {
+            return; // with UTF-8 for programs, every name fits
+        }
+        // No Windows code page has both Hebrew and Cyrillic letters.
+        let home = "C:\\vsb \u{5d0}\u{436}";
+        let env = |key: &str| (key == "VSB_HOME").then(|| home.to_string());
+        let err = DataPaths::resolve(&env).unwrap_err();
+        assert!(
+            matches!(&err, Error::Config { field, .. } if field == "VSB_HOME"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_plain_data_folder_name_is_accepted() {
+        let home = if cfg!(windows) {
+            "C:\\vsb data, 1"
+        } else {
+            "/vsb data, 1"
+        };
+        let env = |key: &str| (key == "VSB_HOME").then(|| home.to_string());
+        assert!(DataPaths::resolve(&env).is_ok());
     }
 
     #[test]
