@@ -5,6 +5,7 @@ mod app;
 mod mode;
 mod settings;
 mod theme;
+mod vnc;
 
 use eframe::egui;
 use petribox_core::paths::DataPaths;
