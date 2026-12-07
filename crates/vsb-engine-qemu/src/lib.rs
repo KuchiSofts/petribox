@@ -4,3 +4,7 @@
 pub mod args;
 pub mod locate;
 pub mod qmp;
+pub mod ready;
+pub mod vm;
+
+pub use vm::QemuEngine;

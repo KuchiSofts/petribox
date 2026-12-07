@@ -2,6 +2,7 @@
 //! interface every VM engine implements.
 
 pub mod config;
+pub mod engine;
 pub mod error;
 pub mod fetch;
 pub mod os;
