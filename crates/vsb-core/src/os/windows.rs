@@ -8,8 +8,10 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
 };
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -17,7 +19,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS, GetCurrentProcess,
+    OpenProcessToken,
 };
 
 pub use uds_windows::{UnixListener, UnixStream};
@@ -144,26 +147,93 @@ fn powershell(script: &str) -> Command {
     cmd
 }
 
+/// `S-1-` followed by digits and dashes only, so it is safe to pass on.
+fn valid_sid(sid: &str) -> bool {
+    let digits_and_dashes = sid.bytes().skip(1).all(|b| b.is_ascii_digit() || b == b'-');
+    sid.starts_with("S-1-") && digits_and_dashes
+}
+
+#[cfg(test)]
 fn parse_sid(whoami_csv: &str) -> Option<String> {
     let sid = whoami_csv.trim().rsplit(',').next()?.trim_matches('"');
-    let digits_and_dashes = sid.bytes().skip(1).all(|b| b.is_ascii_digit() || b == b'-');
-    (sid.starts_with("S-1-") && digits_and_dashes).then(|| sid.to_string())
+    valid_sid(sid).then(|| sid.to_string())
+}
+
+/// Closes a handle when it goes out of scope.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful Windows call and is
+        // closed only here.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// The security id of the account this process runs as, such as
+/// `S-1-5-21-...`, read from the process's own token.
+fn current_user_sid() -> io::Result<String> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no
+    // closing; `token` is written only on success.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = Handle(token);
+    let mut needed = 0u32;
+    // SAFETY: a null buffer of length 0 only asks for the size needed.
+    unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // u64 words keep the TOKEN_USER at the start aligned for its pointer.
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+    let size = u32::try_from(buffer.len() * 8).map_err(io::Error::other)?;
+    // SAFETY: the buffer holds at least `needed` bytes and lives past the call.
+    let got = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut needed,
+        )
+    };
+    if got == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so the buffer starts with a TOKEN_USER whose
+    // SID pointer points into the same buffer.
+    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: `sid` is valid while `buffer` lives; `text` is written on success.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: on success `text` is a NUL-terminated string that this code
+    // must free with LocalFree, which happens right after it is copied.
+    let wide = unsafe {
+        let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let copy = std::slice::from_raw_parts(text, length).to_vec();
+        LocalFree(text.cast());
+        copy
+    };
+    Ok(String::from_utf16_lossy(&wide))
 }
 
 /// Leaves the current user as the only account with access to `dir` and
 /// everything created in it later.
 pub fn restrict_to_current_user(dir: &Path) -> Result<()> {
     const CONTEXT: &str = "setting folder permissions";
-    let whoami = system_tool("whoami.exe")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()
-        .map_err(|e| Error::io(CONTEXT, e))?;
-    let sid = parse_sid(&String::from_utf8_lossy(&whoami.stdout)).ok_or_else(|| {
-        Error::io(
-            CONTEXT,
-            io::Error::other("could not read the current user id"),
-        )
-    })?;
+    let sid = current_user_sid()
+        .ok()
+        .filter(|sid| valid_sid(sid))
+        .ok_or_else(|| {
+            Error::io(
+                CONTEXT,
+                io::Error::other("could not read the current user id"),
+            )
+        })?;
     let icacls = system_tool("icacls.exe")
         .arg(dir)
         .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")])
@@ -488,6 +558,19 @@ mod tests {
         // Returns before anything is run, so no permission prompt appears.
         let result = enable_windows_feature("x & calc");
         assert!(matches!(result, Err(Error::Config { .. })), "{result:?}");
+    }
+
+    /// Reading the id from this process's token replaced `whoami.exe`,
+    /// which took half a second, and several seconds when many sandboxes
+    /// started at once.
+    #[test]
+    fn the_user_id_from_the_token_is_the_one_whoami_reports() {
+        let whoami = system_tool("whoami.exe")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        let expected = parse_sid(&String::from_utf8_lossy(&whoami.stdout)).unwrap();
+        assert_eq!(current_user_sid().unwrap(), expected);
     }
 
     #[test]
