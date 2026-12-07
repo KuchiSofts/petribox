@@ -12,6 +12,8 @@ const CLOSED: &str = "QMP connection closed";
 
 pub struct QmpClient<S: Read + Write> {
     stream: BufReader<S>,
+    /// What has arrived of a line that a read timeout cut off.
+    partial: Vec<u8>,
 }
 
 impl<S: Read + Write> QmpClient<S> {
@@ -19,10 +21,24 @@ impl<S: Read + Write> QmpClient<S> {
     /// Give a real socket a read timeout first, so a silent peer cannot
     /// block the caller for ever.
     pub fn handshake(stream: S) -> Result<Self> {
+        Self::handshake_waiting(stream, &mut || false)
+    }
+
+    /// Like `handshake`, but a greeting that takes longer than the read
+    /// timeout is waited for as long as `keep_waiting` says yes. It is
+    /// asked after each read that timed out.
+    pub fn handshake_waiting(stream: S, keep_waiting: &mut dyn FnMut() -> bool) -> Result<Self> {
         let mut client = QmpClient {
             stream: BufReader::new(stream),
+            partial: Vec::new(),
         };
-        if client.read_message()?.get("QMP").is_none() {
+        let greeting = loop {
+            match client.read_message() {
+                Err(Error::Timeout(_)) if keep_waiting() => continue,
+                other => break other?,
+            }
+        };
+        if greeting.get("QMP").is_none() {
             return Err(Error::Engine(
                 "the control socket did not answer as QMP".into(),
             ));
@@ -66,12 +82,18 @@ impl<S: Read + Write> QmpClient<S> {
 
     fn read_message(&mut self) -> Result<Value> {
         loop {
-            let mut line = String::new();
-            match self.stream.read_line(&mut line) {
+            // Bytes read before a timeout stay in `partial` for the next call.
+            match self.stream.read_until(b'\n', &mut self.partial) {
                 Ok(0) => return Err(Error::Engine(CLOSED.into())),
-                Ok(_) if line.trim().is_empty() => continue,
+                Ok(_) if !self.partial.ends_with(b"\n") => {
+                    return Err(Error::Engine(CLOSED.into()));
+                }
                 Ok(_) => {
-                    return serde_json::from_str(&line)
+                    let line = std::mem::take(&mut self.partial);
+                    if line.trim_ascii().is_empty() {
+                        continue;
+                    }
+                    return serde_json::from_slice(&line)
                         .map_err(|_| Error::Engine("QMP sent a line that is not JSON".into()));
                 }
                 Err(e)
@@ -244,6 +266,75 @@ mod tests {
                 "{input:?}"
             );
         }
+    }
+
+    /// A stream that gives one piece per read. `None` is a read that times
+    /// out, the way a socket with a read timeout does.
+    struct Stutter {
+        pieces: std::collections::VecDeque<Option<&'static str>>,
+        written: Vec<u8>,
+    }
+
+    fn stutter(pieces: &[Option<&'static str>]) -> Stutter {
+        Stutter {
+            pieces: pieces.iter().copied().collect(),
+            written: Vec::new(),
+        }
+    }
+
+    impl Read for Stutter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.pieces.pop_front() {
+                Some(Some(text)) => {
+                    buf[..text.len()].copy_from_slice(text.as_bytes());
+                    Ok(text.len())
+                }
+                Some(None) => Err(std::io::ErrorKind::TimedOut.into()),
+                None => Ok(0),
+            }
+        }
+    }
+
+    impl Write for Stutter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// QEMU greets once its machine is set up. On a busy PC that took longer
+    /// than one read timeout, and an image build failed 20 s in.
+    #[test]
+    fn a_late_greeting_is_waited_for_and_read_whole() {
+        let stream = stutter(&[
+            None,
+            Some(r#"{"QMP": {"vers"#),
+            None,
+            None,
+            Some("ion\": {}, \"capabilities\": []}}\n"),
+            Some("{\"return\": {}}\n"),
+        ]);
+        let mut asked = 0;
+        let handshake = QmpClient::handshake_waiting(stream, &mut || {
+            asked += 1;
+            true
+        });
+        assert!(handshake.is_ok(), "{:?}", handshake.err());
+        assert_eq!(asked, 3);
+    }
+
+    #[test]
+    fn the_wait_for_a_greeting_ends_when_told() {
+        let stream = stutter(&[None, None, None, None, Some(GREETING)]);
+        let mut asked = 0;
+        let handshake = QmpClient::handshake_waiting(stream, &mut || {
+            asked += 1;
+            asked < 3
+        });
+        assert!(matches!(handshake, Err(Error::Timeout(_))));
+        assert_eq!(asked, 3);
     }
 
     #[test]
