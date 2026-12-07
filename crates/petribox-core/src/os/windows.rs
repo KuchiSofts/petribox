@@ -519,9 +519,15 @@ mod tests {
         assert!(own[0].ends_with(":(OI)(CI)(F)"), "{own:?}");
         assert!(!own[0].contains("(I)"), "nothing from the folder above");
 
+        // Windows 11 marks the copied entry as inherited, (I); Windows
+        // Server writes it as an entry of its own. Either way the folder
+        // inside must have that one entry and no other.
         std::fs::create_dir(private.join("inside")).unwrap();
         let inside = access_entries(&private.join("inside"));
-        assert_eq!(inside, [own[0].replace(":(", ":(I)(")], "inherited as is");
+        let account = own[0].split(":(").next().unwrap();
+        assert_eq!(inside.len(), 1, "{inside:?}");
+        assert!(inside[0].starts_with(&format!("{account}:(")), "{inside:?}");
+        assert!(inside[0].ends_with("(OI)(CI)(F)"), "{inside:?}");
 
         let again = create_private_dir(&private).unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
