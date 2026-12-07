@@ -1,0 +1,64 @@
+name: Bug report
+description: Something in Petribox does not work the way the docs say.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. If it is a security problem, please do not use this form; see the Security tab instead.
+
+        Before you paste output, replace your user name and personal folder names with something neutral. Petribox already shows your home folder as `~`, but check anyway.
+  - type: input
+    id: version
+    attributes:
+      label: Petribox version
+      description: The output of `petri --version`.
+      placeholder: petri 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      description: Run `winver`, or `[System.Environment]::OSVersion.Version` in PowerShell.
+      placeholder: Windows 11 Pro 24H2, build 26100
+    validations:
+      required: true
+  - type: input
+    id: guest
+    attributes:
+      label: Guest system
+      placeholder: ubuntu
+  - type: textarea
+    id: command
+    attributes:
+      label: Command you ran
+      description: The exact command, with its options.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Include the full error message. Adding `--json` gives the error code too.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Output of `petri setup`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Does it happen every time? Did it work in an earlier version? For a failed image build, attach `last-build.log` from `%LOCALAPPDATA%\petribox\images\ubuntu` after removing personal names from it.

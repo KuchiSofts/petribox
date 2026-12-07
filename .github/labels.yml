@@ -1,0 +1,53 @@
+# Labels for the repository. Create or update them with:
+#   gh label create <name> --color <color> --description <description> --force
+- name: bug
+  color: d73a4a
+  description: Something does not work the way the docs say
+- name: enhancement
+  color: a2eeef
+  description: A new option or a change to how something works
+- name: documentation
+  color: 0075ca
+  description: README, wiki or other docs
+- name: security
+  color: b60205
+  description: Isolation, permissions, downloads or data leaks
+- name: os-request
+  color: 5319e7
+  description: A request for a new guest system or version
+- name: performance
+  color: fbca04
+  description: Start time, memory, CPU or GPU use
+- name: good first issue
+  color: 7057ff
+  description: A small, well-described task for a first contribution
+- name: help wanted
+  color: 008672
+  description: The maintainers would welcome a pull request
+- name: question
+  color: d876e3
+  description: Needs an answer more than a code change
+- name: dependencies
+  color: 0366d6
+  description: Updates to crates or GitHub Actions
+- name: ci
+  color: 1d76db
+  description: Continuous integration and release workflows
+- name: needs-repro
+  color: e4e669
+  description: Waiting for steps that reproduce the problem
+- name: wontfix
+  color: ffffff
+  description: Will not be changed, with the reason in the thread
+- name: duplicate
+  color: cfd3d7
+  description: Already reported in another issue
+- name: engine-qemu
+  color: 0e8a16
+  description: The QEMU engine and its arguments
+- name: cli
+  color: c5def5
+  description: The petri command and its output
+- name: image-ubuntu
+  color: e99695
+  description: Building and debloating the Ubuntu image
