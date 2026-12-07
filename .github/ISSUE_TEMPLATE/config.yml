@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/KuchiSofts/petribox/discussions
+    about: Ask how to do something, or talk through an idea before opening an issue.
+  - name: Report a security problem
+    url: https://github.com/KuchiSofts/petribox/security/advisories/new
+    about: Report vulnerabilities privately. Please do not open a public issue for them.

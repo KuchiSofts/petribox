@@ -1,0 +1,39 @@
+name: Feature request
+description: Suggest a change or a new option for Petribox.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check open issues and Discussions first, in case someone asked already. To ask for a new guest system, use the "Guest OS request" form.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the task or test, and where Petribox gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help
+      description: The command, option or behavior you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Command line
+        - Sandbox window
+        - Guest image
+        - Automation and JSON output
+        - Security and isolation
+        - Performance
+        - Documentation
+        - Other

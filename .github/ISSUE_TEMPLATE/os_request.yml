@@ -1,0 +1,42 @@
+name: Guest OS request
+description: Ask for a new guest system or a new version of one.
+labels: ["os-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Petribox never hosts or bundles operating system images. Each guest system is downloaded from its official source on your own PC and set up there, so a request needs an official download and a license that allows running it in a virtual machine.
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      placeholder: Fedora Workstation 43
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Official download page
+      description: A link on the vendor's or project's own site. Unofficial mirrors and re-packaged images cannot be used.
+    validations:
+      required: true
+  - type: textarea
+    id: license
+    attributes:
+      label: License terms for virtual machines
+      description: Does the license allow running it in a virtual machine on Windows? A link to the terms helps.
+  - type: textarea
+    id: use
+    attributes:
+      label: What you would test on it
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: The download is published by the vendor or project itself.
+          required: true
+        - label: I searched for an existing request for this system.
+          required: true
