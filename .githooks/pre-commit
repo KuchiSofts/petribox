@@ -1,0 +1,2 @@
+#!/bin/sh
+exec cargo run -q -p xtask -- privacy-check --staged

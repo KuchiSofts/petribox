@@ -1,0 +1,11 @@
+/target
+/.superpowers
+*.qcow2
+*.img
+*.iso
+*.partial
+/vsb-report*
+*.local.toml
+.env
+.claude/settings.local.json
+.privacy-denylist
