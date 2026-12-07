@@ -51,8 +51,26 @@ impl FromStr for GuestOs {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkMode {
-    Nat,
+    /// The internet only: never the host, its local network, or any private
+    /// address. Petribox's own network does this.
+    #[serde(alias = "nat")]
+    Internet,
     None,
+    /// QEMU's own user network, which also reaches the host's loopback and
+    /// local network. Only when asked for by name.
+    Host,
+}
+
+impl NetworkMode {
+    pub const ALL: [NetworkMode; 3] = [NetworkMode::Internet, NetworkMode::None, NetworkMode::Host];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NetworkMode::Internet => "internet",
+            NetworkMode::None => "none",
+            NetworkMode::Host => "host",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -77,4 +95,8 @@ pub struct VmSpec {
     /// ends, the sandbox closes: a throwaway one at once, a kept one cleanly.
     #[serde(default)]
     pub owner_pid: Option<u32>,
+    /// Checks the guest runs at start, for real-VM tests only. Never read from
+    /// a file or the command line.
+    #[serde(skip)]
+    pub selftest: Option<String>,
 }

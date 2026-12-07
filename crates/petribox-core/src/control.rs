@@ -9,7 +9,7 @@ use crate::dropplan::CopyReport;
 use crate::engine::GuestFacts;
 use crate::os::{UnixListener, UnixStream};
 use crate::paths::scrub;
-use crate::spec::GuestOs;
+use crate::spec::{GuestOs, NetworkMode};
 use crate::{Error, Result};
 use petribox_proto::GuestStats;
 use serde::{Deserialize, Serialize};
@@ -90,6 +90,9 @@ pub struct Status {
     pub pid: u32,
     pub supervisor_pid: u32,
     pub headless: bool,
+    /// What the guest's network can reach.
+    #[serde(default = "default_network")]
+    pub network: NetworkMode,
     /// The VNC socket that shows the guest's screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<PathBuf>,
@@ -345,6 +348,11 @@ impl Drop for Listener {
     }
 }
 
+/// A status from a step-1 supervisor, which had only the internet mode.
+fn default_network() -> NetworkMode {
+    NetworkMode::Internet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +369,7 @@ mod tests {
             supervisor_pid: 8,
             headless: false,
             display: None,
+            network: NetworkMode::Internet,
             start_ms: Some(8400),
             facts: Some(GuestFacts {
                 cpus: 4,

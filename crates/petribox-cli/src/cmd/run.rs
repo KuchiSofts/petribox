@@ -7,7 +7,7 @@ use petribox_core::control::{State, Status};
 use petribox_core::engine::Engine;
 use petribox_core::launch::start_supervisor;
 use petribox_core::paths::DataPaths;
-use petribox_core::spec::{GuestOs, VmSpec};
+use petribox_core::spec::{GuestOs, NetworkMode, VmSpec};
 use petribox_core::supervisor::{READY_TIMEOUT, Supervise, supervise};
 use petribox_core::{Error, Result, os};
 use std::io;
@@ -32,8 +32,12 @@ pub struct Args {
     #[arg(long)]
     display: Option<String>,
     /// Give the guest no network
-    #[arg(long)]
+    #[arg(long, conflicts_with = "net")]
     no_net: bool,
+    /// The guest's network: internet (the default) reaches the internet but
+    /// never this PC or its local network; host also reaches both
+    #[arg(long, value_parser = ["internet", "none", "host"])]
+    net: Option<String>,
     /// Open no window
     #[arg(long)]
     headless: bool,
@@ -105,6 +109,10 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
         cpu_name: args.cpu_name.clone(),
         display: args.display.clone(),
         no_net: args.no_net,
+        net: args
+            .net
+            .as_deref()
+            .and_then(|text| NetworkMode::ALL.into_iter().find(|m| m.as_str() == text)),
         headless: args.headless,
     };
     let spec = config::resolve(&args.target, &overrides, os::host_cpus())?;
@@ -180,6 +188,7 @@ mod tests {
             supervisor_pid: 2,
             headless: false,
             display: None,
+            network: NetworkMode::Internet,
             start_ms: None,
             facts: None,
             agent: None,
@@ -231,6 +240,7 @@ mod tests {
         let headless = Status {
             headless: true,
             display: None,
+            network: NetworkMode::Internet,
             ..ready()
         };
         assert!(

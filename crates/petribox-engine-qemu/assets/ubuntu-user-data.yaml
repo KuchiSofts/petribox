@@ -54,6 +54,21 @@ write_files:
         sudo systemctl poweroff
         exit 0
       fi
+      # Real-VM tests put petribox.selftest=net:<url>,<url> on the kernel
+      # line. Each URL is fetched and the result goes to the serial log.
+      tests=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^petribox\.selftest=net://p')
+      if [ -n "$tests" ]; then
+        (
+          for url in $(echo "$tests" | tr ',' ' '); do
+            if speed=$(curl -sS -o /dev/null -m 30 -w '%{speed_download}' "$url" 2>/dev/null); then
+              result="ok $speed"
+            else
+              result=fail
+            fi
+            printf 'NETTEST %s %s\n' "$url" "$result" | sudo -n tee /dev/ttyS0 > /dev/null
+          done
+        ) &
+      fi
       # In a sandbox the agent says hello and then serves the host.
       exec /usr/local/bin/petribox-agent
   - path: /etc/xdg/autostart/petribox-ready.desktop

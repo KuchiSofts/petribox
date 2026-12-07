@@ -200,6 +200,7 @@ fn run_sandbox(
         pid: vm.pid(),
         supervisor_pid: std::process::id(),
         headless: job.spec.headless,
+        network: job.spec.network,
         display: Some(run.path.join(DISPLAY_FILE)),
         start_ms: None,
         facts: None,

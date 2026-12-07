@@ -76,6 +76,7 @@ mod tests {
             supervisor_pid: 2,
             headless: false,
             display: None,
+            network: petribox_core::spec::NetworkMode::Internet,
             start_ms: None,
             facts: None,
             agent: None,

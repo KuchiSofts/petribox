@@ -455,3 +455,28 @@ fn image_remove_deletes_and_then_finds_nothing() {
         "missing_image"
     );
 }
+
+#[test]
+fn no_net_and_net_together_is_an_error() {
+    let d = tempfile::tempdir().unwrap();
+    let out = petri(d.path())
+        .args(["run", "ubuntu", "--no-net", "--net", "host"])
+        .assert()
+        .code(2);
+    let text = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(
+        text.contains("--no-net") && text.contains("--net"),
+        "{text}"
+    );
+}
+
+#[test]
+fn net_takes_only_known_modes() {
+    let d = tempfile::tempdir().unwrap();
+    let out = petri(d.path())
+        .args(["run", "ubuntu", "--net", "wifi"])
+        .assert()
+        .code(2);
+    let text = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(text.contains("internet") && text.contains("host"), "{text}");
+}

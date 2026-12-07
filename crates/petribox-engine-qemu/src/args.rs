@@ -47,6 +47,8 @@ pub struct VmFiles<'a> {
     pub vars: Option<&'a Path>,
     pub qmp_sock: &'a Path,
     pub agent_sock: &'a Path,
+    /// The socket QEMU listens on for Petribox's own guest network.
+    pub net_sock: &'a Path,
     /// The VNC socket a Petribox window shows the guest's screen through.
     pub vnc_sock: Option<&'a Path>,
     pub serial_log: &'a Path,
@@ -94,7 +96,13 @@ pub fn build_args(
         // These are taken whole: QEMU does not split them at commas.
         add("-kernel", kernel.display().to_string());
         add("-initrd", initrd.display().to_string());
-        add("-append", append.to_string());
+        add(
+            "-append",
+            match &spec.selftest {
+                Some(test) => format!("{append} petribox.selftest={test}"),
+                None => append.to_string(),
+            },
+        );
     } else if tuning.firmware == Firmware::Uefi {
         let code = escape_path(&q.firmware_code());
         add(
@@ -131,7 +139,17 @@ pub fn build_args(
         );
     }
     match spec.network {
-        NetworkMode::Nat => {
+        NetworkMode::Internet => {
+            add(
+                "-netdev",
+                format!(
+                    "stream,id=n0,server=on,addr.type=unix,addr.path={}",
+                    escape_path(files.net_sock)
+                ),
+            );
+            add("-device", "virtio-net-pci,netdev=n0".into());
+        }
+        NetworkMode::Host => {
             add("-netdev", "user,id=n0".into());
             add("-device", "virtio-net-pci,netdev=n0".into());
         }
@@ -207,6 +225,7 @@ mod tests {
             vars: Some(Path::new("R/vars.fd")),
             qmp_sock: Path::new("R/qmp.sock"),
             agent_sock: Path::new("R/agent.sock"),
+            net_sock: Path::new("R/net.sock"),
             vnc_sock: None,
             serial_log: Path::new("R/serial.log"),
             export: None,
@@ -277,7 +296,7 @@ mod tests {
             "-drive",
             "if=virtio,format=qcow2,discard=unmap,file=R/disk.qcow2",
             "-netdev",
-            "user,id=n0",
+            "stream,id=n0,server=on,addr.type=unix,addr.path=R/net.sock",
             "-device",
             "virtio-net-pci,netdev=n0",
             "-device",
@@ -301,6 +320,62 @@ mod tests {
         ];
         assert_eq!(a.len(), 43);
         assert_eq!(a, reference);
+    }
+
+    #[test]
+    fn internet_mode_uses_a_stream_socket() {
+        let a = args(&spec(), &tuning());
+        assert!(
+            has(
+                &a,
+                "-netdev",
+                "stream,id=n0,server=on,addr.type=unix,addr.path=R/net.sock"
+            ),
+            "{a:?}"
+        );
+        assert!(has(&a, "-device", "virtio-net-pci,netdev=n0"));
+        assert!(
+            !a.iter().any(|x| x.starts_with("user")),
+            "never QEMU's own network"
+        );
+    }
+
+    #[test]
+    fn host_mode_uses_qemus_user_network() {
+        let s = VmSpec {
+            network: NetworkMode::Host,
+            ..spec()
+        };
+        let a = args(&s, &tuning());
+        assert!(has(&a, "-netdev", "user,id=n0") && has(&a, "-device", "virtio-net-pci,netdev=n0"));
+        assert!(!a.iter().any(|x| x.contains("net.sock")));
+    }
+
+    #[test]
+    fn a_selftest_goes_on_the_kernel_line() {
+        let s = VmSpec {
+            selftest: Some("net:https://example.com/".into()),
+            ..spec()
+        };
+        let f = VmFiles {
+            kernel: Some((
+                Path::new("R/vmlinuz"),
+                Path::new("R/initrd"),
+                "root=/dev/vda1 quiet",
+            )),
+            ..files()
+        };
+        let a = build_args(&q(), &s, &f, &tuning(), "t");
+        assert!(
+            has(
+                &a,
+                "-append",
+                "root=/dev/vda1 quiet petribox.selftest=net:https://example.com/"
+            ),
+            "{a:?}"
+        );
+        let plain = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(has(&plain, "-append", "root=/dev/vda1 quiet"));
     }
 
     #[test]
@@ -410,6 +485,7 @@ mod tests {
             vars: Some(Path::new("a,b/vars")),
             qmp_sock: Path::new("a,b/qmp"),
             agent_sock: Path::new("a,b/agent"),
+            net_sock: Path::new("R/net.sock"),
             vnc_sock: None,
             serial_log: Path::new("a,b/serial"),
             export: Some(Path::new("a,b/export")),
@@ -506,6 +582,7 @@ mod tests {
             vars: Some(&vars),
             qmp_sock: &qmp_sock,
             agent_sock: &agent_sock,
+            net_sock: Path::new("R/net.sock"),
             vnc_sock: None,
             serial_log: &serial_log,
             export: None,

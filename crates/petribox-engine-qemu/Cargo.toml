@@ -7,6 +7,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+petribox-net = { path = "../petribox-net" }
 petribox-proto = { path = "../petribox-proto" }
 sha2 = "0.11.3"
 fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }

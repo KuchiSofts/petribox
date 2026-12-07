@@ -47,3 +47,15 @@ One start in the direct series took 82.3 s. Its run folder was gone before its l
 In the fastest of those fifteen (13.7 s), QEMU was up and connected 1.35 s after the supervisor started, and the remaining 12.3 s were the guest starting Linux and the desktop.
 
 One image build failed 20 s in with "timed out: waiting for QEMU to answer": QEMU accepted the control connection but did not greet within 5 s at the first boot. The same build run again straight after worked. The cause is not known yet.
+
+## Guest network
+
+Measured on 2026-12-07 with the `internet` mode, Petribox's own network.
+
+| What | Result | Goal |
+|------|--------|------|
+| 100 MB download in the guest (four 25 MB files from speed.cloudflare.com) | 34.7 MB/s on average | at least 20 MB/s |
+| The same 25 MB file on the host itself | 111.7 MB/s | for comparison |
+| Image build, which installs the desktop packages with apt over this network | worked, 2.1 GB image, 694 MB idle | works |
+
+Cloudflare's test service refuses a single 100 MB request (HTTP 403), so the download is measured in four parts. A 100 MB file from Hetzner's test servers came at 17 MB/s on the host itself, which is the limit of that route, not of Petribox.

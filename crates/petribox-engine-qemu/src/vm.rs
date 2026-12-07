@@ -10,14 +10,17 @@ use petribox_core::images::{BootFiles, boot_files, load_manifest};
 use petribox_core::os::{self, KillOnDropJob, UnixStream};
 use petribox_core::paths::DataPaths;
 use petribox_core::rundir::RunDir;
-use petribox_core::spec::{GuestOs, VmSpec};
+use petribox_core::spec::{GuestOs, NetworkMode, VmSpec};
 use petribox_core::{Error, Result};
+use petribox_net::policy::Policy;
+use petribox_net::tcp::SystemConnector;
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::Child;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -105,7 +108,7 @@ impl QemuEngine {
         const CONTEXT: &str = "starting QEMU";
         let at = |name: &str| run.path.join(name);
         let (qmp_sock, agent_sock) = (run.socket("qmp")?, run.socket("agent")?);
-        let vnc_sock = run.socket("vnc")?;
+        let (vnc_sock, net_sock) = (run.socket("vnc")?, run.socket("net")?);
         let (serial_log, log_path) = (at(SERIAL_LOG), at(LOG_FILE));
         let vars = match self.tuning.firmware {
             Firmware::Uefi if extras.kernel.is_none() => {
@@ -122,6 +125,7 @@ impl QemuEngine {
             vars: vars.as_deref(),
             qmp_sock: &qmp_sock,
             agent_sock: &agent_sock,
+            net_sock: &net_sock,
             vnc_sock: Some(&vnc_sock),
             serial_log: &serial_log,
             export: extras.export,
@@ -154,13 +158,24 @@ impl QemuEngine {
             }
         };
 
-        match connect(&mut child, &qmp_sock, &agent_sock, &log_path) {
-            Ok((qmp, port)) => Ok(QemuVm {
+        let connected =
+            connect(&mut child, &qmp_sock, &agent_sock, &log_path).and_then(|(qmp, port)| {
+                let net = match spec.network {
+                    NetworkMode::Internet => Some(start_network(connect_or_exit(
+                        &mut child, &net_sock, &log_path,
+                    )?)?),
+                    NetworkMode::None | NetworkMode::Host => None,
+                };
+                Ok((qmp, port, net))
+            });
+        match connected {
+            Ok((qmp, port, net)) => Ok(QemuVm {
                 child,
                 _job: job,
                 qmp,
                 port,
                 agent: None,
+                _net: net,
             }),
             // QEMU can open its socket and then end, for example when the
             // accelerator is missing. Its own words say more than ours.
@@ -187,6 +202,39 @@ fn connect(
     let port_stream = connect_or_exit(child, agent_sock, log_path)?;
     with_timeout(&port_stream, GUEST_PORT_READ_TIMEOUT)?;
     Ok((qmp, GuestPort::new(port_stream)))
+}
+
+/// Petribox's own guest network, which runs on a thread of its own until the
+/// sandbox is dropped or QEMU closes the link.
+struct Network {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Network {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn start_network(link: UnixStream) -> Result<Network> {
+    const CONTEXT: &str = "starting the guest network";
+    let reader = link.try_clone().map_err(|e| Error::io(CONTEXT, e))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let policy = Policy::new(os::host_ipv4_addresses());
+    let thread_stop = stop.clone();
+    std::thread::Builder::new()
+        .name("petribox-net".into())
+        .spawn(move || {
+            let _ = petribox_net::serve::serve(
+                reader,
+                link,
+                policy,
+                Arc::new(SystemConnector),
+                thread_stop,
+            );
+        })
+        .map_err(|e| Error::io(CONTEXT, e))?;
+    Ok(Network { stop })
 }
 
 /// If QEMU has ended, or ends within a moment, the first line of its log.
@@ -263,6 +311,7 @@ pub struct QemuVm {
     qmp: QmpClient<UnixStream>,
     port: GuestPort<UnixStream>,
     agent: Option<Arc<AgentLink<UnixStream>>>,
+    _net: Option<Network>,
 }
 
 impl QemuVm {

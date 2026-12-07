@@ -23,6 +23,8 @@ pub struct Overrides {
     pub cpu_name: Option<String>,
     pub display: Option<String>,
     pub no_net: bool,
+    /// The network mode, which `no_net` overrides.
+    pub net: Option<NetworkMode>,
     pub headless: bool,
 }
 
@@ -122,10 +124,21 @@ fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSp
         }
     }
 
-    let network = match (overrides.no_net, file.network.mode.as_deref()) {
-        (true, _) | (false, Some("none")) => NetworkMode::None,
-        (false, None | Some("nat")) => NetworkMode::Nat,
-        (false, Some(_)) => return Err(Error::config("network.mode", "expected nat or none")),
+    let from_file = match file.network.mode.as_deref() {
+        None => None,
+        // Step 1 called the internet mode "nat".
+        Some("nat") => Some(NetworkMode::Internet),
+        Some(text) => Some(
+            NetworkMode::ALL
+                .into_iter()
+                .find(|m| m.as_str() == text)
+                .ok_or_else(|| Error::config("network.mode", "expected internet, none or host"))?,
+        ),
+    };
+    let network = if overrides.no_net {
+        NetworkMode::None
+    } else {
+        overrides.net.or(from_file).unwrap_or(NetworkMode::Internet)
     };
 
     let persist = if file.persist {
@@ -150,6 +163,7 @@ fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSp
         network,
         headless: overrides.headless,
         owner_pid: None,
+        selftest: None,
     })
 }
 
@@ -239,8 +253,75 @@ mod tests {
             (s.hardware.cpus, s.hardware.memory_mib, s.hardware.display),
             (4, 4096, (1920, 1080))
         );
-        assert_eq!(s.network, NetworkMode::Nat);
+        assert_eq!(s.network, NetworkMode::Internet);
         assert!(s.persist.is_none() && !s.headless && s.hardware.cpu_name.is_none());
+    }
+
+    #[test]
+    fn the_default_is_internet() {
+        let s = resolve("ubuntu", &ov(), 16).unwrap();
+        assert_eq!(s.network, NetworkMode::Internet);
+        let s = resolve_str(
+            "os = \"ubuntu\"
+[network]
+mode = \"internet\"",
+            &ov(),
+            16,
+        )
+        .unwrap();
+        assert_eq!(s.network, NetworkMode::Internet);
+    }
+
+    #[test]
+    fn step_one_nat_means_internet() {
+        let s = resolve_str(
+            "os = \"ubuntu\"
+[network]
+mode = \"nat\"",
+            &ov(),
+            16,
+        )
+        .unwrap();
+        assert_eq!(s.network, NetworkMode::Internet);
+        let old: crate::spec::VmSpec = serde_json::from_str(
+            r#"{"os":"ubuntu","persist":null,"hardware":{"cpus":1,"memory_mib":512,"cpu_name":null,"display":[800,600]},"network":"nat","headless":true}"#,
+        )
+        .unwrap();
+        assert_eq!(old.network, NetworkMode::Internet);
+    }
+
+    #[test]
+    fn host_must_be_written_out() {
+        let s = resolve_str(
+            "os = \"ubuntu\"
+[network]
+mode = \"host\"",
+            &ov(),
+            16,
+        )
+        .unwrap();
+        assert_eq!(s.network, NetworkMode::Host);
+        let flag = Overrides {
+            net: Some(NetworkMode::Host),
+            ..ov()
+        };
+        assert_eq!(
+            resolve("ubuntu", &flag, 16).unwrap().network,
+            NetworkMode::Host
+        );
+        let off = Overrides {
+            no_net: true,
+            ..ov()
+        };
+        let s = resolve_str(
+            "os = \"ubuntu\"
+[network]
+mode = \"host\"",
+            &off,
+            16,
+        )
+        .unwrap();
+        assert_eq!(s.network, NetworkMode::None, "--no-net wins over the file");
     }
 
     #[test]
