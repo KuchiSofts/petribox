@@ -1,0 +1,420 @@
+//! Starts QEMU for one sandbox and controls it while it runs.
+
+use crate::args::{Firmware, Tuning, VmFiles, build_args};
+use crate::locate::QemuInstall;
+use crate::qmp::QmpClient;
+use crate::ready::GuestPort;
+use serde_json::json;
+use std::fs::{self, File};
+use std::path::Path;
+use std::process::Child;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use vsb_core::engine::{Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
+use vsb_core::os::{self, KillOnDropJob, UnixStream};
+use vsb_core::rundir::RunDir;
+use vsb_core::spec::VmSpec;
+use vsb_core::{Error, Result};
+
+/// How long QEMU gets to open its sockets after it was started.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const QMP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Keeps `poll_ready` within its promise of about 100 ms.
+const GUEST_PORT_READ_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long QEMU gets to end by itself after `quit` before it is killed.
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(50);
+const LOG_FILE: &str = "qemu.log";
+/// After a failed connection, how long to wait to see whether QEMU is ending.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+const ENDED_EARLY: &str = "QEMU ended before it was ready";
+
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+pub struct QemuEngine {
+    pub install: QemuInstall,
+    pub tuning: Tuning,
+}
+
+impl QemuEngine {
+    /// Starts QEMU and connects to its control socket and its guest port.
+    /// `seed` is an extra read-only disk, used when an image is built.
+    pub fn start(
+        &self,
+        spec: &VmSpec,
+        run: &RunDir,
+        disk: &Path,
+        seed: Option<&Path>,
+    ) -> Result<QemuVm> {
+        const CONTEXT: &str = "starting QEMU";
+        let at = |name: &str| run.path.join(name);
+        let (qmp_sock, agent_sock) = (run.socket("qmp")?, run.socket("agent")?);
+        let (serial_log, log_path) = (at("serial.log"), at(LOG_FILE));
+        let vars = match self.tuning.firmware {
+            Firmware::Uefi => {
+                let vars = at("vars.fd");
+                fs::copy(self.install.firmware_vars_template(), &vars)
+                    .map_err(|e| Error::io("copying the firmware settings", e))?;
+                Some(vars)
+            }
+            Firmware::Bios => None,
+        };
+        let files = VmFiles {
+            disk,
+            seed,
+            vars: vars.as_deref(),
+            qmp_sock: &qmp_sock,
+            agent_sock: &agent_sock,
+            serial_log: &serial_log,
+        };
+        let title = format!("vmsandbox {} {}", spec.os, run.id);
+        let log = File::create(&log_path).map_err(|e| Error::io(CONTEXT, e))?;
+        let log_too = log.try_clone().map_err(|e| Error::io(CONTEXT, e))?;
+
+        let mut command = os::quiet_command(&self.install.system());
+        command
+            .args(build_args(
+                &self.install,
+                spec,
+                &files,
+                &self.tuning,
+                &title,
+            ))
+            .stdout(log)
+            .stderr(log_too);
+        os::own_process_group(&mut command);
+        let mut child = command.spawn().map_err(|e| Error::io(CONTEXT, e))?;
+        // From here on QEMU ends when `job` is dropped, which covers every
+        // early return below and a crash of this process.
+        let job = match KillOnDropJob::new().and_then(|job| job.assign(&child).map(|()| job)) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                return Err(error);
+            }
+        };
+
+        match connect(&mut child, &qmp_sock, &agent_sock, &log_path) {
+            Ok((qmp, port)) => Ok(QemuVm {
+                child,
+                _job: job,
+                qmp,
+                port,
+            }),
+            // QEMU can open its socket and then end, for example when the
+            // accelerator is missing. Its own words say more than ours.
+            Err(error) => Err(exit_reason(&mut child, &log_path).unwrap_or(error)),
+        }
+    }
+}
+
+fn connect(
+    child: &mut Child,
+    qmp_sock: &Path,
+    agent_sock: &Path,
+    log_path: &Path,
+) -> Result<(QmpClient<UnixStream>, GuestPort<UnixStream>)> {
+    let with_timeout = |stream: &UnixStream, timeout| {
+        let set = stream.set_read_timeout(Some(timeout));
+        set.map_err(|e| Error::io("setting up a control socket", e))
+    };
+    let qmp_stream = connect_or_exit(child, qmp_sock, log_path)?;
+    with_timeout(&qmp_stream, QMP_READ_TIMEOUT)?;
+    let qmp = QmpClient::handshake(qmp_stream)?;
+    let port_stream = connect_or_exit(child, agent_sock, log_path)?;
+    with_timeout(&port_stream, GUEST_PORT_READ_TIMEOUT)?;
+    Ok((qmp, GuestPort::new(port_stream)))
+}
+
+/// If QEMU has ended, or ends within a moment, the first line of its log.
+fn exit_reason(child: &mut Child, log_path: &Path) -> Option<Error> {
+    let deadline = Instant::now() + EXIT_GRACE;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        sleep(POLL);
+    }
+    let log = fs::read_to_string(log_path).unwrap_or_default();
+    Some(Error::Engine(
+        first_line(&log).unwrap_or(ENDED_EARLY).to_string(),
+    ))
+}
+
+/// Connects to a socket QEMU is about to open. If QEMU ends first, the
+/// error is the first line it wrote to its log.
+fn connect_or_exit(child: &mut Child, socket: &Path, log_path: &Path) -> Result<UnixStream> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        if let Ok(stream) = UnixStream::connect(socket) {
+            return Ok(stream);
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            let log = fs::read_to_string(log_path).unwrap_or_default();
+            return Err(Error::Engine(
+                first_line(&log).unwrap_or(ENDED_EARLY).to_string(),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout(
+                "waiting for QEMU to open its control socket".into(),
+            ));
+        }
+        sleep(POLL);
+    }
+}
+
+impl Engine for QemuEngine {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            cpu_name: true,
+            agent: false,
+            snapshot_start: false,
+        }
+    }
+
+    fn create_overlay(&self, backing: &Path, overlay: &Path) -> Result<()> {
+        let output = os::quiet_command(&self.install.img())
+            .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
+            .arg(backing)
+            .arg(overlay)
+            .output()
+            .map_err(|e| Error::io("starting qemu-img", e))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&output.stderr);
+        Err(Error::Engine(
+            first_line(&said)
+                .unwrap_or("qemu-img could not make the disk")
+                .to_string(),
+        ))
+    }
+
+    fn launch(&self, spec: &VmSpec, run: &RunDir, disk: &Path) -> Result<Box<dyn Vm>> {
+        Ok(Box::new(self.start(spec, run, disk, None)?))
+    }
+}
+
+pub struct QemuVm {
+    child: Child,
+    _job: KillOnDropJob,
+    qmp: QmpClient<UnixStream>,
+    port: GuestPort<UnixStream>,
+}
+
+impl QemuVm {
+    /// The next line the guest sent over its port, if a whole one is there.
+    /// Returns within about 100 ms.
+    pub fn next_guest_line(&mut self) -> Result<Option<String>> {
+        self.port.next_line()
+    }
+
+    /// Whether QEMU ended within `limit`.
+    fn ended_within(&mut self, limit: Duration) -> Result<bool> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if self.try_wait_exit()?.is_some() {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(POLL);
+        }
+    }
+}
+
+impl Vm for QemuVm {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn poll_ready(&mut self) -> Result<Option<GuestFacts>> {
+        self.port.poll_ready()
+    }
+
+    fn try_wait_exit(&mut self) -> Result<Option<i32>> {
+        let status = self
+            .child
+            .try_wait()
+            .map_err(|e| Error::io("checking on QEMU", e))?;
+        Ok(status.map(|status| status.code().unwrap_or(-1)))
+    }
+
+    fn screenshot(&mut self, dest: &Path) -> Result<()> {
+        let arguments = json!({ "filename": dest.to_string_lossy(), "format": "png" });
+        self.qmp.execute("screendump", Some(arguments)).map(|_| ())
+    }
+
+    fn shutdown(&mut self, mode: ShutdownMode) -> Result<()> {
+        if let ShutdownMode::Graceful { wait } = mode {
+            // Presses the guest's power button. A guest that ignores it is
+            // ended below like any other.
+            let _ = self.qmp.execute("system_powerdown", None);
+            if self.ended_within(wait)? {
+                return Ok(());
+            }
+        }
+        let _ = self.qmp.execute("quit", None);
+        if self.ended_within(QUIT_WAIT)? {
+            return Ok(());
+        }
+        let _ = self.child.kill();
+        self.child
+            .wait()
+            .map(|_| ())
+            .map_err(|e| Error::io("ending QEMU", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locate;
+    use std::time::Instant;
+    use vsb_core::paths::DataPaths;
+
+    #[test]
+    fn first_line_skips_blank_lines() {
+        assert_eq!(
+            first_line("\r\n  \nqemu: bad thing\nmore"),
+            Some("qemu: bad thing")
+        );
+        assert_eq!(first_line(" \n"), None);
+    }
+
+    #[test]
+    fn capabilities_of_this_engine() {
+        let engine = QemuEngine {
+            install: QemuInstall {
+                dir: "Q".into(),
+                version: (11, 1, 0),
+            },
+            tuning: Tuning::default(),
+        };
+        let c = engine.capabilities();
+        assert!(c.cpu_name && !c.agent && !c.snapshot_start);
+    }
+
+    // The tests below start the real program with software emulation and no
+    // window, on an empty disk. They need no Windows feature and no guest.
+
+    struct Real {
+        _dir: tempfile::TempDir,
+        engine: QemuEngine,
+        paths: DataPaths,
+        spec: VmSpec,
+    }
+
+    fn real(accel: &str) -> Real {
+        let install =
+            locate::find(&DataPaths::resolve(&|k| std::env::var(k).ok()).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: dir.path().into(),
+        };
+        let overrides = vsb_core::config::Overrides {
+            cpus: Some(1),
+            memory: Some("512M".into()),
+            headless: true,
+            ..Default::default()
+        };
+        let spec = vsb_core::config::resolve("ubuntu", &overrides, 16).unwrap();
+        let tuning = Tuning {
+            accel: accel.into(),
+            cpu_base: "max".into(),
+            ..Tuning::default()
+        };
+        Real {
+            _dir: dir,
+            engine: QemuEngine { install, tuning },
+            paths,
+            spec,
+        }
+    }
+
+    /// An empty base disk plus an overlay on it, made by the engine.
+    fn disks(real: &Real, run: &RunDir) -> std::path::PathBuf {
+        let base = real.paths.root.join("base.qcow2");
+        let made = os::quiet_command(&real.engine.install.img())
+            .args(["create", "-q", "-f", "qcow2"])
+            .arg(&base)
+            .arg("1G")
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let overlay = run.path.join("disk.qcow2");
+        real.engine.create_overlay(&base, &overlay).unwrap();
+        assert!(overlay.is_file());
+        overlay
+    }
+
+    #[test]
+    #[ignore = "needs QEMU"]
+    fn real_launch_screenshot_and_kill() {
+        let real = real("tcg");
+        let run = RunDir::create(&real.paths).unwrap();
+        let disk = disks(&real, &run);
+        let mut vm = real.engine.launch(&real.spec, &run, &disk).unwrap();
+        assert!(vm.pid() > 0);
+        let started = Instant::now();
+        assert_eq!(
+            vm.poll_ready().unwrap(),
+            None,
+            "no guest system, so never ready"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(vm.try_wait_exit().unwrap(), None);
+        let shot = real.paths.root.join("shot.png");
+        vm.screenshot(&shot).unwrap();
+        assert_eq!(&std::fs::read(&shot).unwrap()[..4], b"\x89PNG");
+        vm.shutdown(ShutdownMode::Kill).unwrap();
+        assert!(vm.try_wait_exit().unwrap().is_some());
+        run.remove().unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs QEMU"]
+    fn real_graceful_shutdown_ends_a_guest_that_does_not_listen() {
+        let real = real("tcg");
+        let run = RunDir::create(&real.paths).unwrap();
+        let disk = disks(&real, &run);
+        let mut vm = real.engine.launch(&real.spec, &run, &disk).unwrap();
+        let started = Instant::now();
+        vm.shutdown(ShutdownMode::Graceful {
+            wait: Duration::from_secs(1),
+        })
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(vm.try_wait_exit().unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "needs QEMU"]
+    fn real_launch_says_why_qemu_stopped() {
+        let real = real("no-such-accelerator");
+        let run = RunDir::create(&real.paths).unwrap();
+        let disk = disks(&real, &run);
+        let started = Instant::now();
+        let result = real.engine.launch(&real.spec, &run, &disk);
+        let Err(Error::Engine(said)) = result else {
+            panic!("expected an engine error")
+        };
+        assert!(said.contains("no-such-accelerator"), "{said}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    #[ignore = "needs QEMU"]
+    fn real_vm_ends_when_its_owner_lets_go() {
+        let real = real("tcg");
+        let run = RunDir::create(&real.paths).unwrap();
+        let disk = disks(&real, &run);
+        let vm = real.engine.launch(&real.spec, &run, &disk).unwrap();
+        drop(vm); // no shutdown call: this is what a crash of the owner looks like
+        run.remove().unwrap(); // only works once QEMU has let go of its files
+    }
+}

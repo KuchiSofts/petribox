@@ -107,9 +107,10 @@ fn keep_std_handles_private() {
     }
 }
 
-/// Puts the child in its own process group, so Ctrl+C in this console does not reach it.
+/// Puts the child in its own process group, so Ctrl+C in this console does
+/// not reach it, and gives it no console window of its own.
 pub fn own_process_group(cmd: &mut Command) {
-    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
 }
 
 /// The Windows system folder, asked from Windows itself so that neither PATH
@@ -464,6 +465,14 @@ mod tests {
             run_as_invoker(Path::new("no-such-program.exe"), ""),
             Err(Error::Io { .. })
         ));
+    }
+
+    #[test]
+    fn a_child_in_its_own_group_still_runs() {
+        let mut cmd = quiet_command(&system_dir().join("cmd.exe"));
+        cmd.args(["/c", "exit 4"]);
+        own_process_group(&mut cmd);
+        assert_eq!(cmd.status().unwrap().code(), Some(4));
     }
 
     #[test]
