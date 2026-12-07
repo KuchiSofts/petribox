@@ -33,7 +33,26 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+    /// What another `vsb` process answered over the control channel. The
+    /// code and the text are that process's own.
+    #[error("{message}")]
+    Remote { code: &'static str, message: String },
 }
+
+/// Every value `Error::code` can give.
+const CODES: [&str; 11] = [
+    "config",
+    "unsupported",
+    "missing_engine",
+    "missing_image",
+    "busy",
+    "no_such_sandbox",
+    "timeout",
+    "checksum",
+    "path_too_long",
+    "engine",
+    "io",
+];
 
 impl Error {
     /// A stable machine-readable name, used in `--json` output.
@@ -50,6 +69,7 @@ impl Error {
             Error::PathTooLong(_) => "path_too_long",
             Error::Engine(_) => "engine",
             Error::Io { .. } => "io",
+            Error::Remote { code, .. } => code,
         }
     }
 
@@ -57,6 +77,16 @@ impl Error {
         Error::Config {
             field: field.to_string(),
             reason: reason.into(),
+        }
+    }
+
+    /// Rebuilds an error that another `vsb` process reported, from its code
+    /// and its text. A code this version does not know counts as `engine`.
+    pub fn remote(code: &str, message: String) -> Error {
+        let known = CODES.iter().find(|known| **known == code);
+        Error::Remote {
+            code: known.copied().unwrap_or("engine"),
+            message,
         }
     }
 
@@ -69,3 +99,34 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_error_keeps_code_and_text() {
+        for error in [
+            Error::Busy("box-1".into()),
+            Error::MissingEngine,
+            Error::Timeout("waiting".into()),
+            Error::PathTooLong(120),
+            Error::io("reading", std::io::Error::other("denied")),
+        ] {
+            let back = Error::remote(error.code(), error.to_string());
+            assert_eq!(
+                (back.code(), back.to_string()),
+                (error.code(), error.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_remote_code_is_an_engine_error() {
+        let back = Error::remote("something new", "text".into());
+        assert_eq!(
+            (back.code(), back.to_string()),
+            ("engine", "text".to_string())
+        );
+    }
+}

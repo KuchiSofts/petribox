@@ -131,17 +131,7 @@ fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSp
         let name = file
             .name
             .ok_or_else(|| Error::config("name", "a sandbox that keeps its data needs a name"))?;
-        let valid = !name.is_empty()
-            && name.len() <= MAX_SANDBOX_NAME
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !valid {
-            return Err(Error::config(
-                "name",
-                format!("use 1 to {MAX_SANDBOX_NAME} lowercase letters, digits or dashes"),
-            ));
-        }
+        check_sandbox_name(&name)?;
         Some(name)
     } else {
         None
@@ -162,6 +152,24 @@ fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSp
 }
 
 /// Reads sizes such as `512M` or `4G` and returns mebibytes.
+/// Checks the name of a sandbox that keeps its data. The name becomes a
+/// folder name, so nothing that could point outside the sandboxes folder is
+/// allowed.
+pub fn check_sandbox_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_SANDBOX_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if valid {
+        return Ok(());
+    }
+    Err(Error::config(
+        "name",
+        format!("use 1 to {MAX_SANDBOX_NAME} lowercase letters, digits or dashes"),
+    ))
+}
+
 pub fn parse_memory(s: &str) -> Result<u64> {
     let bad = || {
         Error::config(
@@ -399,5 +407,26 @@ mod tests {
             Error::NoSuchSandbox("ab".into()).to_string(),
             "no sandbox with id ab"
         );
+    }
+
+    #[test]
+    fn sandbox_names() {
+        let longest = "x".repeat(32);
+        for good in ["a", "box-1", "0", longest.as_str()] {
+            assert!(check_sandbox_name(good).is_ok(), "{good}");
+        }
+        let too_long = "x".repeat(33);
+        let backslash = format!("a{}b", '\u{5c}');
+        let not_ascii = format!("b{}x", '\u{f6}');
+        let bad = [
+            "", "My Box", "..", "a/b", "box_1", &backslash, &not_ascii, &too_long,
+        ];
+        for name in bad {
+            let result = check_sandbox_name(name);
+            assert!(
+                matches!(result, Err(Error::Config { field, .. }) if field == "name"),
+                "{name}"
+            );
+        }
     }
 }
