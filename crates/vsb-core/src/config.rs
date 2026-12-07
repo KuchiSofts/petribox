@@ -1,0 +1,298 @@
+//! Turns a sandbox config file and command-line flags into a `VmSpec`.
+
+use crate::spec::{GuestOs, Hardware, NetworkMode, VmSpec};
+use crate::{Error, Result};
+use serde::Deserialize;
+
+const DEFAULT_CPUS: u32 = 4;
+const DEFAULT_MEMORY_MIB: u64 = 4096;
+const DEFAULT_DISPLAY: (u32, u32) = (1920, 1080);
+const MIN_MEMORY_MIB: u64 = 512;
+const MIN_DISPLAY: (u32, u32) = (640, 480);
+const MAX_DISPLAY: (u32, u32) = (7680, 4320);
+/// The CPUID brand string holds 48 bytes including its terminator.
+const MAX_CPU_NAME: usize = 47;
+const MAX_SANDBOX_NAME: usize = 32;
+
+/// Values given on the command line. They win over the config file.
+#[derive(Debug, Default, Clone)]
+pub struct Overrides {
+    pub cpus: Option<u32>,
+    pub memory: Option<String>,
+    pub cpu_name: Option<String>,
+    pub display: Option<String>,
+    pub no_net: bool,
+    pub headless: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    os: String,
+    #[serde(default)]
+    persist: bool,
+    name: Option<String>,
+    #[serde(default)]
+    hardware: FileHardware,
+    #[serde(default)]
+    network: FileNetwork,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FileHardware {
+    cpus: Option<u32>,
+    memory: Option<String>,
+    cpu_name: Option<String>,
+    display: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FileNetwork {
+    mode: Option<String>,
+}
+
+/// `target` is an OS name such as `ubuntu`, or the path of a `.toml` config file.
+pub fn resolve(target: &str, overrides: &Overrides, host_cpus: u32) -> Result<VmSpec> {
+    if target.to_ascii_lowercase().ends_with(".toml") {
+        let text = std::fs::read_to_string(target)
+            .map_err(|e| Error::io("reading the config file", e))?;
+        return resolve_str(&text, overrides, host_cpus);
+    }
+    build(FileConfig { os: target.to_string(), ..FileConfig::default() }, overrides, host_cpus)
+}
+
+pub fn resolve_str(toml_text: &str, overrides: &Overrides, host_cpus: u32) -> Result<VmSpec> {
+    let file: FileConfig =
+        toml::from_str(toml_text).map_err(|e| Error::config("file", e.message()))?;
+    build(file, overrides, host_cpus)
+}
+
+fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSpec> {
+    let os: GuestOs = file.os.parse().map_err(|()| {
+        Error::config("os", "expected ubuntu, windows11, windowsxp or android")
+    })?;
+    if os != GuestOs::Ubuntu {
+        return Err(Error::Unsupported(os.to_string()));
+    }
+
+    let host_cpus = host_cpus.max(1);
+    let cpus = overrides.cpus.or(file.hardware.cpus).unwrap_or(DEFAULT_CPUS.min(host_cpus));
+    if cpus == 0 || cpus > host_cpus {
+        return Err(Error::config("hardware.cpus", format!("must be between 1 and {host_cpus}")));
+    }
+
+    let memory_mib = match overrides.memory.as_ref().or(file.hardware.memory.as_ref()) {
+        Some(text) => parse_memory(text)?,
+        None => DEFAULT_MEMORY_MIB,
+    };
+    let display = match overrides.display.as_ref().or(file.hardware.display.as_ref()) {
+        Some(text) => parse_display(text)?,
+        None => DEFAULT_DISPLAY,
+    };
+
+    let cpu_name = overrides.cpu_name.clone().or(file.hardware.cpu_name);
+    if let Some(name) = &cpu_name {
+        let printable = name.bytes().all(|b| (0x20..=0x7e).contains(&b));
+        if name.is_empty() || name.len() > MAX_CPU_NAME || !printable {
+            return Err(Error::config(
+                "hardware.cpu_name",
+                format!("must be 1 to {MAX_CPU_NAME} plain ASCII characters"),
+            ));
+        }
+    }
+
+    let network = match (overrides.no_net, file.network.mode.as_deref()) {
+        (true, _) | (false, Some("none")) => NetworkMode::None,
+        (false, None | Some("nat")) => NetworkMode::Nat,
+        (false, Some(_)) => return Err(Error::config("network.mode", "expected nat or none")),
+    };
+
+    let persist = if file.persist {
+        let name = file
+            .name
+            .ok_or_else(|| Error::config("name", "a sandbox that keeps its data needs a name"))?;
+        let valid = !name.is_empty()
+            && name.len() <= MAX_SANDBOX_NAME
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid {
+            return Err(Error::config(
+                "name",
+                format!("use 1 to {MAX_SANDBOX_NAME} lowercase letters, digits or dashes"),
+            ));
+        }
+        Some(name)
+    } else {
+        None
+    };
+
+    Ok(VmSpec {
+        os,
+        persist,
+        hardware: Hardware { cpus, memory_mib, cpu_name, display },
+        network,
+        headless: overrides.headless,
+    })
+}
+
+/// Reads sizes such as `512M` or `4G` and returns mebibytes.
+pub fn parse_memory(s: &str) -> Result<u64> {
+    let bad = || {
+        Error::config("hardware.memory", format!("write a size such as 2G or 512M, at least {MIN_MEMORY_MIB}M"))
+    };
+    let (digits, factor) = match s.strip_suffix('G') {
+        Some(d) => (d, 1024),
+        None => (s.strip_suffix('M').ok_or_else(bad)?, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let mib = digits.parse::<u64>().ok().and_then(|n| n.checked_mul(factor)).ok_or_else(bad)?;
+    if mib < MIN_MEMORY_MIB {
+        return Err(bad());
+    }
+    Ok(mib)
+}
+
+/// Reads a screen size such as `1920x1080`.
+pub fn parse_display(s: &str) -> Result<(u32, u32)> {
+    let bad = || {
+        Error::config(
+            "hardware.display",
+            format!(
+                "write a size such as 1920x1080, from {}x{} to {}x{}",
+                MIN_DISPLAY.0, MIN_DISPLAY.1, MAX_DISPLAY.0, MAX_DISPLAY.1
+            ),
+        )
+    };
+    let (w, h) = s.split_once('x').ok_or_else(bad)?;
+    let (w, h) = (w.parse::<u32>().map_err(|_| bad())?, h.parse::<u32>().map_err(|_| bad())?);
+    let fits = (MIN_DISPLAY.0..=MAX_DISPLAY.0).contains(&w) && (MIN_DISPLAY.1..=MAX_DISPLAY.1).contains(&h);
+    if !fits {
+        return Err(bad());
+    }
+    Ok((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+    use crate::spec::{GuestOs, NetworkMode};
+
+    fn ov() -> Overrides {
+        Overrides::default()
+    }
+
+    #[test]
+    fn defaults_for_an_os_name() {
+        let s = resolve("ubuntu", &ov(), 16).unwrap();
+        assert_eq!(s.os, GuestOs::Ubuntu);
+        assert_eq!(
+            (s.hardware.cpus, s.hardware.memory_mib, s.hardware.display),
+            (4, 4096, (1920, 1080))
+        );
+        assert_eq!(s.network, NetworkMode::Nat);
+        assert!(s.persist.is_none() && !s.headless && s.hardware.cpu_name.is_none());
+    }
+
+    #[test]
+    fn default_cpus_capped_by_host() {
+        assert_eq!(resolve("ubuntu", &ov(), 2).unwrap().hardware.cpus, 2);
+    }
+
+    #[test]
+    fn flags_beat_the_file() {
+        let file = "os = \"ubuntu\"\n[hardware]\ncpus = 2\nmemory = \"2G\"\n[network]\nmode = \"none\"";
+        let s = resolve_str(file, &Overrides { cpus: Some(6), ..ov() }, 16).unwrap();
+        assert_eq!(
+            (s.hardware.cpus, s.hardware.memory_mib, s.network),
+            (6, 2048, NetworkMode::None)
+        );
+    }
+
+    #[test]
+    fn switches_come_from_flags() {
+        let flags = Overrides { no_net: true, headless: true, display: Some("1280x720".into()), ..ov() };
+        let s = resolve("ubuntu", &flags, 16).unwrap();
+        assert_eq!((s.network, s.headless, s.hardware.display), (NetworkMode::None, true, (1280, 720)));
+    }
+
+    #[test]
+    fn persist_needs_a_name() {
+        let s = resolve_str("os = \"ubuntu\"\npersist = true\nname = \"box-1\"", &ov(), 16).unwrap();
+        assert_eq!(s.persist.as_deref(), Some("box-1"));
+    }
+
+    #[test]
+    fn bad_values_name_their_field() {
+        for (toml, field) in [
+            ("os = \"ubuntu\"\n[hardware]\ncpus = 0", "hardware.cpus"),
+            ("os = \"ubuntu\"\n[hardware]\ncpus = 99", "hardware.cpus"),
+            ("os = \"ubuntu\"\n[hardware]\nmemory = \"4 gigs\"", "hardware.memory"),
+            ("os = \"ubuntu\"\n[hardware]\nmemory = \"128M\"", "hardware.memory"),
+            ("os = \"ubuntu\"\n[hardware]\ndisplay = \"big\"", "hardware.display"),
+            ("os = \"ubuntu\"\n[hardware]\ndisplay = \"100x100\"", "hardware.display"),
+            ("os = \"ubuntu\"\n[network]\nmode = \"wifi\"", "network.mode"),
+            ("os = \"ubuntu\"\npersist = true", "name"),
+            ("os = \"ubuntu\"\npersist = true\nname = \"My Box\"", "name"),
+            ("os = \"beos\"", "os"),
+        ] {
+            let err = resolve_str(toml, &ov(), 16).unwrap_err();
+            assert!(matches!(&err, Error::Config { field: f, .. } if f == field), "{toml}: {err}");
+        }
+    }
+
+    #[test]
+    fn step_two_sections_are_unknown_fields() {
+        let err = resolve_str("os = \"ubuntu\"\n[startup]\nrun = \"x\"", &ov(), 16).unwrap_err();
+        assert!(err.to_string().contains("startup"), "{err}");
+    }
+
+    #[test]
+    fn cpu_name_fits_the_brand_string() {
+        let ok = Overrides { cpu_name: Some("x".repeat(47)), ..ov() };
+        assert!(resolve("ubuntu", &ok, 16).is_ok());
+        for bad in ["x".repeat(48), "caf\u{e9}".to_string(), String::new()] {
+            let o = Overrides { cpu_name: Some(bad), ..ov() };
+            assert!(matches!(
+                resolve("ubuntu", &o, 16),
+                Err(Error::Config { field, .. }) if field == "hardware.cpu_name"
+            ));
+        }
+    }
+
+    #[test]
+    fn other_systems_are_not_built_yet() {
+        assert!(matches!(resolve("windows11", &ov(), 16), Err(Error::Unsupported(s)) if s == "windows11"));
+    }
+
+    #[test]
+    fn memory_sizes() {
+        assert_eq!(parse_memory("512M").unwrap(), 512);
+        assert_eq!(parse_memory("4G").unwrap(), 4096);
+        assert!(parse_memory("99999999999999999999G").is_err());
+    }
+
+    #[test]
+    fn reads_a_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.toml");
+        std::fs::write(&path, "os = \"ubuntu\"\n[hardware]\ncpus = 1\n").unwrap();
+        assert_eq!(resolve(path.to_str().unwrap(), &ov(), 16).unwrap().hardware.cpus, 1);
+        let missing = dir.path().join("missing.toml");
+        assert!(matches!(resolve(missing.to_str().unwrap(), &ov(), 16), Err(Error::Io { .. })));
+    }
+
+    #[test]
+    fn error_codes_and_messages() {
+        assert_eq!(Error::MissingEngine.code(), "missing_engine");
+        assert_eq!(Error::MissingEngine.to_string(), "QEMU was not found. Run `vsb setup`.");
+        let missing = Error::MissingImage(GuestOs::Ubuntu);
+        assert_eq!(missing.code(), "missing_image");
+        assert_eq!(missing.to_string(), "No ubuntu image yet. Run `vsb image build ubuntu`.");
+        assert_eq!(Error::Unsupported("windows11".into()).to_string(), "windows11 is not supported yet");
+        assert_eq!(Error::NoSuchSandbox("ab".into()).to_string(), "no sandbox with id ab");
+    }
+}
