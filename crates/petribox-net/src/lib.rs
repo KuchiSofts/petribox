@@ -6,8 +6,10 @@
 
 pub mod arp;
 pub mod dhcp;
+pub mod dns;
 pub mod link;
 pub mod policy;
+pub mod udp;
 
 use smoltcp::wire::EthernetAddress;
 use std::net::Ipv4Addr;
