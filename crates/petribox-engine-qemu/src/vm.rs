@@ -53,14 +53,47 @@ fn first_line(text: &str) -> Option<&str> {
 /// Runs `qemu-img` and waits for it. When it fails, the error is the first
 /// line it printed, or `failed` when it printed nothing.
 pub(crate) fn qemu_img(install: &QemuInstall, args: &[&OsStr], failed: &str) -> Result<()> {
-    let output = os::quiet_command(&install.img())
+    qemu_img_until(install, args, failed, &AtomicBool::new(false))
+}
+
+/// `qemu_img` that ends qemu-img and gives `Error::Cancelled` soon after
+/// `cancel` is set.
+pub(crate) fn qemu_img_until(
+    install: &QemuInstall,
+    args: &[&OsStr],
+    failed: &str,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    const CONTEXT: &str = "running qemu-img";
+    let mut child = os::quiet_command(&install.img())
         .args(args)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| Error::io("starting qemu-img", e))?;
-    if output.status.success() {
+    // Read on a thread of its own, so a chatty qemu-img never blocks.
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let said = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+        text
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| Error::io(CONTEXT, e))? {
+            break status;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if status.success() {
         return Ok(());
     }
-    let said = String::from_utf8_lossy(&output.stderr);
+    let said = said.join().unwrap_or_default();
     Err(Error::Engine(
         first_line(&said).unwrap_or(failed).to_string(),
     ))

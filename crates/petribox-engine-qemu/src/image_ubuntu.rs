@@ -5,10 +5,10 @@ use crate::args::{Firmware, Tuning};
 use crate::locate::{AGENT_FILE, QemuInstall, agent_binary};
 use crate::ready::parse_idle;
 use crate::seed::{copy_from_volume, write_export_disk, write_seed};
-use crate::vm::{BootExtras, QemuEngine, QemuVm, SERIAL_LOG, qemu_img};
+use crate::vm::{BootExtras, QemuEngine, QemuVm, SERIAL_LOG, qemu_img, qemu_img_until};
 use petribox_core::config::{Overrides, resolve};
 use petribox_core::engine::{ShutdownMode, Vm};
-use petribox_core::fetch::{Digest, download_verified, fetch_text, parse_sums};
+use petribox_core::fetch::{Digest, download_verified_until, fetch_text, parse_sums};
 use petribox_core::images::{
     ImageManifest, PartialImage, boot_files, check_not_built, utc_timestamp,
 };
@@ -20,7 +20,8 @@ use petribox_core::{Error, Result, os};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -66,6 +67,102 @@ pub enum BuildStage {
     Settle,
     /// The disk is packed into the image file.
     Seal,
+}
+
+impl BuildStage {
+    /// How many seconds the stage usually takes, as (fast, slow), for a
+    /// time estimate. The download depends on the line, so it has none.
+    pub fn expected(&self) -> Option<(u64, u64)> {
+        match self {
+            BuildStage::Download(..) => None,
+            BuildStage::Install { .. } => Some((240, 600)),
+            BuildStage::Settle => Some((30, 120)),
+            BuildStage::Seal => Some((20, 90)),
+        }
+    }
+}
+
+/// The files a build makes in the image folder. The temporary ones go when
+/// the build ends; the kept ones go too unless the image is committed.
+struct BuildFiles {
+    disk: PathBuf,
+    seed: PathBuf,
+    sealed: PathBuf,
+    export: PathBuf,
+    kernel: PathBuf,
+    initrd: PathBuf,
+}
+
+impl BuildFiles {
+    fn new(dir: &Path) -> BuildFiles {
+        BuildFiles {
+            disk: dir.join("disk.partial.qcow2"),
+            seed: dir.join("seed.img"),
+            sealed: dir.join("disk.sealed.qcow2"),
+            export: dir.join(EXPORT_DISK),
+            kernel: dir.join(KERNEL_FILE),
+            initrd: dir.join(INITRD_FILE),
+        }
+    }
+
+    fn temporary(&self) -> [&PathBuf; 4] {
+        [&self.disk, &self.seed, &self.sealed, &self.export]
+    }
+
+    fn kept(&self) -> [&PathBuf; 2] {
+        [&self.kernel, &self.initrd]
+    }
+
+    /// Deletes what an earlier build left when it was killed.
+    fn remove_leftovers(&self) -> Result<()> {
+        for file in self.temporary().into_iter().chain(self.kept()) {
+            match fs::remove_file(file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io("removing what an earlier build left", e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn partial(&self, dir: &Path) -> PartialImage {
+        let mut partial = PartialImage::new(dir);
+        for file in self.temporary() {
+            partial.track(file);
+        }
+        for file in self.kept() {
+            partial.keep(file);
+        }
+        partial
+    }
+}
+
+/// What the build's watch loops need from a running machine.
+trait Machine {
+    /// The exit code once the machine has ended.
+    fn exit_code(&mut self) -> Result<Option<i32>>;
+    /// Waits about one tick, and gives what the guest sent meanwhile.
+    fn guest_line(&mut self) -> Option<String>;
+}
+
+impl Machine for QemuVm {
+    fn exit_code(&mut self) -> Result<Option<i32>> {
+        self.try_wait_exit()
+    }
+
+    fn guest_line(&mut self) -> Option<String> {
+        self.next_guest_line().unwrap_or_else(|_| {
+            sleep(TICK);
+            None
+        })
+    }
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
 }
 
 /// Removes terminal control sequences and other control characters, and
@@ -198,24 +295,18 @@ impl Boot<'_> {
     }
 }
 
-/// Waits about one tick, and takes what the guest sent meanwhile.
-fn next_line(vm: &mut QemuVm) -> Option<String> {
-    vm.next_guest_line().unwrap_or_else(|_| {
-        sleep(TICK);
-        None
-    })
-}
-
 /// Waits for the system to install itself and power off.
 fn watch_install(
-    vm: &mut QemuVm,
+    vm: &mut dyn Machine,
     serial: &Path,
     progress: &mut dyn FnMut(BuildStage),
+    cancel: &AtomicBool,
 ) -> Result<()> {
     let began = Instant::now();
     let mut reported: Option<Instant> = None;
     loop {
-        if let Some(code) = vm.try_wait_exit()? {
+        check_cancel(cancel)?;
+        if let Some(code) = vm.exit_code()? {
             return match code {
                 0 => Ok(()),
                 code => Err(Error::Engine(format!(
@@ -235,17 +326,18 @@ fn watch_install(
                 last_line: last_console_line(&read_tail(serial)),
             });
         }
-        next_line(vm);
+        vm.guest_line();
     }
 }
 
 /// Waits for the desktop of the new system to report its memory use and
 /// for the system to power off. Returns the memory in use, in KiB.
-fn watch_settle(vm: &mut QemuVm) -> Result<u64> {
+fn watch_settle(vm: &mut dyn Machine, cancel: &AtomicBool) -> Result<u64> {
     let began = Instant::now();
     let mut idle_used_kb = None;
     loop {
-        if let Some(code) = vm.try_wait_exit()? {
+        check_cancel(cancel)?;
+        if let Some(code) = vm.exit_code()? {
             return match (idle_used_kb, code) {
                 (Some(used), 0) => Ok(used),
                 (Some(_), code) => Err(Error::Engine(format!(
@@ -265,18 +357,24 @@ fn watch_settle(vm: &mut QemuVm) -> Result<u64> {
                 "waiting for {waiting_for} (10 minute limit)"
             )));
         }
-        if let Some(used) = next_line(vm).as_deref().and_then(parse_idle) {
+        if let Some(used) = vm.guest_line().as_deref().and_then(parse_idle) {
             idle_used_kb = Some(used);
         }
     }
 }
 
 /// Packs the disk into `golden` as a read-only file and returns its size.
-fn seal(q: &QemuInstall, disk: &Path, sealed: &Path, golden: &Path) -> Result<u64> {
+fn seal(
+    q: &QemuInstall,
+    disk: &Path,
+    sealed: &Path,
+    golden: &Path,
+    cancel: &AtomicBool,
+) -> Result<u64> {
     const CONTEXT: &str = "putting the image in place";
     let mut args = ["convert", "-O", "qcow2"].map(OsStr::new).to_vec();
     args.extend([disk.as_os_str(), sealed.as_os_str()]);
-    qemu_img(q, &args, "qemu-img could not pack the image")?;
+    qemu_img_until(q, &args, "qemu-img could not pack the image", cancel)?;
     let meta = fs::metadata(sealed).map_err(|e| Error::io(CONTEXT, e))?;
     let mut read_only = meta.permissions();
     read_only.set_readonly(true);
@@ -292,17 +390,28 @@ fn seal(q: &QemuInstall, disk: &Path, sealed: &Path, golden: &Path) -> Result<u6
 ///
 /// A build that fails leaves the download and `last-build.log` and nothing
 /// else. An image that is there already is never replaced.
+/// Takes the build lock, makes sure there is no image yet, and removes what
+/// a killed build left. Holds the lock for as long as the file lives.
+fn begin(paths: &DataPaths) -> Result<File> {
+    let dir = paths.image_dir(OS);
+    paths.create_root()?;
+    fs::create_dir_all(&dir).map_err(|e| Error::io("creating the image folder", e))?;
+    let lock = lock_sandbox(&dir, BUILD_LOCK)?;
+    // Only once it is sure no image is there: its kernel has the same name.
+    check_not_built(paths, OS)?;
+    BuildFiles::new(&dir).remove_leftovers()?;
+    Ok(lock)
+}
+
 pub fn build_ubuntu(
     q: &QemuInstall,
     tuning: &Tuning,
     paths: &DataPaths,
     progress: &mut dyn FnMut(BuildStage),
+    cancel: &AtomicBool,
 ) -> Result<ImageManifest> {
     let dir = paths.image_dir(OS);
-    paths.create_root()?;
-    fs::create_dir_all(&dir).map_err(|e| Error::io("creating the image folder", e))?;
-    let _lock = lock_sandbox(&dir, BUILD_LOCK)?;
-    check_not_built(paths, OS)?;
+    let _lock = begin(paths)?;
     // Found before the long download, so a missing agent fails at once.
     let agent = fs::read(agent_binary()?).map_err(|e| Error::io("reading the guest agent", e))?;
 
@@ -315,26 +424,31 @@ pub fn build_ubuntu(
     })?;
     let download = dir.join("download").join(UBUNTU_FILE);
     let digest = Digest::Sha256(source_sha256.clone());
-    download_verified(&source_url, &digest, &download, &mut |received, total| {
-        progress(BuildStage::Download(received, total));
-    })?;
+    download_verified_until(
+        &source_url,
+        &digest,
+        &download,
+        &mut |received, total| progress(BuildStage::Download(received, total)),
+        cancel,
+    )?;
+    check_cancel(cancel)?;
 
-    let mut partial = PartialImage::new(&dir);
-    let (disk, seed) = (dir.join("disk.partial.qcow2"), dir.join("seed.img"));
-    let (sealed, export) = (dir.join("disk.sealed.qcow2"), dir.join(EXPORT_DISK));
-    for file in [&disk, &seed, &sealed, &export] {
-        partial.track(file);
-    }
-    let (kernel, initrd) = (dir.join(KERNEL_FILE), dir.join(INITRD_FILE));
-    for file in [&kernel, &initrd] {
-        partial.keep(file);
-    }
-    fs::copy(&download, &disk).map_err(|e| Error::io("copying the downloaded system", e))?;
+    let files = BuildFiles::new(&dir);
+    let partial = files.partial(&dir);
+    let BuildFiles {
+        disk,
+        seed,
+        sealed,
+        export,
+        kernel,
+        initrd,
+    } = &files;
+    fs::copy(&download, disk).map_err(|e| Error::io("copying the downloaded system", e))?;
     let resize = ["resize", "-q"].map(OsStr::new);
     let resize = [&resize[..], &[disk.as_os_str(), OsStr::new(DISK_SIZE)]].concat();
     qemu_img(q, &resize, "qemu-img could not resize the disk")?;
-    write_seed(&seed, USER_DATA, META_DATA, &[(AGENT_FILE, &agent)])?;
-    write_export_disk(&export)?;
+    write_seed(seed, USER_DATA, META_DATA, &[(AGENT_FILE, &agent)])?;
+    write_export_disk(export)?;
 
     let log = dir.join(LOG_FILE);
     let _ = fs::remove_file(&log);
@@ -352,19 +466,19 @@ pub fn build_ubuntu(
         engine: &engine,
         spec: &spec,
         paths,
-        disk: &disk,
+        disk,
         log: &log,
     };
-    let install = &mut |vm: &mut QemuVm, serial: &Path| watch_install(vm, serial, progress);
+    let install = &mut |vm: &mut QemuVm, serial: &Path| watch_install(vm, serial, progress, cancel);
     let first_boot = BootExtras {
-        seed: Some(&seed),
-        export: Some(&export),
+        seed: Some(seed),
+        export: Some(export),
         ..BootExtras::default()
     };
     boot.run(&first_boot, install)
         .map_err(|error| with_log(error, &log))?;
     for (name, to) in [(KERNEL_FILE, &kernel), (INITRD_FILE, &initrd)] {
-        copy_from_volume(&export, name, to).map_err(|error| with_log(error, &log))?;
+        copy_from_volume(export, name, to).map_err(|error| with_log(error, &log))?;
     }
 
     // The measuring boot starts the kernel the way every sandbox will, so
@@ -372,17 +486,19 @@ pub fn build_ubuntu(
     progress(BuildStage::Settle);
     let append = format!("root={ROOT} {}", crate::vm::KERNEL_ARGS);
     let settle_boot = BootExtras {
-        kernel: Some((&kernel, &initrd, &append)),
+        kernel: Some((kernel, initrd, &append)),
         ..BootExtras::default()
     };
-    let settle = &mut |vm: &mut QemuVm, _: &Path| watch_settle(vm);
+    check_cancel(cancel)?;
+    let settle = &mut |vm: &mut QemuVm, _: &Path| watch_settle(vm, cancel);
     let idle_used_kb = boot
         .run(&settle_boot, settle)
         .map_err(|error| with_log(error, &log))?;
 
+    check_cancel(cancel)?;
     progress(BuildStage::Seal);
     let golden = paths.golden_disk(OS);
-    let disk_bytes = seal(q, &disk, &sealed, &golden)?;
+    let disk_bytes = seal(q, disk, sealed, &golden, cancel)?;
     let manifest = ImageManifest {
         os: OS,
         release: UBUNTU_RELEASE.to_string(),
@@ -437,6 +553,144 @@ mod tests {
         }
     }
 
+    /// A machine that never ends and prints nothing.
+    struct Hung;
+
+    impl Machine for Hung {
+        fn exit_code(&mut self) -> Result<Option<i32>> {
+            Ok(None)
+        }
+
+        fn guest_line(&mut self) -> Option<String> {
+            sleep(TICK);
+            None
+        }
+    }
+
+    /// Every file under `dir`, as paths relative to it.
+    fn files_under(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                for inner in files_under(&path) {
+                    found.push(format!("{}/{inner}", entry.file_name().to_string_lossy()));
+                }
+            } else {
+                found.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// The image folder with a verified download and every file a build
+    /// makes, as a build that got as far as the install would leave it.
+    fn half_built(paths: &DataPaths) -> (PathBuf, BuildFiles) {
+        let dir = paths.image_dir(OS);
+        let download = dir.join("download").join(UBUNTU_FILE);
+        fs::create_dir_all(download.parent().unwrap()).unwrap();
+        fs::write(&download, b"verified").unwrap();
+        let files = BuildFiles::new(&dir);
+        for file in files.temporary().into_iter().chain(files.kept()) {
+            fs::write(file, b"part").unwrap();
+        }
+        (dir, files)
+    }
+
+    #[test]
+    fn a_cancelled_build_leaves_only_the_download() {
+        let (_d, paths) = home();
+        let (dir, files) = half_built(&paths);
+        let partial = files.partial(&dir);
+        let cancel = AtomicBool::new(false);
+        let serial = dir.join("serial.log");
+        let (result, took) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::SeqCst);
+            });
+            let began = Instant::now();
+            let result = watch_install(&mut Hung, &serial, &mut |_| {}, &cancel);
+            (result, began.elapsed())
+        });
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert!(took < Duration::from_millis(2300), "{took:?}");
+        drop(partial);
+        assert_eq!(files_under(&dir), [format!("download/{UBUNTU_FILE}")]);
+    }
+
+    #[test]
+    fn a_cancel_stops_the_measuring_boot() {
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            watch_settle(&mut Hung, &cancel),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn leftovers_from_a_killed_build_are_removed_at_the_next_start() {
+        let (_d, paths) = home();
+        let (dir, _) = half_built(&paths);
+        fs::write(dir.join(LOG_FILE), b"the last build's console").unwrap();
+        let _lock = begin(&paths).unwrap();
+        let left = files_under(&dir);
+        for name in [
+            "disk.partial.qcow2",
+            "seed.img",
+            "export.img",
+            "disk.sealed.qcow2",
+            KERNEL_FILE,
+            INITRD_FILE,
+        ] {
+            assert!(
+                !left.iter().any(|f| f == name),
+                "{name} is still there: {left:?}"
+            );
+        }
+        assert!(
+            left.contains(&format!("download/{UBUNTU_FILE}")),
+            "{left:?}"
+        );
+        assert!(
+            left.iter().any(|f| f == LOG_FILE),
+            "the log of the last build stays"
+        );
+    }
+
+    #[test]
+    fn the_files_of_a_built_image_are_never_cleaned_up() {
+        let (_d, paths) = home();
+        let (dir, _) = half_built(&paths);
+        fs::write(paths.golden_disk(OS), b"image").unwrap();
+        assert!(matches!(begin(&paths), Err(Error::ImageExists(_))));
+        assert!(dir.join(KERNEL_FILE).exists() && paths.golden_disk(OS).exists());
+    }
+
+    #[test]
+    fn image_list_never_shows_a_partial_image() {
+        let (_d, paths) = home();
+        half_built(&paths);
+        assert!(
+            petribox_core::images::list_images(&paths)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stages_say_how_long_they_take() {
+        let install = BuildStage::Install {
+            elapsed_s: 0,
+            last_line: String::new(),
+        };
+        assert_eq!(install.expected(), Some((240, 600)));
+        assert_eq!(BuildStage::Settle.expected(), Some((30, 120)));
+        assert_eq!(BuildStage::Seal.expected(), Some((20, 90)));
+        assert_eq!(BuildStage::Download(0, None).expected(), None);
+    }
+
     #[test]
     fn an_image_that_is_built_is_never_replaced() {
         let (_d, paths) = home();
@@ -444,9 +698,13 @@ mod tests {
         fs::create_dir_all(disk.parent().unwrap()).unwrap();
         fs::write(&disk, "disk").unwrap();
         let mut stages = Vec::new();
-        let built = build_ubuntu(&no_engine(), &Tuning::default(), &paths, &mut |stage| {
-            stages.push(stage)
-        });
+        let built = build_ubuntu(
+            &no_engine(),
+            &Tuning::default(),
+            &paths,
+            &mut |stage| stages.push(stage),
+            &AtomicBool::new(false),
+        );
         assert!(matches!(built, Err(Error::ImageExists(GuestOs::Ubuntu))));
         assert_eq!(fs::read_to_string(&disk).unwrap(), "disk");
         assert!(stages.is_empty());
@@ -458,7 +716,13 @@ mod tests {
         let dir = paths.image_dir(GuestOs::Ubuntu);
         fs::create_dir_all(&dir).unwrap();
         let _other_build = lock_sandbox(&dir, "a build").unwrap();
-        let built = build_ubuntu(&no_engine(), &Tuning::default(), &paths, &mut |_| {});
+        let built = build_ubuntu(
+            &no_engine(),
+            &Tuning::default(),
+            &paths,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        );
         assert!(matches!(built, Err(Error::Busy(_))));
     }
 

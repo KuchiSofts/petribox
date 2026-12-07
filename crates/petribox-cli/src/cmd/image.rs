@@ -10,6 +10,8 @@ use petribox_engine_qemu::image_ubuntu::{
 };
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A line that is drawn again and again stays within a narrow terminal.
 const LINE_WIDTH: usize = 78;
@@ -211,13 +213,25 @@ fn build(os: GuestOs, json: bool) -> Result<bool> {
     let engine = engine(&paths)?;
     let mut progress = Progress::new();
     if !json {
-        output::say("Building the ubuntu image. This takes 5 to 15 minutes.\n");
+        output::say("Building the ubuntu image. This takes 5 to 15 minutes. Ctrl+C stops it.\n");
     }
-    let built = build_ubuntu(&engine.install, &engine.tuning, &paths, &mut |stage| {
-        if !json {
-            progress.show(&stage);
-        }
-    });
+    // Ctrl+C ends the build cleanly: the machine is stopped and only the
+    // verified download is kept for the next try.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
+        .map_err(|e| Error::io("setting up Ctrl+C", std::io::Error::other(e)))?;
+    let built = build_ubuntu(
+        &engine.install,
+        &engine.tuning,
+        &paths,
+        &mut |stage| {
+            if !json {
+                progress.show(&stage);
+            }
+        },
+        &cancel,
+    );
     progress.end_line();
     let image = built?;
     if json {

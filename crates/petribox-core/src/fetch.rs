@@ -7,6 +7,7 @@ use sha2::{Digest as _, Sha256, Sha512};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
@@ -111,6 +112,18 @@ pub fn download_verified(
     dest: &Path,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<()> {
+    download_verified_until(url, digest, dest, progress, &AtomicBool::new(false))
+}
+
+/// `download_verified` that ends with `Error::Cancelled` soon after `cancel`
+/// is set, and leaves no partial file then either.
+pub fn download_verified_until(
+    url: &str,
+    digest: &Digest,
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    cancel: &AtomicBool,
+) -> Result<()> {
     if dest.is_file() && digest.matches(&hash_file(dest, digest.hasher())?) {
         return Ok(());
     }
@@ -119,7 +132,7 @@ pub fn download_verified(
         fs::create_dir_all(folder).map_err(|e| Error::io(format!("saving {name}"), e))?;
     }
     let partial = partial_path(dest);
-    let result = download_to(url, digest, &name, &partial, progress).and_then(|()| {
+    let result = download_to(url, digest, &name, &partial, progress, cancel).and_then(|()| {
         fs::rename(&partial, dest).map_err(|e| Error::io(format!("saving {name}"), e))
     });
     if result.is_err() {
@@ -134,6 +147,7 @@ fn download_to(
     name: &str,
     partial: &Path,
     progress: &mut dyn FnMut(u64, Option<u64>),
+    cancel: &AtomicBool,
 ) -> Result<()> {
     let context = format!("downloading {name}");
     let fail = |e: io::Error| Error::io(context.as_str(), e);
@@ -148,6 +162,9 @@ fn download_to(
     let mut buffer = vec![0u8; CHUNK];
     let mut done: u64 = 0;
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
         let read = reader.read(&mut buffer).map_err(fail)?;
         if read == 0 {
             break;
@@ -399,6 +416,29 @@ mod tests {
             "ubuntu-26.04-server-cloudimg-amd64.img",
         );
         assert_eq!(sum.map(|s| s.len()), Some(64));
+    }
+
+    #[test]
+    fn a_cancelled_download_stops_and_leaves_no_file() {
+        let big = vec![7u8; 4 * 1024 * 1024];
+        let (url, _) = serve(big.clone(), big.len());
+        let d = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = download_verified_until(
+            &url,
+            &good(),
+            &d.path().join("f"),
+            &mut |_, _| {
+                cancel.store(true, Ordering::SeqCst);
+            },
+            &cancel,
+        );
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(
+            fs::read_dir(d.path()).unwrap().count(),
+            0,
+            "no partial file is left"
+        );
     }
 
     #[test]
