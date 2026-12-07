@@ -60,3 +60,245 @@ fn setup_does_not_install_when_nobody_can_answer() {
     vsb(d.path()).arg("setup").assert().code(1);
     assert!(!d.path().join("engines").exists());
 }
+
+fn json(output: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(output).unwrap()
+}
+
+#[test]
+fn run_without_engine_points_to_setup() {
+    let d = tempfile::tempdir().unwrap();
+    vsb(d.path())
+        .args(["run", "ubuntu"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("vsb setup"));
+}
+
+#[test]
+fn other_os_says_not_yet() {
+    let d = tempfile::tempdir().unwrap();
+    let run = vsb(d.path())
+        .args(["run", "windows11", "--json"])
+        .assert()
+        .code(1);
+    let v = json(&run.get_output().stdout);
+    assert_eq!(v["error"]["code"], "unsupported");
+    assert_eq!(v["error"]["message"], "windows11 is not supported yet");
+}
+
+#[test]
+fn bad_config_names_the_field() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("t.toml");
+    std::fs::write(&f, "os = \"ubuntu\"\n[hardware]\ncpus = 0").unwrap();
+    vsb(d.path())
+        .arg("run")
+        .arg(&f)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("hardware.cpus"));
+}
+
+#[test]
+fn a_bad_flag_value_names_the_flag() {
+    let d = tempfile::tempdir().unwrap();
+    vsb(d.path())
+        .args(["run", "ubuntu", "--memory", "lots"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("memory"));
+}
+
+#[test]
+fn list_is_empty_json_array() {
+    let d = tempfile::tempdir().unwrap();
+    vsb(d.path())
+        .args(["list", "--json"])
+        .assert()
+        .success()
+        .stdout("[]\n");
+}
+
+#[test]
+fn list_in_plain_text_says_when_nothing_runs() {
+    let d = tempfile::tempdir().unwrap();
+    vsb(d.path())
+        .arg("list")
+        .assert()
+        .success()
+        .stdout("No sandboxes are running.\n");
+}
+
+#[test]
+fn list_skips_dead_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let dead = d.path().join("run").join("aaaa0000");
+    std::fs::create_dir_all(&dead).unwrap();
+    std::fs::write(dead.join("lock"), "").unwrap();
+    std::fs::write(dead.join("ctl.sock"), "").unwrap();
+    vsb(d.path())
+        .args(["list", "--json"])
+        .timeout(std::time::Duration::from_secs(5))
+        .assert()
+        .success()
+        .stdout("[]\n");
+    assert!(!dead.exists());
+}
+
+#[test]
+fn stop_unknown_id() {
+    let d = tempfile::tempdir().unwrap();
+    vsb(d.path())
+        .args(["stop", "nope1234"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("no sandbox with id nope1234"));
+}
+
+#[test]
+fn stop_with_an_id_that_is_a_path_finds_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("run")).unwrap();
+    let run = vsb(d.path())
+        .args(["stop", "..", "--json"])
+        .assert()
+        .code(1);
+    assert_eq!(
+        json(&run.get_output().stdout)["error"]["code"],
+        "no_such_sandbox"
+    );
+}
+
+#[test]
+fn stop_all_with_nothing_running() {
+    let d = tempfile::tempdir().unwrap();
+    vsb(d.path())
+        .args(["stop", "--all", "--json"])
+        .assert()
+        .success()
+        .stdout("{\"stopped\":[]}\n");
+    vsb(d.path())
+        .args(["stop", "--all"])
+        .assert()
+        .success()
+        .stdout("No sandboxes are running.\n");
+}
+
+#[test]
+fn stop_needs_an_id_or_all() {
+    let d = tempfile::tempdir().unwrap();
+    vsb(d.path()).arg("stop").assert().code(2);
+    vsb(d.path())
+        .args(["stop", "aaaa0000", "--all"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn screenshot_unknown_id() {
+    let d = tempfile::tempdir().unwrap();
+    let shot = d.path().join("shot.png");
+    vsb(d.path())
+        .args(["screenshot", "nope1234"])
+        .arg(&shot)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("no sandbox with id nope1234"));
+    assert!(!shot.exists());
+}
+
+#[test]
+fn reset_unknown_name() {
+    let d = tempfile::tempdir().unwrap();
+    let run = vsb(d.path())
+        .args(["reset", "ghost", "--json"])
+        .assert()
+        .code(1);
+    assert_eq!(
+        json(&run.get_output().stdout)["error"]["code"],
+        "no_such_sandbox"
+    );
+}
+
+#[test]
+fn reset_deletes_a_kept_sandbox() {
+    let d = tempfile::tempdir().unwrap();
+    let kept = d.path().join("sandboxes").join("box-1");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("disk.qcow2"), "data").unwrap();
+    vsb(d.path())
+        .args(["reset", "box-1", "--json"])
+        .assert()
+        .success()
+        .stdout("{\"reset\":\"box-1\"}\n");
+    assert!(!kept.exists());
+}
+
+#[test]
+fn reset_refuses_a_sandbox_that_runs() {
+    let d = tempfile::tempdir().unwrap();
+    let kept = d.path().join("sandboxes").join("box-1");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("disk.qcow2"), "data").unwrap();
+    let lock = vsb_core::supervisor::lock_sandbox(&kept, "box-1").unwrap();
+    vsb(d.path())
+        .args(["reset", "box-1"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("box-1 is in use"));
+    assert!(kept.join("disk.qcow2").exists());
+    drop(lock);
+    vsb(d.path())
+        .args(["reset", "box-1"])
+        .assert()
+        .success()
+        .stdout("Deleted sandbox 'box-1'.\n");
+    assert!(!kept.exists());
+}
+
+#[test]
+fn reset_never_follows_a_name_out_of_the_sandboxes_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("data");
+    std::fs::create_dir_all(home.join("sandboxes")).unwrap();
+    std::fs::write(home.join("keep.txt"), "").unwrap();
+    std::fs::create_dir_all(home.join("images")).unwrap();
+    for name in ["..", "../images", ".", "a/b", ""] {
+        vsb(&home).args(["reset", name]).assert().failure();
+    }
+    assert!(home.join("keep.txt").exists() && home.join("images").exists());
+    assert!(home.join("sandboxes").exists());
+}
+
+#[test]
+fn supervise_is_not_in_the_help() {
+    let d = tempfile::tempdir().unwrap();
+    let help = vsb(d.path()).arg("--help").assert().success();
+    let text = String::from_utf8(help.get_output().stdout.clone()).unwrap();
+    assert!(
+        text.contains("screenshot") && !text.contains("supervise"),
+        "{text}"
+    );
+}
+
+#[test]
+fn supervise_reports_its_error_as_one_json_line() {
+    let d = tempfile::tempdir().unwrap();
+    let spec = r#"{"os":"ubuntu","persist":null,"hardware":{"cpus":1,"memory_mib":512,"cpu_name":null,"display":[800,600]},"network":"nat","headless":true}"#;
+    let run = vsb(d.path())
+        .arg("supervise")
+        .write_stdin(spec)
+        .assert()
+        .code(1);
+    let v = json(&run.get_output().stdout);
+    assert_eq!(v["error"]["code"], "missing_engine");
+    assert!(run.get_output().stderr.is_empty());
+
+    let run = vsb(d.path())
+        .arg("supervise")
+        .write_stdin("hello")
+        .assert()
+        .code(1);
+    assert_eq!(json(&run.get_output().stdout)["error"]["code"], "config");
+}
