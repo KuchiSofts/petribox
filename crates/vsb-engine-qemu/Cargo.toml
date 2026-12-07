@@ -1,0 +1,12 @@
+[package]
+name = "vsb-engine-qemu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+vsb-core = { path = "../vsb-core" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

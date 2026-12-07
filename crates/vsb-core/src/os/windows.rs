@@ -124,11 +124,17 @@ fn system_dir() -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))
 }
 
-/// A system tool, run with no console window and no input.
-fn system_tool(relative: &str) -> Command {
-    let mut cmd = Command::new(system_dir().join(relative));
+/// A command that opens no console window and reads no input. Every helper
+/// program goes through this: a process that has no console of its own would
+/// otherwise get a new window for each one it starts.
+pub fn quiet_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+fn system_tool(relative: &str) -> Command {
+    quiet_command(&system_dir().join(relative))
 }
 
 fn powershell(script: &str) -> Command {
@@ -246,12 +252,52 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> Result<i32> {
     run_elevated_line(exe, &join_args(args))
 }
 
+/// Runs an installer that would ask for administrator rights as the current
+/// user instead, with no permission prompt. `arguments` reaches the program
+/// exactly as written, with no quoting added. Returns the exit code.
+pub fn run_as_invoker(exe: &Path, arguments: &str) -> Result<i32> {
+    let status = quiet_command(exe)
+        .raw_arg(arguments)
+        .env("__COMPAT_LAYER", "RunAsInvoker")
+        .status()
+        .map_err(|e| Error::io("running an installer", e))?;
+    Ok(status.code().unwrap_or(-1))
+}
+
+fn is_feature_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Turns on an optional Windows feature. Shows the Windows permission prompt.
+/// The feature works after the next restart.
+pub fn enable_windows_feature(name: &str) -> Result<()> {
+    /// The exit code that means "done, restart needed".
+    const RESTART_NEEDED: i32 = 3010;
+    if !is_feature_name(name) {
+        return Err(Error::config("feature", "not a Windows feature name"));
+    }
+    let args = [
+        "/online",
+        "/enable-feature",
+        &format!("/featurename:{name}"),
+        "/all",
+        "/norestart",
+    ]
+    .map(String::from);
+    match run_elevated(&system_dir().join("dism.exe"), &args)? {
+        0 | RESTART_NEEDED => Ok(()),
+        code => {
+            let reason = io::Error::other(format!("dism ended with code {code}"));
+            Err(Error::io("turning on a Windows feature", reason))
+        }
+    }
+}
+
 /// Whether an optional Windows feature is on. `None` when Windows has no
 /// feature of that name or the question could not be asked.
 pub fn windows_feature_enabled(name: &str) -> Option<bool> {
     const ENABLED: &str = "1";
-    let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    if !plain {
+    if !is_feature_name(name) {
         return None;
     }
     let script = "(Get-CimInstance -ClassName Win32_OptionalFeature \
@@ -408,6 +454,31 @@ mod tests {
             Err(Error::Io { .. })
         ));
         assert!(matches!(parse_elevated_output(""), Err(Error::Io { .. })));
+    }
+
+    #[test]
+    fn runs_a_program_as_the_current_user_with_exact_arguments() {
+        let cmd = system_dir().join("cmd.exe");
+        assert_eq!(run_as_invoker(&cmd, "/c exit 7").unwrap(), 7);
+        assert!(matches!(
+            run_as_invoker(Path::new("no-such-program.exe"), ""),
+            Err(Error::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn quiet_command_runs_a_program() {
+        let status = quiet_command(&system_dir().join("cmd.exe"))
+            .args(["/c", "exit 3"])
+            .status();
+        assert_eq!(status.unwrap().code(), Some(3));
+    }
+
+    #[test]
+    fn turning_on_a_feature_refuses_odd_names() {
+        // Returns before anything is run, so no permission prompt appears.
+        let result = enable_windows_feature("x & calc");
+        assert!(matches!(result, Err(Error::Config { .. })), "{result:?}");
     }
 
     #[test]
