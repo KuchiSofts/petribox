@@ -74,3 +74,12 @@ Measured on 2026-12-07 with Ubuntu 26.04 in the app's own window, 1920x1080 gues
 | Close (throwaway) to app, QEMU and run folder gone | 0.5 s | everything gone |
 
 The guest draws its desktop in software, with no GPU, and its CPU reaches 66% while a window is dragged. QEMU sends about 20 frames a second in that case, and the window shows each of them: the bare protocol client and the window measure the same rate. The 30 frames a second goal is not met, and the limit is in the guest. Asking QEMU's next frame as soon as one starts to arrive, and letting Windows keep QEMU's 1 ms timers, did not change the rate.
+
+## Copy into a sandbox
+
+Measured on 2026-12-07 with the app's copy job and the guest agent, into a running Ubuntu 26.04 sandbox.
+
+| What | Result | Goal |
+|------|--------|------|
+| A folder named "תיקיית בדיקה" with one file, and a 1 GB file | both on the guest Desktop with the same names, nothing skipped | same names |
+| Speed of the 1 GB file | 70.6 MB/s (14.5 s) | at least 30 MB/s |

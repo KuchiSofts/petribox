@@ -1,12 +1,14 @@
 //! The sandbox window: the guest's screen, its toolbar, and what closing the
 //! window does.
 
+use crate::copy::{self, Copier, CopyJob, CopyState, NEEDS_REBUILD};
 use crate::display::{self, Display};
 use crate::screen::{self, Keyboard, combo};
 use crate::theme;
 use crate::toolbar::{Bar, Tool};
 use eframe::egui::{self, Align2, Color32, RichText, Sense};
 use petribox_core::spec::NetworkMode;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Who this window is to the sandbox.
@@ -47,6 +49,10 @@ pub enum Out {
     /// Close the window and leave the sandbox running.
     Close,
     Screenshot,
+    /// Ask which files (or folder) to copy in.
+    PickCopy {
+        folder: bool,
+    },
 }
 
 pub struct Sandbox {
@@ -64,6 +70,11 @@ pub struct Sandbox {
     closing: bool,
     /// A short message at the bottom of the screen, and when it was set.
     notice: Option<(String, Instant)>,
+    /// Copies files in; `None` when the sandbox has no agent to take them.
+    pub copier: Option<Copier>,
+    copy: Option<CopyJob>,
+    /// What the last copy left out, until the user closes the list.
+    skipped: Vec<String>,
 }
 
 /// The question on screen when the window is asked to close.
@@ -90,6 +101,56 @@ impl Sandbox {
             asking: None,
             closing: false,
             notice: None,
+            copier: None,
+            copy: None,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// Copies `paths` onto the guest's Desktop.
+    pub fn copy_in(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        if paths.is_empty() {
+            return;
+        }
+        if matches!(&self.copy, Some(job) if matches!(job.state, CopyState::Copying { .. })) {
+            self.notice("A copy is already running; drop again when it is done.".into());
+            return;
+        }
+        match &self.copier {
+            Some(copier) if self.phase == Phase::Running => {
+                self.skipped.clear();
+                self.copy = Some(CopyJob::start(paths, copier.clone(), ctx.clone()));
+            }
+            Some(_) => self.notice("The sandbox is not running.".into()),
+            None => self.notice(NEEDS_REBUILD.into()),
+        }
+    }
+
+    /// Follows the copy: its state for the toolbar, and its end.
+    fn poll_copy(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.copy else {
+            return;
+        };
+        let showing = job.poll();
+        match &job.state {
+            CopyState::Done { at, skipped } => {
+                if !job.listed {
+                    job.listed = true;
+                    self.skipped = skipped.clone();
+                }
+                ctx.request_repaint_after(copy::DONE_SHOWN.saturating_sub(at.elapsed()));
+            }
+            CopyState::Cancelled { at } => {
+                ctx.request_repaint_after(copy::DONE_SHOWN.saturating_sub(at.elapsed()));
+            }
+            CopyState::Failed(why) => {
+                let why = why.clone();
+                self.notice(why);
+            }
+            CopyState::Copying { .. } => {}
+        }
+        if !showing {
+            self.copy = None;
         }
     }
 
@@ -109,6 +170,16 @@ impl Sandbox {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<Out> {
         let mut out = None;
+        let ctx = ui.ctx().clone();
+        let dropped: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        self.copy_in(dropped, &ctx);
+        self.poll_copy(&ctx);
         if ui.input(|i| i.viewport().close_requested()) && !self.closing {
             out = self.close_requested(ui.ctx());
         }
@@ -124,9 +195,17 @@ impl Sandbox {
                     network: self.network,
                     actual_size: &mut self.actual_size,
                     screen: screen_up,
+                    can_copy: self.copier.is_some() && self.phase == Phase::Running,
+                    copy: self.copy.as_ref().map(|job| &job.state),
                 };
                 match bar.ui(ui) {
                     Some(Tool::Screenshot) => out = Some(Out::Screenshot),
+                    Some(Tool::CopyIn { folder }) => out = Some(Out::PickCopy { folder }),
+                    Some(Tool::CancelCopy) => {
+                        if let Some(job) = &self.copy {
+                            job.cancel();
+                        }
+                    }
                     Some(Tool::Keys(keys)) => {
                         if let Some(d) = &self.display {
                             d.keys(&combo(&keys));
@@ -141,6 +220,8 @@ impl Sandbox {
                 self.screen(ui);
                 self.overlay(ui);
                 self.show_notice(ui);
+                self.drop_overlay(ui);
+                self.skipped_list(ui);
             });
         if let Some(answer) = self.question(ui.ctx()) {
             out = Some(answer);
@@ -312,6 +393,56 @@ impl Sandbox {
             });
     }
 
+    /// While files are dragged over the window.
+    fn drop_overlay(&self, ui: &mut egui::Ui) {
+        if !ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            return;
+        }
+        let rect = ui.max_rect();
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_black_alpha(160));
+        let text = if self.copier.is_some() {
+            "Drop to copy into the sandbox"
+        } else {
+            NEEDS_REBUILD
+        };
+        egui::Area::new(egui::Id::unique("drop overlay"))
+            .fixed_pos(rect.center())
+            .pivot(Align2::CENTER_CENTER)
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                ui.label(RichText::new(text).size(22.0).color(Color32::WHITE));
+            });
+    }
+
+    /// What the last copy left out, with a button to put the list away.
+    fn skipped_list(&mut self, ui: &mut egui::Ui) {
+        if self.skipped.is_empty() {
+            return;
+        }
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("skipped list"))
+            .fixed_pos(ui.max_rect().right_bottom() - egui::vec2(16.0, 16.0))
+            .pivot(Align2::RIGHT_BOTTOM)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(360.0);
+                    ui.label(RichText::new("Not copied").strong());
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for line in &self.skipped {
+                                ui.label(line.as_str());
+                            }
+                        });
+                    close = ui.button("Close").clicked();
+                });
+            });
+        if close {
+            self.skipped.clear();
+        }
+    }
+
     fn overlay(&self, ui: &mut egui::Ui) {
         let text = match &self.phase {
             Phase::Starting { since } => format!("Starting, {} s", since.elapsed().as_secs()),
@@ -473,5 +604,171 @@ mod tests {
             }
         }
         assert_eq!(repaints, 0);
+    }
+
+    mod drops {
+        use super::*;
+        use crate::copy::Copier;
+        use petribox_core::dropplan::{CopyReport, SkipReason, Skipped};
+        use std::path::{Path, PathBuf};
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug)]
+        struct Dropped(PathBuf);
+
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                Err("not read".into())
+            }
+        }
+
+        fn drop_files(h: &mut Harness<'static, State>, names: &[&str]) {
+            for name in names {
+                h.input_mut()
+                    .dropped_files
+                    .push(Arc::new(Dropped(PathBuf::from(name))));
+            }
+        }
+
+        /// A copier the test drives: it reports what the test sends, and
+        /// stops when the window says to.
+        /// Progress, or the end of the copy with its report.
+        type Script = Sender<Result<(u64, u64), CopyReport>>;
+
+        fn fake() -> (Copier, Script, Arc<Mutex<Vec<PathBuf>>>) {
+            let (tx, rx) = channel::<Result<(u64, u64), CopyReport>>();
+            let rx = Arc::new(Mutex::new(rx));
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            let copier: Copier = Arc::new(move |paths, progress| {
+                seen.lock().unwrap().extend_from_slice(paths);
+                let rx: std::sync::MutexGuard<'_, Receiver<_>> = rx.lock().unwrap();
+                let mut last = (0, 100);
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(Ok(now)) => last = now,
+                        Ok(Err(report)) => return Ok(report),
+                        // Quiet: say the same again, as the real copy does.
+                        Err(_) => {}
+                    }
+                    if !progress(last.0, last.1) {
+                        return Err(petribox_core::Error::Cancelled);
+                    }
+                }
+            });
+            (copier, tx, asked)
+        }
+
+        fn wait_for(h: &mut Harness<'static, State>, label: &str) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                h.step();
+                if h.query_by_label(label).is_some() {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "never showed {label:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn with_copier(copier: Copier) -> Sandbox {
+            let mut s = running(Role::Owner { keep: false }, NetworkMode::Internet);
+            s.copier = Some(copier);
+            s
+        }
+
+        #[test]
+        fn a_drop_starts_a_copy_and_shows_progress() {
+            let (copier, tx, asked) = fake();
+            let mut h = harness(with_copier(copier));
+            drop_files(&mut h, &["a.txt", "b.txt", "photos"]);
+            h.step();
+            tx.send(Ok((45, 100))).unwrap();
+            wait_for(&mut h, "Copying 3 items, 45%");
+            h.get_by_label("Cancel");
+            assert_eq!(
+                *asked.lock().unwrap(),
+                [
+                    PathBuf::from("a.txt"),
+                    PathBuf::from("b.txt"),
+                    PathBuf::from("photos")
+                ]
+            );
+            tx.send(Err(CopyReport::default())).unwrap();
+            wait_for(&mut h, "Copied to the Desktop");
+        }
+
+        #[test]
+        fn cancel_stops_the_copy() {
+            let (copier, tx, _) = fake();
+            let mut h = harness(with_copier(copier));
+            drop_files(&mut h, &["big.iso"]);
+            h.step();
+            tx.send(Ok((10, 100))).unwrap();
+            wait_for(&mut h, "Copying 1 item, 10%");
+            h.get_by_label("Cancel").click();
+            h.step();
+            tx.send(Ok((20, 100))).unwrap();
+            wait_for(&mut h, "Copy cancelled");
+        }
+
+        #[test]
+        fn skipped_items_are_listed() {
+            let (copier, tx, _) = fake();
+            let mut h = harness(with_copier(copier));
+            drop_files(&mut h, &["project"]);
+            h.step();
+            tx.send(Err(CopyReport {
+                names: vec!["project".into()],
+                bytes: 10,
+                skipped: vec![
+                    Skipped {
+                        host: PathBuf::from("project").join("shortcut"),
+                        why: SkipReason::Link,
+                    },
+                    Skipped {
+                        host: PathBuf::from("project").join("locked"),
+                        why: SkipReason::Unreadable,
+                    },
+                ],
+            }))
+            .unwrap();
+            wait_for(&mut h, "Copied to the Desktop, 2 skipped");
+            // A new list measures itself in its first frame.
+            h.run_steps(2);
+            h.get_by_label("shortcut: a link, not followed");
+            h.get_by_label("locked: could not be read");
+            // The list stays after the toolbar line goes, until it is closed.
+            h.get_by_label("Close").click();
+            h.run_steps(2);
+            assert!(h.query_by_label("locked: could not be read").is_none());
+        }
+
+        #[test]
+        fn a_drop_without_an_agent_explains_the_rebuild() {
+            let mut h = harness(running(Role::Owner { keep: false }, NetworkMode::Internet));
+            drop_files(&mut h, &["a.txt"]);
+            h.run_steps(2);
+            h.get_by_label("Rebuild the Ubuntu image to copy files in");
+        }
+
+        #[test]
+        fn hovering_files_shows_the_drop_overlay() {
+            let (copier, _tx, _) = fake();
+            let mut h = harness(with_copier(copier));
+            h.input_mut().hovered_files.push(egui::HoveredFile {
+                path: Some(PathBuf::from("a.txt")),
+                ..Default::default()
+            });
+            h.run_steps(2);
+            h.get_by_label("Drop to copy into the sandbox");
+        }
     }
 }

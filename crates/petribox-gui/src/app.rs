@@ -355,6 +355,10 @@ impl Window {
                 None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             },
             Some(Out::Screenshot) => self.screenshot(),
+            Some(Out::PickCopy { folder }) => {
+                let paths = pick_to_copy(folder);
+                self.sandbox.copy_in(paths, &ctx);
+            }
             None => {}
         }
     }
@@ -416,6 +420,13 @@ impl Window {
             },
             None => self.sandbox.phase = Phase::Failed("This sandbox has no screen.".into()),
         }
+        // Only a sandbox with the guest agent can take files.
+        if status.agent.is_some() {
+            let dir = run_dir.clone();
+            self.sandbox.copier = Some(std::sync::Arc::new(move |paths, progress| {
+                petribox_core::control::copy_in(&dir, paths, progress)
+            }));
+        }
         self.stats = Some(session::watch(run_dir.clone(), ctx.clone()));
         self.run_dir = Some(run_dir);
     }
@@ -447,6 +458,22 @@ fn save_dialog(name: &str) -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn save_dialog(_name: &str) -> Option<PathBuf> {
     None
+}
+
+/// Files, or one folder, to copy in, asked with Windows' own open dialog.
+#[cfg(windows)]
+fn pick_to_copy(folder: bool) -> Vec<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("Copy into the sandbox");
+    if folder {
+        dialog.pick_folders().unwrap_or_default()
+    } else {
+        dialog.pick_files().unwrap_or_default()
+    }
+}
+
+#[cfg(not(windows))]
+fn pick_to_copy(_folder: bool) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 impl eframe::App for App {

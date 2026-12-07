@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod copy;
 mod display;
 mod mode;
 mod picker;
