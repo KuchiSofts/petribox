@@ -1,11 +1,11 @@
 # Measurements
 
-Numbers from the step 1 acceptance runs. Start time is the `start_ms` that `vsb run ubuntu --detach --json` reports: from the start of the supervisor process to the guest's ready line, which the guest sends once the desktop of the `tester` session is on screen. Each row is `cargo xtask bench-start --runs 10` (one start thrown away first, then ten starts with a window and the default hardware).
+Numbers from the step 1 acceptance runs. Start time is the `start_ms` that `petri run ubuntu --detach --json` reports: from the start of the supervisor process to the guest's ready line, which the guest sends once the desktop of the `tester` session is on screen. Each row is `cargo xtask bench-start --runs 10` (one start thrown away first, then ten starts with a window and the default hardware).
 
 ## Setup
 
 - QEMU 11.1.0 under the Windows hypervisor (`-accel whpx`)
-- Ubuntu 26.04 cloud image, built by `vsb image build ubuntu`
+- Ubuntu 26.04 cloud image, built by `petri image build ubuntu`
 - Default hardware: 4 CPUs, 4096 MiB, 1920x1080, networking on
 
 ## Start time

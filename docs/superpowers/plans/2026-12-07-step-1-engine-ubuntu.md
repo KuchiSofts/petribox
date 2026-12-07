@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** `vsb run ubuntu` opens a stripped-down Ubuntu desktop in a window within seconds, with chosen CPU count, RAM, CPU name and screen size, and deletes everything the guest wrote when it closes.
+**Goal:** `petri run ubuntu` opens a stripped-down Ubuntu desktop in a window within seconds, with chosen CPU count, RAM, CPU name and screen size, and deletes everything the guest wrote when it closes.
 
-**Architecture:** A Cargo workspace. `vsb-core` owns config, folders, the supervisor and the engine interface. `vsb-engine-qemu` drives QEMU 11.1 with WHPX as a separate program over Unix domain sockets. `vsb-cli` is the `vsb` binary. One supervisor process per sandbox, no daemon.
+**Architecture:** A Cargo workspace. `petribox-core` owns config, folders, the supervisor and the engine interface. `petribox-engine-qemu` drives QEMU 11.1 with WHPX as a separate program over Unix domain sockets. `petribox-cli` is the `petri` binary. One supervisor process per sandbox, no daemon.
 
 **Tech Stack:** Rust 1.100 (edition 2024), QEMU 11.1.0 for Windows, clap, serde, toml, serde_json, thiserror, ureq, sha2, uds_windows, fatfs, the `windows` crate, regex, tempfile and assert_cmd for tests.
 
-**Spec:** `docs/superpowers/specs/2026-12-07-vmsandbox-design.md`. Read it before starting. This plan covers build step 1 only.
+**Spec:** `docs/superpowers/specs/2026-12-07-petribox-design.md`. Read it before starting. This plan covers build step 1 only.
 
 ## Global Constraints
 
@@ -18,7 +18,7 @@
 - Default hardware: 4 CPUs (or fewer if the host has fewer), 4096 MiB RAM, 1920x1080.
 - Networking default is `nat`. `--no-net` or `mode = "none"` turns it off.
 - No control channel listens on TCP. QMP, the guest port and the supervisor's channel are Unix domain sockets inside the run folder.
-- Network requests happen only in `vsb setup` and `vsb image build`, to the fixed addresses in this plan, with the client name `vsb`.
+- Network requests happen only in `petri setup` and `petri image build`, to the fixed addresses in this plan, with the client name `petri`.
 - QEMU is a separate downloaded program (GPLv2). Minimum version 11.1.0. Never link or bundle it.
 - Acceleration is never switched off, for any feature.
 - Paths shown to the user or written to logs replace the home folder with `~`. Logs hold no file contents.
@@ -34,10 +34,10 @@
 
 ## Review Focus
 
-1. The supervisor is killed without warning (Task Manager, crash, power loss). QEMU must stop too, and the next `vsb` command must delete the leftover run folder. Tests: Task 4 `job_kills_child_when_dropped`, Task 5 `sweep_removes_only_unlocked`, Task 14 `hard_kill_leaves_nothing`.
+1. The supervisor is killed without warning (Task Manager, crash, power loss). QEMU must stop too, and the next `petri` command must delete the leftover run folder. Tests: Task 4 `job_kills_child_when_dropped`, Task 5 `sweep_removes_only_unlocked`, Task 14 `hard_kill_leaves_nothing`.
 2. A download is cut off or the wrong bytes arrive, or an image build fails halfway. Nothing half-written may be used later. Tests: Task 6 `wrong_digest_leaves_no_file` and `cut_off_download_leaves_no_file`, Task 13 `dropped_guard_removes_partial_image`.
 3. The profile path has spaces, commas or non-ASCII letters, or is very long. QEMU options must still parse and a too-long socket path must give a clear message. Tests: Task 5 `socket_path_limit`, Task 9 `commas_and_spaces_survive`.
-4. A socket file is left behind by a dead sandbox. `vsb list` and `vsb stop` must answer within about a second. Tests: Task 11 `dead_socket_answers_fast`, Task 12 `list_skips_dead_folder`.
+4. A socket file is left behind by a dead sandbox. `petri list` and `petri stop` must answer within about a second. Tests: Task 11 `dead_socket_answers_fast`, Task 12 `list_skips_dead_folder`.
 5. A prerequisite is missing: no QEMU, the Windows feature is off, no image, an OS that is not built yet. Each message names the next command to run. Tests: Task 7 `setup_reports_missing_qemu`, Task 12 `run_without_engine_points_to_setup` and `other_os_says_not_yet`.
 
 ## File map
@@ -49,7 +49,7 @@ docs/engine-notes.md            results of checks against the real QEMU
 docs/measurements.md            start-time and image-size numbers
 xtask/src/main.rs               dev commands: privacy-check, bench-start
 xtask/src/privacy.rs            the privacy scanner
-crates/vsb-core/src/
+crates/petribox-core/src/
   lib.rs, error.rs
   spec.rs                       GuestOs, Hardware, VmSpec, NetworkMode
   config.rs                     TOML file + flags -> VmSpec
@@ -61,8 +61,8 @@ crates/vsb-core/src/
   images.rs                     ImageManifest, list, remove
   control.rs                    Request, Status, request()
   supervisor.rs                 supervise()
-crates/vsb-core/tests/supervisor.rs      supervisor tests with a fake engine
-crates/vsb-engine-qemu/src/
+crates/petribox-core/tests/supervisor.rs      supervisor tests with a fake engine
+crates/petribox-engine-qemu/src/
   lib.rs                        QemuEngine, QemuVm
   locate.rs                     find QEMU, version, WHPX check, pinned install
   qmp.rs                        QmpClient
@@ -70,10 +70,10 @@ crates/vsb-engine-qemu/src/
   ready.rs                      READY and IDLE line parsing
   seed.rs                       cloud-init seed disk
   image_ubuntu.rs               the Ubuntu image build
-crates/vsb-engine-qemu/assets/ubuntu-user-data.yaml
-crates/vsb-cli/src/main.rs, src/output.rs, src/cmd/{setup,image,run,list,stop,reset,screenshot,supervise}.rs
-crates/vsb-cli/tests/cli.rs     command tests without a VM
-crates/vsb-cli/tests/real_vm.rs ignored tests that boot a real VM
+crates/petribox-engine-qemu/assets/ubuntu-user-data.yaml
+crates/petribox-cli/src/main.rs, src/output.rs, src/cmd/{setup,image,run,list,stop,reset,screenshot,supervise}.rs
+crates/petribox-cli/tests/cli.rs     command tests without a VM
+crates/petribox-cli/tests/real_vm.rs ignored tests that boot a real VM
 ```
 
 ---
@@ -108,9 +108,9 @@ Expected: `1`
 - [ ] **Step 2: Download and verify the pinned QEMU, then install it**
 
 ```powershell
-$vsb = "$env:LOCALAPPDATA\vmsandbox"; $q = "$vsb\engines\qemu-11.1.0"; $w = "$vsb\probe"
+$petri = "$env:LOCALAPPDATA\petribox"; $q = "$petri\engines\qemu-11.1.0"; $w = "$petri\probe"
 New-Item -ItemType Directory -Force $w | Out-Null
-curl.exe -L -A vsb -o "$w\qemu-setup.exe" https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe
+curl.exe -L -A petri -o "$w\qemu-setup.exe" https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe
 (Get-FileHash "$w\qemu-setup.exe" -Algorithm SHA512).Hash.ToLower()
 ```
 
@@ -127,8 +127,8 @@ The owner accepts the UAC prompt. Expected: the first line starts with `QEMU emu
 
 ```powershell
 $u = 'https://cloud-images.ubuntu.com/releases/26.04/release'
-curl.exe -L -A vsb -o "$w\ubuntu.img" "$u/ubuntu-26.04-server-cloudimg-amd64.img"
-curl.exe -L -A vsb -o "$w\SHA256SUMS" "$u/SHA256SUMS"
+curl.exe -L -A petri -o "$w\ubuntu.img" "$u/ubuntu-26.04-server-cloudimg-amd64.img"
+curl.exe -L -A petri -o "$w\SHA256SUMS" "$u/SHA256SUMS"
 (Get-FileHash "$w\ubuntu.img" -Algorithm SHA256).Hash.ToLower()
 Select-String -Path "$w\SHA256SUMS" -Pattern 'ubuntu-26.04-server-cloudimg-amd64.img$'
 ```
@@ -146,7 +146,7 @@ function Probe($name, $accel, $cpu, [bool]$uefi) {
          '-serial',"file:$d\serial.log",'-qmp',"unix:$d\qmp.sock,server=on,wait=off",
          '-device','virtio-serial-pci',
          '-chardev',"socket,id=agent0,path=$d\agent.sock,server=on,wait=off",
-         '-device','virtserialport,chardev=agent0,name=vsb.agent')
+         '-device','virtserialport,chardev=agent0,name=petribox.agent')
   if ($uefi) {
     Copy-Item "$q\share\edk2-i386-vars.fd" "$d\vars.fd"
     $a += @('-drive',"if=pflash,format=raw,unit=0,readonly=on,file=$q\share\edk2-x86_64-code.fd",
@@ -218,7 +218,7 @@ QEMU 11.1.0, installer qemu-w64-setup-20260811.exe, checked 2026-12-XX.
 - Pause and resume: filled in by Task 8
 ```
 
-Choose the faster firmware if both passed. Move `ubuntu.img` to `%LOCALAPPDATA%\vmsandbox\images\ubuntu\download\ubuntu-26.04-server-cloudimg-amd64.img`, where Task 13 finds it and skips the download, then delete the probe folder.
+Choose the faster firmware if both passed. Move `ubuntu.img` to `%LOCALAPPDATA%\petribox\images\ubuntu\download\ubuntu-26.04-server-cloudimg-amd64.img`, where Task 13 finds it and skips the download, then delete the probe folder.
 
 ---
 
@@ -249,7 +249,7 @@ git config --local core.hooksPath .githooks
 - `Cargo.toml`: workspace with `resolver = "3"`, members `crates/*` and `xtask`, and `[workspace.package]` holding `version = "0.1.0"`, `edition = "2024"`, `license = "MIT OR Apache-2.0"`.
 - `rust-toolchain.toml`: `channel = "1.100.0"`.
 - `.cargo/config.toml`: alias `xtask = "run -q -p xtask --"`.
-- `.gitignore`: `/target`, `*.qcow2`, `*.img`, `*.iso`, `*.partial`, `/vsb-report*`, `*.local.toml`, `.env`, `.claude/settings.local.json`, `.privacy-denylist`.
+- `.gitignore`: `/target`, `*.qcow2`, `*.img`, `*.iso`, `*.partial`, `/petribox-report*`, `*.local.toml`, `.env`, `.claude/settings.local.json`, `.privacy-denylist`.
 - `.githooks/pre-commit`: a `#!/bin/sh` script whose only command is `exec cargo run -q -p xtask -- privacy-check --staged`.
 - `LICENSE-MIT` with the line `Copyright (c) 2026 KuchiSofts`, and the standard `LICENSE-APACHE` text.
 - `README.md`: the name, one sentence from the spec's intent, and "Early development. See docs/superpowers/specs."
@@ -320,7 +320,7 @@ Expected: `KuchiSofts <32385966+KuchiSofts@users.noreply.github.com>`
 ### Task 3: Spec, config and errors
 
 **Files:**
-- Create: `crates/vsb-core/Cargo.toml`, `crates/vsb-core/src/lib.rs`, `src/error.rs`, `src/spec.rs`, `src/config.rs`
+- Create: `crates/petribox-core/Cargo.toml`, `crates/petribox-core/src/lib.rs`, `src/error.rs`, `src/spec.rs`, `src/config.rs`
 
 **Interfaces:**
 - Produces in `error.rs` (messages are exact):
@@ -330,13 +330,13 @@ Expected: `KuchiSofts <32385966+KuchiSofts@users.noreply.github.com>`
 pub enum Error {
     #[error("config: {field}: {reason}")] Config { field: String, reason: String },
     #[error("{0} is not supported yet")] Unsupported(String),
-    #[error("QEMU was not found. Run `vsb setup`.")] MissingEngine,
-    #[error("No {0} image yet. Run `vsb image build {0}`.")] MissingImage(GuestOs),
+    #[error("QEMU was not found. Run `petri setup`.")] MissingEngine,
+    #[error("No {0} image yet. Run `petri image build {0}`.")] MissingImage(GuestOs),
     #[error("{0} is in use")] Busy(String),
     #[error("no sandbox with id {0}")] NoSuchSandbox(String),
     #[error("timed out: {0}")] Timeout(String),
     #[error("checksum mismatch for {0}")] Checksum(String),
-    #[error("path too long for a control socket ({0} bytes, limit 100). Set VSB_HOME to a shorter folder.")] PathTooLong(usize),
+    #[error("path too long for a control socket ({0} bytes, limit 100). Set PETRIBOX_HOME to a shorter folder.")] PathTooLong(usize),
     #[error("engine: {0}")] Engine(String),
     #[error("{context}: {source}")] Io { context: String, #[source] source: std::io::Error },
 }
@@ -419,7 +419,7 @@ fn ov() -> Overrides { Overrides::default() }
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-core config`
+Run: `cargo test -p petribox-core config`
 Expected: FAIL, `resolve` not found.
 
 - [ ] **Step 3: Implement**
@@ -428,7 +428,7 @@ Rules the tests do not spell out: memory accepts `<digits>M` or `<digits>G` with
 
 - [ ] **Step 4: Run and see them pass**
 
-Run: `cargo test -p vsb-core config`
+Run: `cargo test -p petribox-core config`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -442,10 +442,10 @@ git add -A && git commit -m "feat(core): sandbox spec, config parsing and errors
 ### Task 4: OS helpers
 
 **Files:**
-- Create: `crates/vsb-core/src/os/mod.rs`, `os/windows.rs`, `os/other.rs`
+- Create: `crates/petribox-core/src/os/mod.rs`, `os/windows.rs`, `os/other.rs`
 
 **Interfaces:**
-- Produces in `vsb_core::os`:
+- Produces in `petribox_core::os`:
 
 ```rust
 pub struct KillOnDropJob { /* job object handle */ }
@@ -498,7 +498,7 @@ pub fn connect_retry(path: &Path, timeout: Duration) -> Result<UnixStream>      
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-core os::`
+Run: `cargo test -p petribox-core os::`
 Expected: FAIL, names not found.
 
 - [ ] **Step 3: Implement**
@@ -511,7 +511,7 @@ Expected: FAIL, names not found.
 
 - [ ] **Step 4: Run and see them pass**
 
-Run: `cargo test -p vsb-core os::`
+Run: `cargo test -p petribox-core os::`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -525,7 +525,7 @@ git add -A && git commit -m "feat(core): job object, detached spawn, folder perm
 ### Task 5: Data folders and run folders
 
 **Files:**
-- Create: `crates/vsb-core/src/paths.rs`, `src/rundir.rs`
+- Create: `crates/petribox-core/src/paths.rs`, `src/rundir.rs`
 
 **Interfaces:**
 - Consumes: `os::restrict_to_current_user`.
@@ -534,7 +534,7 @@ git add -A && git commit -m "feat(core): job object, detached spawn, folder perm
 ```rust
 #[derive(Clone, Debug)] pub struct DataPaths { pub root: PathBuf }
 impl DataPaths {
-    pub fn resolve(env: &dyn Fn(&str) -> Option<String>) -> Result<DataPaths>   // VSB_HOME, else <local app data>/vmsandbox
+    pub fn resolve(env: &dyn Fn(&str) -> Option<String>) -> Result<DataPaths>   // PETRIBOX_HOME, else <local app data>/petribox
     pub fn engines(&self) -> PathBuf;    // root/engines
     pub fn images(&self) -> PathBuf;     // root/images
     pub fn image_dir(&self, os: GuestOs) -> PathBuf;     // root/images/<os>
@@ -561,8 +561,8 @@ pub fn list_ids(paths: &DataPaths) -> Result<Vec<String>>
 ```rust
 fn paths() -> (tempfile::TempDir, DataPaths) { let d = tempfile::tempdir().unwrap(); let p = DataPaths { root: d.path().into() }; (d, p) }
 
-#[test] fn vsb_home_wins() {
-    let p = DataPaths::resolve(&|k| (k == "VSB_HOME").then(|| "X:/data".to_string())).unwrap();
+#[test] fn petribox_home_wins() {
+    let p = DataPaths::resolve(&|k| (k == "PETRIBOX_HOME").then(|| "X:/data".to_string())).unwrap();
     assert_eq!(p.root, PathBuf::from("X:/data"));
 }
 #[test] fn create_makes_a_locked_folder() {
@@ -605,7 +605,7 @@ fn paths() -> (tempfile::TempDir, DataPaths) { let d = tempfile::tempdir().unwra
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-core rundir paths`
+Run: `cargo test -p petribox-core rundir paths`
 Expected: FAIL, names not found.
 
 - [ ] **Step 3: Implement**
@@ -614,7 +614,7 @@ Use `std::fs::File::try_lock` for the lock. `sweep` deletes a folder when its `l
 
 - [ ] **Step 4: Run and see them pass**
 
-Run: `cargo test -p vsb-core`
+Run: `cargo test -p petribox-core`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -628,7 +628,7 @@ git add -A && git commit -m "feat(core): data folders, locked run folders and cr
 ### Task 6: Verified downloads
 
 **Files:**
-- Create: `crates/vsb-core/src/fetch.rs`
+- Create: `crates/petribox-core/src/fetch.rs`
 
 **Interfaces:**
 - Produces:
@@ -642,14 +642,14 @@ pub fn sha256_file(path: &Path) -> Result<String>       // lowercase hex
 pub fn sha512_file(path: &Path) -> Result<String>
 ```
 
-`download_verified` writes to `<dest>.partial`, checks the digest, then renames. If `dest` already exists with the right digest it makes no request. Every request sends `User-Agent: vsb`.
+`download_verified` writes to `<dest>.partial`, checks the digest, then renames. If `dest` already exists with the right digest it makes no request. Every request sends `User-Agent: petri`.
 
 - [ ] **Step 1: Write the failing tests**
 
 A helper `serve(body: Vec<u8>, declared_len: usize) -> (String, Arc<AtomicUsize>)` starts a `TcpListener` on `127.0.0.1:0` in a thread, answers every request with `Content-Length: declared_len` followed by `body`, counts requests, and returns the URL.
 
 ```rust
-const BODY: &[u8] = b"hello vsb";
+const BODY: &[u8] = b"hello petri";
 fn good() -> Digest { use sha2::Digest as _; Digest::Sha256(sha2::Sha256::digest(BODY).iter().map(|b| format!("{b:02x}")).collect()) }
 
 #[test] fn downloads_and_verifies() {
@@ -685,14 +685,14 @@ fn good() -> Digest { use sha2::Digest as _; Digest::Sha256(sha2::Sha256::digest
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-core fetch`
+Run: `cargo test -p petribox-core fetch`
 Expected: FAIL, names not found.
 
 - [ ] **Step 3: Implement with `ureq` and `sha2`**
 
 - [ ] **Step 4: Run and see them pass**
 
-Run: `cargo test -p vsb-core fetch`
+Run: `cargo test -p petribox-core fetch`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -703,14 +703,14 @@ git add -A && git commit -m "feat(core): downloads verified by checksum"
 
 ---
 
-### Task 7: Find QEMU and `vsb setup`
+### Task 7: Find QEMU and `petri setup`
 
 **Files:**
-- Create: `crates/vsb-engine-qemu/Cargo.toml`, `src/lib.rs`, `src/locate.rs`, `crates/vsb-cli/Cargo.toml` (binary named `vsb`), `src/main.rs`, `src/output.rs`, `src/cmd/setup.rs`, `crates/vsb-cli/tests/cli.rs`
+- Create: `crates/petribox-engine-qemu/Cargo.toml`, `src/lib.rs`, `src/locate.rs`, `crates/petribox-cli/Cargo.toml` (binary named `petri`), `src/main.rs`, `src/output.rs`, `src/cmd/setup.rs`, `crates/petribox-cli/tests/cli.rs`
 
 **Interfaces:**
 - Consumes: `DataPaths`, `fetch::download_verified`, `os::run_elevated`, `os::windows_feature_enabled`.
-- Produces in `vsb_engine_qemu::locate`:
+- Produces in `petribox_engine_qemu::locate`:
 
 ```rust
 pub const MIN_VERSION: (u32, u32, u32) = (11, 1, 0);
@@ -734,8 +734,8 @@ pub fn check_whpx(q: &QemuInstall) -> Whpx
 pub fn install_pinned(paths: &DataPaths, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<QemuInstall>
 ```
 
-- Produces in the CLI: `vsb setup [--yes] [--json]`. JSON shape: `{"qemu": {"dir": "...", "version": "11.1.0"} | null, "whpx": "ok" | "feature_off" | "failed" | null, "ok": bool, "next": ["..."]}`. Exit 0 only when `ok` is true. The `next` entries are exact: "Run `vsb setup --yes` to download QEMU 11.1.0 (196 MB) and install it." and "Run `vsb setup --yes` to turn on the Windows Hypervisor Platform feature, then reboot."
-- Produces in `output.rs`: `pub fn fail(json: bool, err: &vsb_core::Error) -> !`, which prints the message (or the JSON error object) and exits 1.
+- Produces in the CLI: `petri setup [--yes] [--json]`. JSON shape: `{"qemu": {"dir": "...", "version": "11.1.0"} | null, "whpx": "ok" | "feature_off" | "failed" | null, "ok": bool, "next": ["..."]}`. Exit 0 only when `ok` is true. The `next` entries are exact: "Run `petri setup --yes` to download QEMU 11.1.0 (196 MB) and install it." and "Run `petri setup --yes` to turn on the Windows Hypervisor Platform feature, then reboot."
+- Produces in `output.rs`: `pub fn fail(json: bool, err: &petribox_core::Error) -> !`, which prints the message (or the JSON error object) and exits 1.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -752,7 +752,7 @@ fn fake(dir: &Path) { fs::create_dir_all(dir).unwrap(); fs::write(dir.join("qemu
     let d = tempfile::tempdir().unwrap(); let paths = DataPaths { root: d.path().join("home") };
     let (a, b) = (d.path().join("a"), paths.engines().join("qemu-11.1.0")); fake(&a); fake(&b);
     let new = |_: &Path| Some((11, 1, 0));
-    let with_env = |k: &str| (k == "VSB_QEMU_DIR").then(|| a.to_string_lossy().into_owned());
+    let with_env = |k: &str| (k == "PETRIBOX_QEMU_DIR").then(|| a.to_string_lossy().into_owned());
     assert_eq!(find_with(&paths, &with_env, &new).unwrap().dir, a);
     assert_eq!(find_with(&paths, &|_| None, &new).unwrap().dir, b);
 }
@@ -765,41 +765,41 @@ fn fake(dir: &Path) { fs::create_dir_all(dir).unwrap(); fs::write(dir.join("qemu
 In `tests/cli.rs`:
 
 ```rust
-fn vsb(home: &Path) -> assert_cmd::Command {
-    let mut c = assert_cmd::Command::cargo_bin("vsb").unwrap();
-    c.env("VSB_HOME", home).env("VSB_QEMU_DIR", home.join("none")).env("ProgramFiles", home.join("none")).env("PATH", "");
+fn petri(home: &Path) -> assert_cmd::Command {
+    let mut c = assert_cmd::Command::cargo_bin("petri").unwrap();
+    c.env("PETRIBOX_HOME", home).env("PETRIBOX_QEMU_DIR", home.join("none")).env("ProgramFiles", home.join("none")).env("PATH", "");
     c
 }
 #[test] fn setup_reports_missing_qemu() {
     let d = tempfile::tempdir().unwrap();
-    let out = vsb(d.path()).args(["setup", "--json"]).assert().code(1).get_output().stdout.clone();
+    let out = petri(d.path()).args(["setup", "--json"]).assert().code(1).get_output().stdout.clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert!(v["qemu"].is_null() && v["ok"] == false);
-    assert!(v["next"][0].as_str().unwrap().contains("vsb setup --yes"));
+    assert!(v["next"][0].as_str().unwrap().contains("petri setup --yes"));
 }
 ```
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-engine-qemu locate` and `cargo test -p vsb-cli`
+Run: `cargo test -p petribox-engine-qemu locate` and `cargo test -p petribox-cli`
 Expected: FAIL, names not found.
 
 - [ ] **Step 3: Implement**
 
-- Search order: `VSB_QEMU_DIR`, the highest `engines/qemu-*` folder, each `PATH` entry, `%ProgramFiles%\qemu`. A candidate counts when its version is at least `MIN_VERSION`.
+- Search order: `PETRIBOX_QEMU_DIR`, the highest `engines/qemu-*` folder, each `PATH` entry, `%ProgramFiles%\qemu`. A candidate counts when its version is at least `MIN_VERSION`.
 - `check_whpx`: start `qemu-system-x86_64 -accel whpx -machine none -display none -S`. Still running after 3 seconds means `Ok`; kill it. If it exited, return `FeatureOff` when `windows_feature_enabled("HypervisorPlatform")` is `Some(false)`, otherwise `Failed` with the first line of stderr.
 - `install_pinned`: `download_verified` with `Digest::Sha512` into `engines/`, then `run_elevated(installer, ["/S", "/D=<engines>/qemu-11.1.0"])`, then delete the installer.
-- `vsb setup`: without `--yes` it only reports when stdin is not a terminal, and asks before each action when it is. With `--yes` it installs QEMU if missing and enables the Windows feature if off (`run_elevated` on `dism.exe /online /enable-feature /featurename:HypervisorPlatform /all /norestart`), then says a reboot is needed.
+- `petri setup`: without `--yes` it only reports when stdin is not a terminal, and asks before each action when it is. With `--yes` it installs QEMU if missing and enables the Windows feature if off (`run_elevated` on `dism.exe /online /enable-feature /featurename:HypervisorPlatform /all /norestart`), then says a reboot is needed.
 
 - [ ] **Step 4: Run the tests, then run the command on the real machine**
 
-Run: `cargo test -p vsb-engine-qemu locate`, `cargo test -p vsb-cli`, then `cargo run -p vsb-cli -- setup --json`
+Run: `cargo test -p petribox-engine-qemu locate`, `cargo test -p petribox-cli`, then `cargo run -p petribox-cli -- setup --json`
 Expected: tests PASS; the real run prints `"version":"11.1.0"`, `"whpx":"ok"`, `"ok":true` (Task 1 installed it).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add -A && git commit -m "feat: locate QEMU, check WHPX, vsb setup"
+git add -A && git commit -m "feat: locate QEMU, check WHPX, petri setup"
 ```
 
 ---
@@ -807,7 +807,7 @@ git add -A && git commit -m "feat: locate QEMU, check WHPX, vsb setup"
 ### Task 8: QMP client
 
 **Files:**
-- Create: `crates/vsb-engine-qemu/src/qmp.rs`
+- Create: `crates/petribox-engine-qemu/src/qmp.rs`
 - Modify: `docs/engine-notes.md` (pause and resume line)
 
 **Interfaces:**
@@ -861,7 +861,7 @@ A helper `server(script: Vec<&'static str>) -> (PathBuf, JoinHandle<Vec<String>>
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-engine-qemu qmp`
+Run: `cargo test -p petribox-engine-qemu qmp`
 Expected: FAIL, `QmpClient` not found.
 
 - [ ] **Step 3: Implement**
@@ -870,7 +870,7 @@ Line-delimited JSON. Set a 5 second read timeout on the stream in callers that c
 
 - [ ] **Step 4: Run the tests, then the real one**
 
-Run: `cargo test -p vsb-engine-qemu qmp`, then `cargo test -p vsb-engine-qemu qmp -- --ignored`
+Run: `cargo test -p petribox-engine-qemu qmp`, then `cargo test -p petribox-engine-qemu qmp -- --ignored`
 Expected: PASS for both. Write "Pause and resume: pass" (or the failure text) into `docs/engine-notes.md`. A failure here does not block this plan; pause is only needed for the warm spare in step 5.
 
 - [ ] **Step 5: Commit**
@@ -884,7 +884,7 @@ git add -A && git commit -m "feat(qemu): QMP client over a Unix domain socket"
 ### Task 9: QEMU command line
 
 **Files:**
-- Create: `crates/vsb-engine-qemu/src/args.rs`
+- Create: `crates/petribox-engine-qemu/src/args.rs`
 
 **Interfaces:**
 - Consumes: `QemuInstall`, `VmSpec`.
@@ -921,7 +921,7 @@ Reference output for the default spec with `Tuning { accel: "whpx", cpu_base: "h
 -device usb-tablet
 -device virtio-serial-pci
 -chardev socket,id=agent0,path=<agent_sock>,server=on,wait=off
--device virtserialport,chardev=agent0,name=vsb.agent
+-device virtserialport,chardev=agent0,name=petribox.agent
 -qmp unix:<qmp_sock>,server=on,wait=off
 -serial file:<serial_log>
 ```
@@ -931,25 +931,25 @@ Variations: `cpu_name` appends `,model-id=<escaped name>` to `-cpu`. `NetworkMod
 - [ ] **Step 1: Write the failing tests**
 
 ```rust
-fn spec() -> VmSpec { vsb_core::config::resolve("ubuntu", &Default::default(), 16).unwrap() }
+fn spec() -> VmSpec { petribox_core::config::resolve("ubuntu", &Default::default(), 16).unwrap() }
 fn q() -> QemuInstall { QemuInstall { dir: "Q".into(), version: (11, 1, 0) } }
 fn tuning() -> Tuning { Tuning { accel: "whpx".into(), cpu_base: "host".into(), firmware: Firmware::Uefi, display_device: "virtio-vga".into() } }
 fn args(spec: &VmSpec, t: &Tuning) -> Vec<String> {
     let f = VmFiles { disk: Path::new("R/disk.qcow2"), seed: None, vars: Some(Path::new("R/vars.fd")),
                       qmp_sock: Path::new("R/qmp.sock"), agent_sock: Path::new("R/agent.sock"), serial_log: Path::new("R/serial.log") };
-    build_args(&q(), spec, &f, t, "vmsandbox ubuntu 3fa9c2d1")
+    build_args(&q(), spec, &f, t, "petribox ubuntu 3fa9c2d1")
 }
 fn has(a: &[String], flag: &str, value: &str) -> bool { a.windows(2).any(|w| w[0] == flag && w[1] == value) }
 
 #[test] fn default_matches_the_reference() {
     let a = args(&spec(), &tuning());
     assert_eq!(a.len(), 43);
-    assert_eq!(&a[..8], ["-name", "vmsandbox ubuntu 3fa9c2d1", "-nodefaults", "-machine", "q35", "-accel", "whpx", "-cpu"]);
+    assert_eq!(&a[..8], ["-name", "petribox ubuntu 3fa9c2d1", "-nodefaults", "-machine", "q35", "-accel", "whpx", "-cpu"]);
     for (f, v) in [("-cpu", "host"), ("-smp", "4"), ("-m", "4096M"), ("-rtc", "base=utc"), ("-display", "sdl"),
                    ("-device", "virtio-vga,xres=1920,yres=1080"), ("-device", "usb-tablet"), ("-netdev", "user,id=n0"),
                    ("-drive", "if=virtio,format=qcow2,discard=unmap,file=R/disk.qcow2"),
                    ("-chardev", "socket,id=agent0,path=R/agent.sock,server=on,wait=off"),
-                   ("-device", "virtserialport,chardev=agent0,name=vsb.agent"),
+                   ("-device", "virtserialport,chardev=agent0,name=petribox.agent"),
                    ("-qmp", "unix:R/qmp.sock,server=on,wait=off"), ("-serial", "file:R/serial.log")] {
         assert!(has(&a, f, v), "{f} {v}");
     }
@@ -987,7 +987,7 @@ fn has(a: &[String], flag: &str, value: &str) -> bool { a.windows(2).any(|w| w[0
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-engine-qemu args`
+Run: `cargo test -p petribox-engine-qemu args`
 Expected: FAIL, `build_args` not found.
 
 - [ ] **Step 3: Implement**
@@ -996,7 +996,7 @@ Paths are written with `Path::display`. If Task 1 found a loopback-blocking opti
 
 - [ ] **Step 4: Run and see them pass**
 
-Run: `cargo test -p vsb-engine-qemu args`
+Run: `cargo test -p petribox-engine-qemu args`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -1010,12 +1010,12 @@ git add -A && git commit -m "feat(qemu): command line builder"
 ### Task 10: Engine interface and QEMU launch
 
 **Files:**
-- Create: `crates/vsb-core/src/engine.rs`, `crates/vsb-engine-qemu/src/ready.rs`
-- Modify: `crates/vsb-engine-qemu/src/lib.rs`
+- Create: `crates/petribox-core/src/engine.rs`, `crates/petribox-engine-qemu/src/ready.rs`
+- Modify: `crates/petribox-engine-qemu/src/lib.rs`
 
 **Interfaces:**
 - Consumes: `RunDir`, `VmSpec`, `QmpClient`, `build_args`, `KillOnDropJob`, `own_process_group`, `connect_retry`.
-- Produces in `vsb_core::engine`:
+- Produces in `petribox_core::engine`:
 
 ```rust
 #[derive(Clone, Copy, Debug)] pub struct Capabilities { pub cpu_name: bool, pub agent: bool, pub snapshot_start: bool }
@@ -1036,7 +1036,7 @@ pub trait Vm: Send {
 }
 ```
 
-- Produces in `vsb_engine_qemu`:
+- Produces in `petribox_engine_qemu`:
 
 ```rust
 pub fn parse_ready(line: &str) -> Option<GuestFacts>    // ready.rs
@@ -1067,7 +1067,7 @@ IDLE used_kb=700000
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-engine-qemu ready`
+Run: `cargo test -p petribox-engine-qemu ready`
 Expected: FAIL, names not found.
 
 - [ ] **Step 3: Implement the parsers, the traits and `QemuEngine`**
@@ -1078,11 +1078,11 @@ Expected: FAIL, names not found.
 - `screenshot`: QMP `screendump` with `{"filename": <dest>, "format": "png"}`.
 - `shutdown(Kill)`: QMP `quit`, wait up to 5 seconds, then kill the process. `shutdown(Graceful { wait })`: QMP `system_powerdown`, wait up to `wait` for exit, then do the `Kill` steps.
 
-The window title is `vmsandbox <os> <id>`.
+The window title is `petribox <os> <id>`.
 
 - [ ] **Step 4: Run and see them pass**
 
-Run: `cargo test -p vsb-engine-qemu`
+Run: `cargo test -p petribox-engine-qemu`
 Expected: PASS. The launch path is exercised against a real VM in Task 14.
 
 - [ ] **Step 5: Commit**
@@ -1096,7 +1096,7 @@ git add -A && git commit -m "feat: engine interface and QEMU launch"
 ### Task 11: Supervisor and control channel
 
 **Files:**
-- Create: `crates/vsb-core/src/control.rs`, `src/supervisor.rs`, `src/images.rs` (only `sandbox.json` helpers here; the rest in Task 13), `crates/vsb-core/tests/supervisor.rs`
+- Create: `crates/petribox-core/src/control.rs`, `src/supervisor.rs`, `src/images.rs` (only `sandbox.json` helpers here; the rest in Task 13), `crates/petribox-core/tests/supervisor.rs`
 
 **Interfaces:**
 - Consumes: `Engine`, `Vm`, `RunDir`, `sweep`, `DataPaths`, `os::{UnixListener, connect_retry}`.
@@ -1181,7 +1181,7 @@ A `FakeEngine { ready_after: Option<Duration>, exit_after: Option<Duration>, fai
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-core --test supervisor`
+Run: `cargo test -p petribox-core --test supervisor`
 Expected: FAIL, names not found.
 
 - [ ] **Step 3: Implement `control.rs` and `supervisor.rs`**
@@ -1190,7 +1190,7 @@ The listener runs on its own thread and hands requests to the loop through a cha
 
 - [ ] **Step 4: Run and see them pass**
 
-Run: `cargo test -p vsb-core`
+Run: `cargo test -p petribox-core`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -1204,20 +1204,20 @@ git add -A && git commit -m "feat(core): supervisor lifecycle and control channe
 ### Task 12: Commands: run, list, stop, reset, screenshot
 
 **Files:**
-- Create: `crates/vsb-cli/src/cmd/run.rs`, `list.rs`, `stop.rs`, `reset.rs`, `screenshot.rs`, `supervise.rs`
-- Modify: `crates/vsb-cli/src/main.rs`, `tests/cli.rs`
+- Create: `crates/petribox-cli/src/cmd/run.rs`, `list.rs`, `stop.rs`, `reset.rs`, `screenshot.rs`, `supervise.rs`
+- Modify: `crates/petribox-cli/src/main.rs`, `tests/cli.rs`
 
 **Interfaces:**
 - Consumes: `config::resolve`, `supervise`, `request`, `list_ids`, `sweep`, `locate::find`, `QemuEngine`, `spawn_detached`.
 - Produces these commands, each with `--json`:
 
 ```
-vsb run <os | file.toml> [--cpus N] [--memory SIZE] [--cpu-name TEXT] [--display WxH] [--no-net] [--headless] [--detach]
-vsb list
-vsb stop <id> [--force]  |  vsb stop --all [--force]
-vsb reset <name>
-vsb screenshot <id> <file.png>
-vsb supervise              (hidden; reads a VmSpec as JSON on stdin)
+petri run <os | file.toml> [--cpus N] [--memory SIZE] [--cpu-name TEXT] [--display WxH] [--no-net] [--headless] [--detach]
+petri list
+petri stop <id> [--force]  |  petri stop --all [--force]
+petri reset <name>
+petri screenshot <id> <file.png>
+petri supervise              (hidden; reads a VmSpec as JSON on stdin)
 ```
 
 Text output of an attached run (exact wording, values filled in):
@@ -1235,47 +1235,47 @@ For a persistent sandbox the last line is `Close the window or press Ctrl+C to e
 ```rust
 #[test] fn run_without_engine_points_to_setup() {
     let d = tempfile::tempdir().unwrap();
-    vsb(d.path()).args(["run", "ubuntu"]).assert().code(1).stderr(predicates::str::contains("vsb setup"));
+    petri(d.path()).args(["run", "ubuntu"]).assert().code(1).stderr(predicates::str::contains("petri setup"));
 }
 #[test] fn other_os_says_not_yet() {
     let d = tempfile::tempdir().unwrap();
-    let out = vsb(d.path()).args(["run", "windows11", "--json"]).assert().code(1).get_output().stdout.clone();
+    let out = petri(d.path()).args(["run", "windows11", "--json"]).assert().code(1).get_output().stdout.clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["error"]["code"], "unsupported");
     assert_eq!(v["error"]["message"], "windows11 is not supported yet");
 }
 #[test] fn bad_config_names_the_field() {
     let d = tempfile::tempdir().unwrap(); let f = d.path().join("t.toml"); std::fs::write(&f, "os = \"ubuntu\"\n[hardware]\ncpus = 0").unwrap();
-    vsb(d.path()).arg("run").arg(&f).assert().code(1).stderr(predicates::str::contains("hardware.cpus"));
+    petri(d.path()).arg("run").arg(&f).assert().code(1).stderr(predicates::str::contains("hardware.cpus"));
 }
-#[test] fn list_is_empty_json_array() { let d = tempfile::tempdir().unwrap(); vsb(d.path()).args(["list", "--json"]).assert().success().stdout("[]\n"); }
+#[test] fn list_is_empty_json_array() { let d = tempfile::tempdir().unwrap(); petri(d.path()).args(["list", "--json"]).assert().success().stdout("[]\n"); }
 #[test] fn list_skips_dead_folder() {
     let d = tempfile::tempdir().unwrap(); let dead = d.path().join("run").join("aaaa0000");
     std::fs::create_dir_all(&dead).unwrap(); std::fs::write(dead.join("lock"), "").unwrap(); std::fs::write(dead.join("ctl.sock"), "").unwrap();
-    vsb(d.path()).args(["list", "--json"]).timeout(std::time::Duration::from_secs(5)).assert().success().stdout("[]\n");
+    petri(d.path()).args(["list", "--json"]).timeout(std::time::Duration::from_secs(5)).assert().success().stdout("[]\n");
     assert!(!dead.exists());
 }
-#[test] fn stop_unknown_id() { let d = tempfile::tempdir().unwrap(); vsb(d.path()).args(["stop", "nope1234"]).assert().code(1).stderr(predicates::str::contains("no sandbox with id nope1234")); }
-#[test] fn reset_unknown_name() { let d = tempfile::tempdir().unwrap(); vsb(d.path()).args(["reset", "ghost"]).assert().code(1); }
+#[test] fn stop_unknown_id() { let d = tempfile::tempdir().unwrap(); petri(d.path()).args(["stop", "nope1234"]).assert().code(1).stderr(predicates::str::contains("no sandbox with id nope1234")); }
+#[test] fn reset_unknown_name() { let d = tempfile::tempdir().unwrap(); petri(d.path()).args(["reset", "ghost"]).assert().code(1); }
 ```
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-cli`
+Run: `cargo test -p petribox-cli`
 Expected: FAIL, unknown subcommands.
 
 - [ ] **Step 3: Implement**
 
 - Order of checks in `run`: resolve the config, then `locate::find`, then the supervisor reports a missing image. A requested CPU name with `capabilities().cpu_name` false fails with `Unsupported("a CPU name on this engine")`.
 - Attached `run` calls `supervise` in this process with `started` taken at the top of `main`, and a Ctrl+C handler (`ctrlc` crate) that sets the stop flag.
-- `--detach` starts `vsb supervise` through `spawn_detached` with stdin, stdout and stderr piped, writes the spec to its stdin, reads the first stdout line (`{"id":"..."}`, printed by `supervise` once the control socket is up), then polls `request(Status)` until the state is not `Starting` or the child exits. If the child exits first, its stderr is the error message.
+- `--detach` starts `petri supervise` through `spawn_detached` with stdin, stdout and stderr piped, writes the spec to its stdin, reads the first stdout line (`{"id":"..."}`, printed by `supervise` once the control socket is up), then polls `request(Status)` until the state is not `Starting` or the child exits. If the child exits first, its stderr is the error message.
 - `list` runs `sweep`, then asks every run folder for `Status` with a 1 second timeout and leaves out the ones that do not answer. Text output is a table with the columns `ID`, `OS`, `STATE`, `UPTIME`, `KEPT`.
 - `stop` and `screenshot` map a missing folder to `NoSuchSandbox`.
 - `reset` fails with `Busy` while the sandbox runs, with `NoSuchSandbox` when the name does not exist, and otherwise deletes `sandboxes/<name>`.
 
 - [ ] **Step 4: Run and see them pass**
 
-Run: `cargo test -p vsb-cli`
+Run: `cargo test -p petribox-cli`
 Expected: PASS
 
 - [ ] **Step 5: Commit**
@@ -1289,15 +1289,15 @@ git add -A && git commit -m "feat(cli): run, list, stop, reset, screenshot"
 ### Task 13: Ubuntu image build
 
 **Files:**
-- Create: `crates/vsb-engine-qemu/src/seed.rs`, `src/image_ubuntu.rs`, `assets/ubuntu-user-data.yaml`, `crates/vsb-cli/src/cmd/image.rs`
-- Modify: `crates/vsb-core/src/images.rs`, `crates/vsb-cli/src/main.rs`
+- Create: `crates/petribox-engine-qemu/src/seed.rs`, `src/image_ubuntu.rs`, `assets/ubuntu-user-data.yaml`, `crates/petribox-cli/src/cmd/image.rs`
+- Modify: `crates/petribox-core/src/images.rs`, `crates/petribox-cli/src/main.rs`
 
 **Interfaces:**
 - Consumes: `fetch::*`, `QemuInstall`, `build_args`, `QmpClient`, `parse_ready`, `parse_idle`, `DataPaths`.
 - Produces:
 
 ```rust
-// vsb_core::images
+// petribox_core::images
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ImageManifest { pub os: GuestOs, pub release: String, pub source_url: String, pub source_sha256: String,
                            pub built_utc: String, pub firmware: String, pub disk_bytes: u64, pub idle_used_kb: u64 }
@@ -1307,7 +1307,7 @@ pub fn remove_image(paths: &DataPaths, os: GuestOs) -> Result<()>     // Busy(<n
 pub struct PartialImage { /* files to delete on drop */ }
 impl PartialImage { pub fn new(dir: &Path) -> Self; pub fn track(&mut self, file: &Path); pub fn commit(self, manifest: &ImageManifest) -> Result<()>; }
 
-// vsb_engine_qemu
+// petribox_engine_qemu
 pub fn write_seed(path: &Path, user_data: &str, meta_data: &str) -> Result<()>    // 1 MiB FAT volume labelled CIDATA
 pub const UBUNTU_RELEASE: &str = "26.04";
 pub const UBUNTU_BASE_URL: &str = "https://cloud-images.ubuntu.com/releases/26.04/release";
@@ -1318,7 +1318,7 @@ pub enum BuildStage { Download(u64, Option<u64>), Install { elapsed_s: u64, last
 pub fn build_ubuntu(q: &QemuInstall, tuning: &Tuning, paths: &DataPaths, progress: &mut dyn FnMut(BuildStage)) -> Result<ImageManifest>
 ```
 
-- Produces commands: `vsb image build ubuntu`, `vsb image list`, `vsb image remove <os>`.
+- Produces commands: `petri image build ubuntu`, `petri image list`, `petri image remove <os>`.
 
 `assets/ubuntu-user-data.yaml`, exact starting content:
 
@@ -1359,40 +1359,40 @@ packages:
 write_files:
   - path: /etc/skel/.config/gnome-initial-setup-done
     content: "yes\n"
-  - path: /etc/udev/rules.d/99-vsb.rules
+  - path: /etc/udev/rules.d/99-petribox.rules
     content: |
-      SUBSYSTEM=="virtio-ports", ATTR{name}=="vsb.agent", MODE="0660", GROUP="tester"
-  - path: /usr/local/bin/vsb-ready
+      SUBSYSTEM=="virtio-ports", ATTR{name}=="petribox.agent", MODE="0660", GROUP="tester"
+  - path: /usr/local/bin/petribox-ready
     permissions: "0755"
     content: |
       #!/bin/sh
-      port=/dev/virtio-ports/vsb.agent
+      port=/dev/virtio-ports/petribox.agent
       used() { awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print t-a}' /proc/meminfo; }
       total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
       nics=$(ls /sys/class/net | grep -vc '^lo$')
       cpu=$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)
       printf 'READY cpus=%s mem_kb=%s used_kb=%s nics=%s cpu=%s\n' "$(nproc)" "$total" "$(used)" "$nics" "$cpu" > "$port"
-      if [ -e /etc/vsb/seal-pending ]; then
+      if [ -e /etc/petri/seal-pending ]; then
         sleep 45
         printf 'IDLE used_kb=%s\n' "$(used)" > "$port"
-        sudo rm -f /etc/vsb/seal-pending
+        sudo rm -f /etc/petri/seal-pending
         sudo fstrim -av
         sudo systemctl poweroff
       fi
-  - path: /etc/xdg/autostart/vsb-ready.desktop
+  - path: /etc/xdg/autostart/petribox-ready.desktop
     content: |
       [Desktop Entry]
       Type=Application
-      Name=vsb ready signal
-      Exec=/usr/local/bin/vsb-ready
+      Name=petri ready signal
+      Exec=/usr/local/bin/petribox-ready
       NoDisplay=true
-  - path: /etc/vsb/seal-pending
+  - path: /etc/petri/seal-pending
     content: "1\n"
   - path: /etc/dconf/profile/user
     content: |
       user-db:user
       system-db:local
-  - path: /etc/dconf/db/local.d/00-vsb
+  - path: /etc/dconf/db/local.d/00-petri
     content: |
       [org/gnome/desktop/interface]
       enable-animations=false
@@ -1402,7 +1402,7 @@ write_files:
       lock-enabled=false
       [org/gnome/desktop/lockdown]
       disable-lock-screen=true
-  - path: /etc/default/grub.d/99-vsb.cfg
+  - path: /etc/default/grub.d/99-petribox.cfg
     content: |
       GRUB_TIMEOUT=0
       GRUB_TIMEOUT_STYLE=hidden
@@ -1427,7 +1427,7 @@ power_state:
   timeout: 300
 ```
 
-The meta-data file is `instance-id: vsb-ubuntu-26.04` and `local-hostname: sandbox`.
+The meta-data file is `instance-id: petribox-ubuntu-26.04` and `local-hostname: sandbox`.
 
 Build sequence in `build_ubuntu`:
 
@@ -1439,7 +1439,7 @@ Build sequence in `build_ubuntu`:
 6. Seal: `qemu-img convert -O qcow2 disk.partial.qcow2 disk.qcow2`, make it read-only, measure its size, write the manifest through `PartialImage::commit`.
 7. Any error: the dropped `PartialImage` deletes everything except the download cache. The error names the serial log copy kept at `images/ubuntu/last-build.log`.
 
-`vsb image build ubuntu` refuses when a manifest already exists and says to run `vsb image remove ubuntu` first. After a build it prints the size and idle memory, and a warning line for each budget exceeded.
+`petri image build ubuntu` refuses when a manifest already exists and says to run `petri image remove ubuntu` first. After a build it prints the size and idle memory, and a warning line for each budget exceeded.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1463,7 +1463,7 @@ Build sequence in `build_ubuntu`:
     let pkgs: Vec<&str> = y["packages"].as_sequence().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert!(!pkgs.contains(&"snapd") && pkgs.contains(&"ubuntu-session"));
     assert!(y["bootcmd"][0].as_str().unwrap().contains("snapd"));
-    assert!(text.contains("name=vsb.agent") || text.contains("ATTR{name}==\"vsb.agent\""));
+    assert!(text.contains("name=petribox.agent") || text.contains("ATTR{name}==\"petribox.agent\""));
 }
 // images.rs
 #[test] fn dropped_guard_removes_partial_image() {
@@ -1477,11 +1477,11 @@ Build sequence in `build_ubuntu`:
 }
 ```
 
-Add a CLI test: `vsb image list --json` on an empty home prints `[]`.
+Add a CLI test: `petri image list --json` on an empty home prints `[]`.
 
 - [ ] **Step 2: Run and see them fail**
 
-Run: `cargo test -p vsb-engine-qemu seed image_ubuntu`, `cargo test -p vsb-core images`
+Run: `cargo test -p petribox-engine-qemu seed image_ubuntu`, `cargo test -p petribox-core images`
 Expected: FAIL, names not found.
 
 - [ ] **Step 3: Implement**
@@ -1495,8 +1495,8 @@ Expected: PASS
 
 - [ ] **Step 5: Build the real image**
 
-Run: `cargo run --release -p vsb-cli -- image build ubuntu`
-Expected: about 10 to 20 minutes, ending with the size and idle memory lines. Then `cargo run --release -p vsb-cli -- image list --json` shows one entry with `"os":"ubuntu"`.
+Run: `cargo run --release -p petribox-cli -- image build ubuntu`
+Expected: about 10 to 20 minutes, ending with the size and idle memory lines. Then `cargo run --release -p petribox-cli -- image list --json` shows one entry with `"os":"ubuntu"`.
 
 If the install boot fails or the desktop does not come up, read `images/ubuntu/last-build.log`, change only `assets/ubuntu-user-data.yaml` (package names are the likely cause), rebuild, and record what changed and why in `docs/engine-notes.md`. Keep the rule from the spec: the real desktop shell, a terminal and a file manager stay, everything else goes.
 
@@ -1511,16 +1511,16 @@ git add -A && git commit -m "feat: stripped-down Ubuntu image build"
 ### Task 14: Acceptance on a real VM, start time, user guide
 
 **Files:**
-- Create: `crates/vsb-cli/tests/real_vm.rs`, `docs/measurements.md`
-- Modify: `xtask/src/main.rs` (add `bench-start`), `README.md`, `crates/vsb-engine-qemu/src/args.rs` and `docs/engine-notes.md` if tuning changes
+- Create: `crates/petribox-cli/tests/real_vm.rs`, `docs/measurements.md`
+- Modify: `xtask/src/main.rs` (add `bench-start`), `README.md`, `crates/petribox-engine-qemu/src/args.rs` and `docs/engine-notes.md` if tuning changes
 
 **Interfaces:**
-- Consumes: the `vsb` binary and its `--json` output.
+- Consumes: the `petri` binary and its `--json` output.
 - Produces: `cargo xtask bench-start [--runs 10]`, which prints and returns the median, minimum and maximum `start_ms`.
 
 - [ ] **Step 1: Write the real-VM tests, all `#[ignore = "needs QEMU and the ubuntu image"]`**
 
-They use the real data folder and the release binary. A helper `start(args) -> Status` runs `vsb run ubuntu --detach --headless --json <args>`; `stop(id)` runs `vsb stop <id>`.
+They use the real data folder and the release binary. A helper `start(args) -> Status` runs `petri run ubuntu --detach --headless --json <args>`; `stop(id)` runs `petri stop <id>`.
 
 ```rust
 #[test] fn default_sandbox_matches_the_defaults() {
@@ -1529,7 +1529,7 @@ They use the real data folder and the release binary. A helper `start(args) -> S
     assert_eq!(s.state, State::Ready);
     assert_eq!((f.cpus, f.nics), (4, 1));
     assert!((3_600_000..=4_194_304).contains(&f.mem_total_kb));
-    let png = tmp().join("shot.png"); vsb(&["screenshot", &s.id, png.to_str().unwrap()]);
+    let png = tmp().join("shot.png"); petri(&["screenshot", &s.id, png.to_str().unwrap()]);
     assert_eq!(png_size(&png), (1920, 1080));           // width and height from the PNG header
     stop(&s.id);
     assert!(!run_dir(&s.id).exists());
@@ -1551,25 +1551,25 @@ They use the real data folder and the release binary. A helper `start(args) -> S
     let s = start(&[]);
     Command::new("taskkill").args(["/F", "/PID", &s.supervisor_pid.to_string()]).status().unwrap();
     wait_until(Duration::from_secs(5), || !process_exists(s.pid));       // QEMU went with it
-    assert_eq!(vsb_json(&["list"]), serde_json::json!([]));
+    assert_eq!(petri_json(&["list"]), serde_json::json!([]));
     assert!(!run_dir(&s.id).exists());
 }
-#[test] fn persistent_sandbox_keeps_its_disk_and_reset_removes_it() { /* run a config with persist + name, stop --force, disk exists; vsb reset; folder gone */ }
+#[test] fn persistent_sandbox_keeps_its_disk_and_reset_removes_it() { /* run a config with persist + name, stop --force, disk exists; petri reset; folder gone */ }
 ```
 
 - [ ] **Step 2: Run them**
 
-Run: `cargo build --release && cargo test -p vsb-cli --test real_vm -- --ignored --test-threads 1`
-Expected: PASS. Fix what fails before going on. Use `vsb screenshot` to look at the guest when the desktop does not come up.
+Run: `cargo build --release && cargo test -p petribox-cli --test real_vm -- --ignored --test-threads 1`
+Expected: PASS. Fix what fails before going on. Use `petri screenshot` to look at the guest when the desktop does not come up.
 
 - [ ] **Step 3: Look at one windowed sandbox**
 
-Run: `cargo run --release -p vsb-cli -- run ubuntu`
-Expected: a window titled `vmsandbox ubuntu <id>` showing the Ubuntu desktop logged in as `tester`, the three text lines from Task 12, and the run folder gone after the window is closed. The owner confirms the picture; a screenshot taken from a second terminal goes into the report to the owner, not into the repo.
+Run: `cargo run --release -p petribox-cli -- run ubuntu`
+Expected: a window titled `petribox ubuntu <id>` showing the Ubuntu desktop logged in as `tester`, the three text lines from Task 12, and the run folder gone after the window is closed. The owner confirms the picture; a screenshot taken from a second terminal goes into the report to the owner, not into the repo.
 
 - [ ] **Step 4: Implement `bench-start` and measure**
 
-One run is thrown away, then each run is `vsb run ubuntu --detach --json` (with a window), read `start_ms`, `vsb stop`. Run: `cargo xtask bench-start --runs 10`.
+One run is thrown away, then each run is `petri run ubuntu --detach --json` (with a window), read `start_ms`, `petri stop`. Run: `cargo xtask bench-start --runs 10`.
 
 Then try the alternatives and keep the fastest that still passes Step 2: display devices `VGA` and `bochs-display` in place of `virtio-vga`, and the other firmware. Each needs `Tuning::default()` changed and, for firmware, the image rebuilt. Update `docs/engine-notes.md` and the Task 9 tests when a default changes.
 
@@ -1585,7 +1585,7 @@ Numbers only, no machine or user names: QEMU version, Ubuntu release, the chosen
 
 - [ ] **Step 7: Write the user guide in `README.md`**
 
-Sections: what it is, requirements (Windows 11, the Windows Hypervisor Platform feature, about 6 GB of disk), quick start (`vsb setup`, `vsb image build ubuntu`, `vsb run ubuntu`), the config file with the fields this step supports, and a "What a sandbox can reach" section stating plainly: networking is on by default; with it on the guest can reach the internet, the local network and services on this PC; `--no-net` turns it off; closing a sandbox is a normal file delete and does not shred disk blocks.
+Sections: what it is, requirements (Windows 11, the Windows Hypervisor Platform feature, about 6 GB of disk), quick start (`petri setup`, `petri image build ubuntu`, `petri run ubuntu`), the config file with the fields this step supports, and a "What a sandbox can reach" section stating plainly: networking is on by default; with it on the guest can reach the internet, the local network and services on this PC; `--no-net` turns it off; closing a sandbox is a normal file delete and does not shred disk blocks.
 
 - [ ] **Step 8: Run everything, then commit**
 
@@ -1601,7 +1601,7 @@ git add -A && git commit -m "test: real-VM acceptance, start-time measurement, u
 ### Task 15: Direct kernel boot (only if Task 14 Step 6 calls for it)
 
 **Files:**
-- Modify: `crates/vsb-engine-qemu/assets/ubuntu-user-data.yaml`, `src/image_ubuntu.rs`, `src/args.rs`, `crates/vsb-core/src/images.rs`
+- Modify: `crates/petribox-engine-qemu/assets/ubuntu-user-data.yaml`, `src/image_ubuntu.rs`, `src/args.rs`, `crates/petribox-core/src/images.rs`
 
 **Interfaces:**
 - Changes: `ImageManifest` gains `pub kernel: Option<String>` and `pub initrd: Option<String>` (file names inside the image folder) and `pub root: Option<String>`. `VmFiles` gains `pub kernel: Option<(&'a Path, &'a Path, &'a str)>` (kernel, initrd, command line).
@@ -1619,12 +1619,12 @@ git add -A && git commit -m "test: real-VM acceptance, start-time measurement, u
 
 - [ ] **Step 2: Run and see it fail**
 
-Run: `cargo test -p vsb-engine-qemu args`
+Run: `cargo test -p petribox-engine-qemu args`
 Expected: FAIL, no field `kernel`.
 
 - [ ] **Step 3: Implement**
 
-- During the install boot, attach a second writable 128 MiB FAT disk labelled `VSBEXPORT` (made with `fatfs`). Add a `runcmd` entry that mounts it by label and copies `/boot/vmlinuz` and `/boot/initrd.img` onto it.
+- During the install boot, attach a second writable 128 MiB FAT disk labelled `PETRIEXPORT` (made with `fatfs`). Add a `runcmd` entry that mounts it by label and copies `/boot/vmlinuz` and `/boot/initrd.img` onto it.
 - After the settle boot, read both files off that disk with `fatfs` into the image folder and record them in the manifest with `root = "LABEL=cloudimg-rootfs"`.
 - `launch` passes them through `VmFiles::kernel` when the manifest has them. With a kernel present, `build_args` leaves out the pflash drives whatever the firmware setting.
 

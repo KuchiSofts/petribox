@@ -1,5 +1,5 @@
 //! `cargo xtask bench-start`: how long a default Ubuntu sandbox takes from
-//! `vsb run` until its desktop is up.
+//! `petri run` until its desktop is up.
 
 use serde_json::Value;
 use std::fmt;
@@ -61,14 +61,14 @@ pub fn summarize(values: &[u64]) -> Option<Summary> {
     })
 }
 
-/// The id and the start time in what `vsb run --detach --json` printed.
+/// The id and the start time in what `petri run --detach --json` printed.
 pub fn started(stdout: &str) -> Result<(String, u64), String> {
     let status: Value = serde_json::from_str(stdout.trim())
-        .map_err(|_| format!("vsb printed no JSON: {}", stdout.trim()))?;
+        .map_err(|_| format!("petri printed no JSON: {}", stdout.trim()))?;
     if let Some(message) = status["error"]["message"].as_str() {
         return Err(message.to_string());
     }
-    let id = status["id"].as_str().ok_or("vsb reported no id")?;
+    let id = status["id"].as_str().ok_or("petri reported no id")?;
     let start_ms = status["start_ms"]
         .as_u64()
         .ok_or_else(|| format!("sandbox {id} reported no start_ms"))?;
@@ -79,27 +79,27 @@ fn release_binary(root: &Path) -> Result<PathBuf, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let built = Command::new(cargo)
         .current_dir(root)
-        .args(["build", "--release", "-p", "vsb-cli"])
+        .args(["build", "--release", "-p", "petribox-cli"])
         .status()
         .map_err(|e| format!("cargo did not start: {e}"))?;
     if !built.success() {
         return Err("the release build failed".to_string());
     }
-    let name = format!("vsb{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("petri{}", std::env::consts::EXE_SUFFIX);
     Ok(root.join("target").join("release").join(name))
 }
 
 /// Starts one windowed sandbox, closes it again and gives its start time.
-fn one_start(vsb: &Path) -> Result<u64, String> {
-    let run = Command::new(vsb)
+fn one_start(petri: &Path) -> Result<u64, String> {
+    let run = Command::new(petri)
         .args(["run", "ubuntu", "--detach", "--json"])
         .output()
-        .map_err(|e| format!("vsb did not start: {e}"))?;
+        .map_err(|e| format!("petri did not start: {e}"))?;
     let (id, start_ms) = started(&String::from_utf8_lossy(&run.stdout))?;
-    let stop = Command::new(vsb)
+    let stop = Command::new(petri)
         .args(["stop", &id])
         .output()
-        .map_err(|e| format!("vsb did not start: {e}"))?;
+        .map_err(|e| format!("petri did not start: {e}"))?;
     if !stop.status.success() {
         let said = String::from_utf8_lossy(&stop.stderr);
         return Err(format!("sandbox {id} did not stop: {}", said.trim()));
@@ -110,11 +110,11 @@ fn one_start(vsb: &Path) -> Result<u64, String> {
 /// Measures `runs` starts after one that is thrown away, and prints them.
 pub fn bench_start(root: &Path, args: &[String]) -> Result<Summary, String> {
     let runs = parse_runs(args)?;
-    let vsb = release_binary(root)?;
-    println!("warm-up: {} ms (not counted)", one_start(&vsb)?);
+    let petri = release_binary(root)?;
+    println!("warm-up: {} ms (not counted)", one_start(&petri)?);
     let mut times = Vec::with_capacity(runs);
     for run in 1..=runs {
-        let start_ms = one_start(&vsb)?;
+        let start_ms = one_start(&petri)?;
         println!("run {run}: {start_ms} ms");
         times.push(start_ms);
     }
@@ -169,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_start_gives_the_message_of_vsb() {
+    fn a_failed_start_gives_the_message_of_petri() {
         let out = r#"{"error":{"code":"missing_image","message":"No ubuntu image."}}"#;
         assert_eq!(started(out), Err("No ubuntu image.".to_string()));
         let no_time = r#"{"id":"ab12cd","state":"starting","start_ms":null}"#;

@@ -1,0 +1,325 @@
+//! Runs one sandbox from start to cleanup. One supervisor process owns one
+//! sandbox, and there is no background service.
+//!
+//! Nothing here prints. What happens goes to `supervisor.log` in the run
+//! folder and to the caller's `on_change`.
+
+use crate::config::check_sandbox_name;
+use crate::control::{self, Caller, Listener, Request, State, Status};
+use crate::engine::{Engine, ShutdownMode, Vm};
+use crate::images::{SandboxInfo, load_sandbox_info, save_sandbox_info};
+use crate::paths::{DataPaths, scrub};
+use crate::rundir::{LOCKLESS_GRACE, RunDir, sweep};
+use crate::spec::{GuestOs, VmSpec};
+use crate::{Error, Result};
+use std::fs::{self, File, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long the guest gets to report that it is up.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a guest that keeps its data gets to shut down by itself.
+pub const GRACEFUL_WAIT: Duration = Duration::from_secs(90);
+/// How often the supervisor looks at the engine, the guest and the stop flag.
+const TICK: Duration = Duration::from_millis(100);
+const DISK_FILE: &str = "disk.qcow2";
+const LOCK_FILE: &str = "lock";
+const LOG_FILE: &str = "supervisor.log";
+
+pub struct Supervise<'a> {
+    pub paths: &'a DataPaths,
+    pub engine: &'a dyn Engine,
+    pub spec: VmSpec,
+    /// When the user's command began. The start time is measured from here.
+    pub started: Instant,
+    pub ready_timeout: Duration,
+    /// Set this to close the sandbox, for example from a Ctrl+C handler.
+    pub stop: Arc<AtomicBool>,
+}
+
+/// Runs the sandbox `job` describes and returns when it has closed and its
+/// run folder is gone. `on_change` is called each time the state changes.
+pub fn supervise(job: Supervise, on_change: &mut dyn FnMut(&Status)) -> Result<Status> {
+    if let Some(name) = &job.spec.persist {
+        check_sandbox_name(name)?;
+    }
+    sweep(job.paths, LOCKLESS_GRACE)?;
+    let image = job.paths.golden_disk(job.spec.os);
+    if !image.is_file() {
+        return Err(Error::MissingImage(job.spec.os));
+    }
+    let run = RunDir::create(job.paths)?;
+    let outcome = run_sandbox(&job, &run, &image, on_change);
+    // Everything that had a file open in the run folder is gone by now.
+    let removed = run.remove();
+    let status = outcome?;
+    removed?;
+    Ok(status)
+}
+
+/// Takes the lock of a sandbox that keeps its data, so that one process at a
+/// time uses its disk. The lock lasts until the returned file is dropped, or
+/// until the process ends in any way.
+pub fn lock_sandbox(dir: &Path, name: &str) -> Result<File> {
+    const CONTEXT: &str = "locking the sandbox";
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE));
+    let lock = lock.map_err(|e| Error::io(CONTEXT, e))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(Error::Busy(name.to_string())),
+        Err(TryLockError::Error(e)) => Err(Error::io(CONTEXT, e)),
+    }
+}
+
+/// Opens the folder of a sandbox that keeps its data, making it on first use.
+fn open_kept(paths: &DataPaths, name: &str, os: GuestOs) -> Result<(PathBuf, File)> {
+    let dir = paths.sandbox_dir(name);
+    fs::create_dir_all(&dir).map_err(|e| Error::io("creating the sandbox folder", e))?;
+    let lock = lock_sandbox(&dir, name)?;
+    match load_sandbox_info(&dir)? {
+        Some(info) if info.os != os => {
+            let reason = format!(
+                "sandbox '{name}' already holds {}. Use another name, or delete it with `petri reset {name}`.",
+                info.os
+            );
+            return Err(Error::config("name", reason));
+        }
+        Some(_) => {}
+        None => save_sandbox_info(&dir, &SandboxInfo { os })?,
+    }
+    Ok((dir, lock))
+}
+
+/// Makes the sandbox's disk on top of the image unless it is there already.
+/// The disk appears under its real name only once it is complete.
+fn ensure_disk(engine: &dyn Engine, image: &Path, disk: &Path) -> Result<()> {
+    if disk.exists() {
+        return Ok(());
+    }
+    let partial = disk.with_extension("qcow2.partial");
+    let _ = fs::remove_file(&partial);
+    let made = engine.create_overlay(image, &partial).and_then(|()| {
+        fs::rename(&partial, disk).map_err(|e| Error::io("putting the disk in place", e))
+    });
+    if made.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    made
+}
+
+/// The supervisor's own log. It sits in the run folder and goes with it.
+struct Log {
+    file: Option<File>,
+    started: Instant,
+}
+
+impl Log {
+    fn open(dir: &Path, started: Instant) -> Log {
+        Log {
+            file: File::create(dir.join(LOG_FILE)).ok(),
+            started,
+        }
+    }
+
+    fn line(&mut self, text: &str) {
+        if let Some(file) = &mut self.file {
+            let seconds = self.started.elapsed().as_secs_f64();
+            let _ = writeln!(file, "{seconds:9.3} {}", scrub(text));
+        }
+    }
+}
+
+struct Session<'a> {
+    job: &'a Supervise<'a>,
+    status: Status,
+    log: Log,
+    on_change: &'a mut dyn FnMut(&Status),
+}
+
+impl Session<'_> {
+    fn current(&mut self) -> Status {
+        self.status.uptime_s = self.job.started.elapsed().as_secs();
+        self.status.clone()
+    }
+
+    fn enter(&mut self, state: State) {
+        self.status.state = state;
+        let status = self.current();
+        self.log.line(&format!("state {}", state.as_str()));
+        (self.on_change)(&status);
+    }
+}
+
+fn run_sandbox(
+    job: &Supervise,
+    run: &RunDir,
+    image: &Path,
+    on_change: &mut dyn FnMut(&Status),
+) -> Result<Status> {
+    let kept = match &job.spec.persist {
+        Some(name) => Some(open_kept(job.paths, name, job.spec.os)?),
+        None => None,
+    };
+    let disk = match &kept {
+        Some((dir, _lock)) => dir.join(DISK_FILE),
+        None => run.path.join(DISK_FILE),
+    };
+    ensure_disk(job.engine, image, &disk)?;
+
+    let mut log = Log::open(&run.path, job.started);
+    let listener = Listener::start(&run.socket(control::SOCKET_NAME)?)?;
+    log.line(&format!(
+        "sandbox {} {} on {}",
+        run.id,
+        job.spec.os,
+        disk.display()
+    ));
+    let mut vm = match job.engine.launch(&job.spec, run, &disk) {
+        Ok(vm) => vm,
+        Err(error) => {
+            log.line(&format!("the engine did not start: {error}"));
+            return Err(error);
+        }
+    };
+    let launched = Instant::now();
+    let status = Status {
+        id: run.id.clone(),
+        os: job.spec.os,
+        state: State::Starting,
+        persist: job.spec.persist.clone(),
+        pid: vm.pid(),
+        supervisor_pid: std::process::id(),
+        headless: job.spec.headless,
+        start_ms: None,
+        facts: None,
+        uptime_s: 0,
+    };
+    let mut session = Session {
+        job,
+        status,
+        log,
+        on_change,
+    };
+    session.enter(State::Starting);
+
+    let mut force = false;
+    let mut stop_callers: Vec<Caller> = Vec::new();
+    let mut port_works = true;
+    let ended_by_itself = loop {
+        let tick = Instant::now();
+        if session.status.facts.is_none() && port_works {
+            match vm.poll_ready() {
+                Ok(Some(facts)) => {
+                    let since_start = job.started.elapsed().as_millis();
+                    session.status.start_ms = Some(since_start.try_into().unwrap_or(u64::MAX));
+                    session.status.facts = Some(facts);
+                    session.enter(State::Ready);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    port_works = false;
+                    session.log.line(&format!("the guest port failed: {error}"));
+                }
+            }
+        }
+        if session.status.state == State::Starting && launched.elapsed() >= job.ready_timeout {
+            session.enter(State::Unresponsive);
+        }
+        if let Some(code) = vm.try_wait_exit()? {
+            session
+                .log
+                .line(&format!("the engine ended with code {code}"));
+            break true;
+        }
+
+        let mut wait = TICK.saturating_sub(tick.elapsed());
+        while let Some((request, caller)) = listener.next(wait) {
+            wait = Duration::ZERO;
+            match request {
+                Request::Status => caller.reply(&Ok(session.current())),
+                Request::Stop { force: now } => {
+                    session.log.line(&format!("asked to stop, force {now}"));
+                    force |= now;
+                    stop_callers.push(caller);
+                }
+                Request::Screenshot { path } => {
+                    let answer = vm.screenshot(&path).map(|()| session.current());
+                    session.log.line(&match &answer {
+                        Ok(_) => format!("screenshot saved to {}", path.display()),
+                        Err(error) => format!("screenshot failed: {error}"),
+                    });
+                    caller.reply(&answer);
+                }
+            }
+        }
+        if !stop_callers.is_empty() || job.stop.load(Ordering::SeqCst) {
+            break false;
+        }
+    };
+
+    session.enter(State::Closing);
+    let closing = Ok(session.current());
+    for caller in stop_callers {
+        caller.reply(&closing);
+    }
+    let ended = if ended_by_itself {
+        Ok(())
+    } else {
+        // A throwaway disk is deleted in a moment, so there is nothing to
+        // save by waiting for the guest.
+        let mode = if job.spec.persist.is_none() || force {
+            ShutdownMode::Kill
+        } else {
+            ShutdownMode::Graceful {
+                wait: GRACEFUL_WAIT,
+            }
+        };
+        session.log.line(&format!("closing with {mode:?}"));
+        shut_down(vm.as_mut(), mode, &listener, &mut session)
+    };
+    if let Err(error) = &ended {
+        session.log.line(&format!("closing failed: {error}"));
+    }
+    // The engine goes first, then the control socket, then the lock on a
+    // kept sandbox.
+    drop(vm);
+    drop(listener);
+    drop(kept);
+    ended?;
+    Ok(session.current())
+}
+
+/// Shuts the machine down on another thread and keeps answering requests
+/// meanwhile, so `petri list` still shows a sandbox whose guest is slow to stop.
+fn shut_down(
+    vm: &mut dyn Vm,
+    mode: ShutdownMode,
+    listener: &Listener,
+    session: &mut Session,
+) -> Result<()> {
+    thread::scope(|scope| {
+        let closer = scope.spawn(move || vm.shutdown(mode));
+        while !closer.is_finished() {
+            let Some((request, caller)) = listener.next(TICK / 4) else {
+                continue;
+            };
+            match request {
+                Request::Status | Request::Stop { .. } => caller.reply(&Ok(session.current())),
+                Request::Screenshot { .. } => {
+                    caller.reply(&Err(Error::Engine("the sandbox is closing".into())));
+                }
+            }
+        }
+        closer
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}

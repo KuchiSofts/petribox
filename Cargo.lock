@@ -601,6 +601,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "petribox-cli"
+version = "0.1.0"
+dependencies = [
+ "assert_cmd",
+ "clap",
+ "ctrlc",
+ "petribox-core",
+ "petribox-engine-qemu",
+ "predicates",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "petribox-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "uds_windows",
+ "ureq",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "petribox-engine-qemu"
+version = "0.1.0"
+dependencies = [
+ "fatfs",
+ "petribox-core",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1011,47 +1052,6 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
-
-[[package]]
-name = "vsb-cli"
-version = "0.1.0"
-dependencies = [
- "assert_cmd",
- "clap",
- "ctrlc",
- "predicates",
- "serde",
- "serde_json",
- "tempfile",
- "vsb-core",
- "vsb-engine-qemu",
-]
-
-[[package]]
-name = "vsb-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "toml",
- "uds_windows",
- "ureq",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "vsb-engine-qemu"
-version = "0.1.0"
-dependencies = [
- "fatfs",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "vsb-core",
-]
 
 [[package]]
 name = "wait-timeout"
