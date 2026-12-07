@@ -6,8 +6,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 serde_json = "1.0.156"
 vsb-core = { path = "../vsb-core" }
 
 [dev-dependencies]
+serde_yaml = "0.9.34"
 tempfile = "3.27.0"

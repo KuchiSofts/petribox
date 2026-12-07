@@ -302,3 +302,101 @@ fn supervise_reports_its_error_as_one_json_line() {
         .code(1);
     assert_eq!(json(&run.get_output().stdout)["error"]["code"], "config");
 }
+
+#[test]
+fn image_list_is_empty_json_array() {
+    let d = tempfile::tempdir().unwrap();
+    vsb(d.path())
+        .args(["image", "list", "--json"])
+        .assert()
+        .success()
+        .stdout("[]\n");
+    vsb(d.path())
+        .args(["image", "list"])
+        .assert()
+        .success()
+        .stdout("No images are built.\n");
+}
+
+#[test]
+fn image_build_for_another_system_says_not_yet() {
+    let d = tempfile::tempdir().unwrap();
+    let run = vsb(d.path())
+        .args(["image", "build", "windows11", "--json"])
+        .assert()
+        .code(1);
+    assert_eq!(
+        json(&run.get_output().stdout)["error"]["code"],
+        "unsupported"
+    );
+    vsb(d.path())
+        .args(["image", "build", "solaris"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn image_build_without_engine_points_to_setup() {
+    let d = tempfile::tempdir().unwrap();
+    vsb(d.path())
+        .args(["image", "build", "ubuntu"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("vsb setup"));
+    assert!(!d.path().join("images").exists(), "nothing was downloaded");
+}
+
+#[test]
+fn image_build_refuses_to_replace_an_image() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("images").join("ubuntu");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = r#"{"os":"ubuntu","release":"26.04","source_url":"https://example.com/u.img","source_sha256":"00","built_utc":"2026-12-07T10:00:00Z","firmware":"uefi","disk_bytes":3221225472,"idle_used_kb":614400}"#;
+    std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+    let run = vsb(d.path())
+        .args(["image", "build", "ubuntu", "--json"])
+        .assert()
+        .code(1);
+    let v = json(&run.get_output().stdout);
+    assert_eq!(v["error"]["code"], "image_exists");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("vsb image remove ubuntu")
+    );
+
+    let list = vsb(d.path())
+        .args(["image", "list", "--json"])
+        .assert()
+        .success();
+    assert_eq!(json(&list.get_output().stdout)[0]["os"], "ubuntu");
+    let table = vsb(d.path()).args(["image", "list"]).assert().success();
+    let table = String::from_utf8(table.get_output().stdout.clone()).unwrap();
+    assert_eq!(
+        table,
+        "OS      RELEASE  SIZE    IDLE MEMORY  BUILT\nubuntu  26.04    3.0 GB  600 MB       2026-12-07T10:00:00Z\n"
+    );
+}
+
+#[test]
+fn image_remove_deletes_and_then_finds_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("images").join("ubuntu");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("disk.qcow2"), "disk").unwrap();
+    vsb(d.path())
+        .args(["image", "remove", "ubuntu", "--json"])
+        .assert()
+        .success()
+        .stdout("{\"removed\":\"ubuntu\"}\n");
+    assert!(!dir.exists());
+    let run = vsb(d.path())
+        .args(["image", "remove", "ubuntu", "--json"])
+        .assert()
+        .code(1);
+    assert_eq!(
+        json(&run.get_output().stdout)["error"]["code"],
+        "missing_image"
+    );
+}

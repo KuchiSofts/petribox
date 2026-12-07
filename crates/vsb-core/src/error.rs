@@ -13,6 +13,8 @@ pub enum Error {
     MissingEngine,
     #[error("No {0} image yet. Run `vsb image build {0}`.")]
     MissingImage(GuestOs),
+    #[error("The {0} image is already built. Run `vsb image remove {0}` first.")]
+    ImageExists(GuestOs),
     #[error("{0} is in use")]
     Busy(String),
     #[error("no sandbox with id {0}")]
@@ -33,18 +35,20 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
-    /// What another `vsb` process answered over the control channel. The
-    /// code and the text are that process's own.
+    /// An error whose code and text were made elsewhere: what another `vsb`
+    /// process answered over the control channel, or another error of this
+    /// type with a hint added to its text.
     #[error("{message}")]
     Remote { code: &'static str, message: String },
 }
 
 /// Every value `Error::code` can give.
-const CODES: [&str; 11] = [
+const CODES: [&str; 12] = [
     "config",
     "unsupported",
     "missing_engine",
     "missing_image",
+    "image_exists",
     "busy",
     "no_such_sandbox",
     "timeout",
@@ -62,6 +66,7 @@ impl Error {
             Error::Unsupported(_) => "unsupported",
             Error::MissingEngine => "missing_engine",
             Error::MissingImage(_) => "missing_image",
+            Error::ImageExists(_) => "image_exists",
             Error::Busy(_) => "busy",
             Error::NoSuchSandbox(_) => "no_such_sandbox",
             Error::Timeout(_) => "timeout",

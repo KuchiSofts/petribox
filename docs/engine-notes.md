@@ -19,6 +19,14 @@ QEMU 11.1.0, installer qemu-w64-setup-20260811.exe, checked 2026-12-07 on Window
 - Display types in this build: none, gtk, sdl, egl-headless, curses, spice-app, dbus
 - The installer runs without administrator rights when started with the environment variable `__COMPAT_LAYER=RunAsInvoker` and the arguments `/S /D=<folder>`. It takes 30 s and 1207 MB on disk.
 
+## The Ubuntu image
+
+- Packages are removed in `runcmd`, not in `bootcmd`. cloud-init runs `bootcmd` early in the boot, before the system's services may start. The first build removed packages there, and the removal script of `packagekit` asked systemd to restart a service. That request waits until the boot has gone on, and the boot waits for `bootcmd`, so the build stood still until its 45 minute limit. `runcmd` runs when the system is up, after cloud-init has installed the desktop.
+- Removing after installing is safe for this list. Checked against the 26.04 package lists on 2026-12-07: all 9 installed names and all 16 removed names exist, and none of the removed packages is a hard dependency of the desktop set, directly or through other packages (670 packages).
+- `needrestart` is on the removal list. It restarts services after package work, which a throwaway system has no use for.
+- The build on the test PC, with the download already there: 4 min 23 s. The image is 2.7 GB on disk (budget 5 GB) and the idle desktop uses 713 MB of memory (budget 1024 MB). The download is 845 MB.
+- A build that fails keeps the guest's console output in `images/ubuntu/last-build.log`. The last lines say where it stopped.
+
 ## The Windows hypervisor
 
 - QEMU's `-accel whpx` works when Windows runs on its hypervisor. On the test PC the optional feature "Windows Hypervisor Platform" reads as off and "Virtual Machine Platform" is on, and the accelerator works. So the state of that one feature does not decide it. `vsb setup` starts a paused machine for 3 seconds and takes that as the answer.

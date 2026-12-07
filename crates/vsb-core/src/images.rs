@@ -1,15 +1,188 @@
 //! What is written down on disk about images and about sandboxes that keep
 //! their data.
 
+use crate::control::{Request, request};
+use crate::paths::DataPaths;
+use crate::rundir::{LOCKLESS_GRACE, list_ids, sweep};
 use crate::spec::GuestOs;
+use crate::supervisor::lock_sandbox;
 use crate::{Error, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SANDBOX_FILE: &str = "sandbox.json";
+const MANIFEST_FILE: &str = "manifest.json";
+/// How long a running sandbox gets to say which system it runs.
+const ASK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// What is written beside a built image. An image counts as built once
+/// this file exists.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ImageManifest {
+    pub os: GuestOs,
+    pub release: String,
+    /// Where the system came from, and the checksum it was verified with.
+    pub source_url: String,
+    pub source_sha256: String,
+    pub built_utc: String,
+    /// The firmware the image was installed under: `uefi` or `bios`.
+    pub firmware: String,
+    pub disk_bytes: u64,
+    /// Memory in use, in KiB, once the desktop had settled.
+    pub idle_used_kb: u64,
+}
+
+/// Reads `images/<os>/manifest.json`. `None` when that image is not built.
+pub fn load_manifest(paths: &DataPaths, os: GuestOs) -> Result<Option<ImageManifest>> {
+    read_json(&paths.image_dir(os).join(MANIFEST_FILE))
+}
+
+pub fn list_images(paths: &DataPaths) -> Result<Vec<ImageManifest>> {
+    let mut images = Vec::new();
+    for os in GuestOs::ALL {
+        images.extend(load_manifest(paths, os)?);
+    }
+    Ok(images)
+}
+
+/// `ImageExists` when the image of `os` is built, or when its disk is there
+/// without a manifest. Sandboxes that keep their data are made on that disk,
+/// so a build must never write over it.
+pub fn check_not_built(paths: &DataPaths, os: GuestOs) -> Result<()> {
+    if paths.golden_disk(os).exists() || load_manifest(paths, os)?.is_some() {
+        return Err(Error::ImageExists(os));
+    }
+    Ok(())
+}
+
+/// The names of the kept sandboxes whose disk was made on the image of `os`.
+/// A sandbox whose record cannot be read counts, to be on the safe side.
+fn kept_sandboxes_on(paths: &DataPaths, os: GuestOs) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(paths.sandboxes()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io("reading the sandboxes folder", e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let uses_it = match load_sandbox_info(&entry.path()) {
+            Ok(Some(info)) => info.os == os,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if uses_it {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The ids of the running sandboxes that use the image of `os`. One that
+/// does not answer counts, to be on the safe side.
+fn running_sandboxes_on(paths: &DataPaths, os: GuestOs) -> Result<Vec<String>> {
+    sweep(paths, LOCKLESS_GRACE)?;
+    let mut ids = list_ids(paths)?;
+    ids.retain(|id| {
+        let status = request(&paths.run().join(id), &Request::Status, ASK_TIMEOUT);
+        status.map_or(true, |status| status.os == os)
+    });
+    Ok(ids)
+}
+
+/// Deletes the image of `os` with everything in its folder, the download
+/// included. Refuses with `Busy` while a sandbox needs the image.
+pub fn remove_image(paths: &DataPaths, os: GuestOs) -> Result<()> {
+    let dir = paths.image_dir(os);
+    if !dir.is_dir() {
+        return Err(Error::MissingImage(os));
+    }
+    let kept = kept_sandboxes_on(paths, os)?;
+    if !kept.is_empty() {
+        let names = kept.join(", ");
+        return Err(Error::Busy(format!(
+            "the {os} image (kept sandboxes made on it: {names})"
+        )));
+    }
+    let running = running_sandboxes_on(paths, os)?;
+    if !running.is_empty() {
+        let ids = running.join(", ");
+        return Err(Error::Busy(format!(
+            "the {os} image (running sandboxes: {ids})"
+        )));
+    }
+    // A build holds this lock from its first step to its last.
+    drop(lock_sandbox(
+        &dir,
+        &format!("the {os} image (a build of it is running)"),
+    )?);
+    // The built disk is read-only. Deleting it works all the same.
+    fs::remove_dir_all(&dir).map_err(|e| Error::io("deleting the image", e))
+}
+
+/// The temporary files of an image build. Dropping this deletes them, so a
+/// build that fails leaves nothing that could pass for an image.
+pub struct PartialImage {
+    dir: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+impl PartialImage {
+    pub fn new(dir: &Path) -> Self {
+        PartialImage {
+            dir: dir.to_path_buf(),
+            files: Vec::new(),
+        }
+    }
+
+    /// Marks `file` as temporary. It need not exist yet.
+    pub fn track(&mut self, file: &Path) {
+        self.files.push(file.to_path_buf());
+    }
+
+    /// Writes the manifest, which is what makes the image count as built.
+    /// The temporary files are deleted either way.
+    pub fn commit(self, manifest: &ImageManifest) -> Result<()> {
+        write_json(&self.dir.join(MANIFEST_FILE), manifest)
+    }
+}
+
+impl Drop for PartialImage {
+    fn drop(&mut self) {
+        for file in &self.files {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
+/// A point in time as text, for example `2026-12-07T10:00:00Z`.
+pub fn utc_timestamp(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Days since 1970-01-01 to a calendar date, after Howard Hinnant's
+    // `civil_from_days`. Every value below is zero or more.
+    let shifted = days + 719_468;
+    let (era, day_of_era) = (shifted / 146_097, shifted % 146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    let (hours, minutes, secs) = (rest / 3600, rest / 60 % 60, rest % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{secs:02}Z")
+}
 
 /// What is kept beside the disk of a sandbox that keeps its data.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -107,5 +280,197 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("sandbox.json"), "{").unwrap();
         assert!(load_sandbox_info(dir.path()).is_err());
+    }
+
+    use crate::Error;
+    use crate::paths::DataPaths;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn home() -> (tempfile::TempDir, DataPaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: dir.path().into(),
+        };
+        (dir, paths)
+    }
+
+    fn manifest() -> ImageManifest {
+        ImageManifest {
+            os: GuestOs::Ubuntu,
+            release: "26.04".into(),
+            source_url: "https://example.com/u.img".into(),
+            source_sha256: "ab".repeat(32),
+            built_utc: "2026-12-07T10:00:00Z".into(),
+            firmware: "uefi".into(),
+            disk_bytes: 3_000_000_000,
+            idle_used_kb: 600_000,
+        }
+    }
+
+    /// An image folder with a disk and a manifest, as a build leaves it.
+    fn built_image(paths: &DataPaths) {
+        let dir = paths.image_dir(GuestOs::Ubuntu);
+        fs::create_dir_all(dir.join("download")).unwrap();
+        fs::write(dir.join("download").join("u.img"), "cache").unwrap();
+        let disk = paths.golden_disk(GuestOs::Ubuntu);
+        fs::write(&disk, "disk").unwrap();
+        let mut read_only = fs::metadata(&disk).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&disk, read_only).unwrap();
+        PartialImage::new(&dir).commit(&manifest()).unwrap();
+    }
+
+    #[test]
+    fn dropped_guard_removes_partial_image() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("disk.partial.qcow2");
+        fs::write(&f, "x").unwrap();
+        {
+            let mut g = PartialImage::new(d.path());
+            g.track(&f);
+            g.track(&d.path().join("never-made.img"));
+        }
+        assert!(!f.exists() && !d.path().join("manifest.json").exists());
+    }
+
+    #[test]
+    fn committed_guard_writes_the_manifest() {
+        let (_d, paths) = home();
+        let dir = paths.image_dir(GuestOs::Ubuntu);
+        fs::create_dir_all(&dir).unwrap();
+        let (partial, seed) = (dir.join("disk.partial.qcow2"), dir.join("seed.img"));
+        fs::write(&partial, "x").unwrap();
+        fs::write(&seed, "y").unwrap();
+        fs::write(paths.golden_disk(GuestOs::Ubuntu), "disk").unwrap();
+        let mut guard = PartialImage::new(&dir);
+        guard.track(&partial);
+        guard.track(&seed);
+        guard.commit(&manifest()).unwrap();
+        assert_eq!(
+            load_manifest(&paths, GuestOs::Ubuntu).unwrap(),
+            Some(manifest())
+        );
+        assert!(
+            !partial.exists() && !seed.exists(),
+            "the temporary files are gone"
+        );
+        assert!(
+            paths.golden_disk(GuestOs::Ubuntu).exists(),
+            "the image stays"
+        );
+    }
+
+    #[test]
+    fn images_are_listed_from_their_manifests() {
+        let (_d, paths) = home();
+        assert_eq!(load_manifest(&paths, GuestOs::Ubuntu).unwrap(), None);
+        assert!(list_images(&paths).unwrap().is_empty());
+        built_image(&paths);
+        assert_eq!(list_images(&paths).unwrap(), [manifest()]);
+    }
+
+    #[test]
+    fn remove_deletes_the_whole_image_folder() {
+        let (_d, paths) = home();
+        built_image(&paths);
+        remove_image(&paths, GuestOs::Ubuntu).unwrap();
+        assert!(!paths.image_dir(GuestOs::Ubuntu).exists());
+        assert!(list_images(&paths).unwrap().is_empty());
+        let again = remove_image(&paths, GuestOs::Ubuntu);
+        assert!(matches!(again, Err(Error::MissingImage(GuestOs::Ubuntu))));
+    }
+
+    #[test]
+    fn remove_refuses_while_a_persistent_sandbox_uses_it() {
+        let (_d, paths) = home();
+        built_image(&paths);
+        for (name, os) in [("box-1", GuestOs::Ubuntu), ("other", GuestOs::Android)] {
+            let dir = paths.sandbox_dir(name);
+            fs::create_dir_all(&dir).unwrap();
+            save_sandbox_info(&dir, &SandboxInfo { os }).unwrap();
+        }
+        let refused = remove_image(&paths, GuestOs::Ubuntu);
+        let Err(Error::Busy(said)) = refused else {
+            panic!("expected Busy")
+        };
+        assert!(said.contains("box-1") && !said.contains("other"), "{said}");
+        assert!(paths.golden_disk(GuestOs::Ubuntu).exists());
+
+        fs::remove_dir_all(paths.sandbox_dir("box-1")).unwrap();
+        remove_image(&paths, GuestOs::Ubuntu).unwrap();
+        assert!(!paths.golden_disk(GuestOs::Ubuntu).exists());
+    }
+
+    #[test]
+    fn remove_refuses_while_a_sandbox_runs() {
+        let (_d, paths) = home();
+        built_image(&paths);
+        let run = crate::rundir::RunDir::create(&paths).unwrap();
+        let refused = remove_image(&paths, GuestOs::Ubuntu);
+        let Err(Error::Busy(said)) = refused else {
+            panic!("expected Busy")
+        };
+        assert!(said.contains(&run.id), "{said}");
+        run.remove().unwrap();
+        remove_image(&paths, GuestOs::Ubuntu).unwrap();
+    }
+
+    #[test]
+    fn an_image_counts_as_built_by_its_disk_or_by_its_manifest() {
+        let (_d, paths) = home();
+        check_not_built(&paths, GuestOs::Ubuntu).unwrap();
+        let dir = paths.image_dir(GuestOs::Ubuntu);
+        fs::create_dir_all(dir.join("download")).unwrap();
+        check_not_built(&paths, GuestOs::Ubuntu).unwrap();
+
+        let exists = |paths: &DataPaths| {
+            matches!(
+                check_not_built(paths, GuestOs::Ubuntu),
+                Err(Error::ImageExists(GuestOs::Ubuntu))
+            )
+        };
+        fs::write(paths.golden_disk(GuestOs::Ubuntu), "disk").unwrap();
+        assert!(exists(&paths), "a disk without a manifest");
+        fs::remove_file(paths.golden_disk(GuestOs::Ubuntu)).unwrap();
+        PartialImage::new(&dir).commit(&manifest()).unwrap();
+        assert!(exists(&paths), "a manifest without a disk");
+    }
+
+    #[test]
+    fn remove_refuses_while_the_image_is_being_built() {
+        let (_d, paths) = home();
+        built_image(&paths);
+        let dir = paths.image_dir(GuestOs::Ubuntu);
+        let build = crate::supervisor::lock_sandbox(&dir, "a build").unwrap();
+        let refused = remove_image(&paths, GuestOs::Ubuntu);
+        assert!(matches!(refused, Err(Error::Busy(_))));
+        assert!(paths.golden_disk(GuestOs::Ubuntu).exists());
+        drop(build);
+        remove_image(&paths, GuestOs::Ubuntu).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_dropped_guard_also_removes_a_read_only_file() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("disk.sealed.qcow2");
+        fs::write(&f, "x").unwrap();
+        let mut read_only = fs::metadata(&f).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&f, read_only).unwrap();
+        PartialImage::new(d.path()).track(&f);
+        let mut guard = PartialImage::new(d.path());
+        guard.track(&f);
+        drop(guard);
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn timestamps_are_utc_text() {
+        let at = |seconds: u64| utc_timestamp(UNIX_EPOCH + Duration::from_secs(seconds));
+        assert_eq!(at(0), "1970-01-01T00:00:00Z");
+        assert_eq!(at(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(at(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(at(4_102_444_799), "2099-12-31T23:59:59Z");
     }
 }
