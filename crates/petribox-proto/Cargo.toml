@@ -1,0 +1,12 @@
+[package]
+name = "petribox-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Messages between Petribox and the agent inside a sandbox"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.156"
