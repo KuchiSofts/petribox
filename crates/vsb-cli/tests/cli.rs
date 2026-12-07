@@ -13,6 +13,28 @@ fn vsb(home: &Path) -> assert_cmd::Command {
 }
 
 #[test]
+#[cfg(windows)]
+fn setup_makes_the_data_folder_private() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("data");
+    vsb(&home).args(["setup", "--json"]).assert().code(1);
+    assert_eq!(vsb_core::os::access_entries(&home).len(), 1);
+}
+
+#[test]
+#[cfg(windows)]
+fn image_build_makes_the_data_folder_private() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("data");
+    // No engine, so the build stops before it downloads anything.
+    vsb(&home)
+        .args(["image", "build", "ubuntu", "--json"])
+        .assert()
+        .code(1);
+    assert_eq!(vsb_core::os::access_entries(&home).len(), 1);
+}
+
+#[test]
 fn setup_reports_missing_qemu() {
     let d = tempfile::tempdir().unwrap();
     let out = vsb(d.path())

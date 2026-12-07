@@ -10,8 +10,14 @@ use std::process::{Child, Command, Stdio};
 use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
 };
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -221,31 +227,83 @@ fn current_user_sid() -> io::Result<String> {
     Ok(String::from_utf16_lossy(&wide))
 }
 
-/// Leaves the current user as the only account with access to `dir` and
-/// everything created in it later.
-pub fn restrict_to_current_user(dir: &Path) -> Result<()> {
-    const CONTEXT: &str = "setting folder permissions";
-    let sid = current_user_sid()
-        .ok()
-        .filter(|sid| valid_sid(sid))
-        .ok_or_else(|| {
-            Error::io(
-                CONTEXT,
-                io::Error::other("could not read the current user id"),
-            )
-        })?;
-    let icacls = system_tool("icacls.exe")
-        .arg(dir)
-        .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)F")])
-        .output()
-        .map_err(|e| Error::io(CONTEXT, e))?;
-    if !icacls.status.success() {
-        return Err(Error::io(
-            CONTEXT,
-            io::Error::other("icacls reported a failure"),
-        ));
+/// Makes the folder `dir`, with the current user as the only account that
+/// has access to it and to everything created in it later. The folder never
+/// exists with other permissions, not even for a moment. Fails with
+/// `AlreadyExists` when `dir` is there.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let sid = current_user_sid()?;
+    if !valid_sid(&sid) {
+        return Err(io::Error::other("could not read the current user id"));
     }
-    Ok(())
+    // Protected (P), so nothing is inherited from the folder above; one
+    // entry with full access for this user, passed on to files (OI) and
+    // folders (CI) inside.
+    let sddl = wide(&format!("D:P(A;OICI;FA;;;{sid})"));
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated and lives past the call; on success
+    // `descriptor` is allocated by Windows and freed below with LocalFree.
+    let made = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if made == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let path = wide_path(dir);
+    // SAFETY: both pointers are valid for the call; the descriptor is freed
+    // once, after it.
+    let created = unsafe { CreateDirectoryW(path.as_ptr(), &attributes) };
+    let result = if created == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe { LocalFree(descriptor) };
+    result
+}
+
+/// `text` as a NUL-terminated UTF-16 string.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// `path` as a NUL-terminated UTF-16 string, made absolute and given the
+/// `\\?\` prefix when it is too long for the plain form.
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    const MAX_PLAIN: usize = 247;
+    if text.len() > MAX_PLAIN && !absolute.as_os_str().to_string_lossy().starts_with(r"\\") {
+        text = r"\\?\".encode_utf16().chain(text).collect();
+    }
+    text.push(0);
+    text
+}
+
+/// The access entries of `path` as icacls prints them, such as
+/// `NT AUTHORITY\SYSTEM:(I)(F)`. For tests that check permissions.
+pub fn access_entries(path: &Path) -> Vec<String> {
+    let out = system_tool("icacls.exe").arg(path).output().unwrap();
+    let listing = String::from_utf8_lossy(&out.stdout).to_string();
+    let path_text = path.display().to_string();
+    listing
+        .lines()
+        .map(|line| line.strip_prefix(&path_text).unwrap_or(line).trim())
+        .filter(|line| line.contains(":("))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Quotes one argument the way Windows programs split their command line.
@@ -413,16 +471,21 @@ mod tests {
     }
 
     #[test]
-    fn restricted_folder_has_one_entry() {
+    fn a_private_folder_has_one_entry_and_passes_it_on() {
         let dir = tempfile::tempdir().unwrap();
-        restrict_to_current_user(dir.path()).unwrap();
-        let out = Command::new("icacls").arg(dir.path()).output().unwrap();
-        let listing = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(
-            listing.lines().filter(|l| l.contains(":(")).count(),
-            1,
-            "{listing}"
-        );
+        let private = dir.path().join("private");
+        create_private_dir(&private).unwrap();
+        let own = access_entries(&private);
+        assert_eq!(own.len(), 1, "{own:?}");
+        assert!(own[0].ends_with(":(OI)(CI)(F)"), "{own:?}");
+        assert!(!own[0].contains("(I)"), "nothing from the folder above");
+
+        std::fs::create_dir(private.join("inside")).unwrap();
+        let inside = access_entries(&private.join("inside"));
+        assert_eq!(inside, [own[0].replace(":(", ":(I)(")], "inherited as is");
+
+        let again = create_private_dir(&private).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
     }
 
     #[test]
