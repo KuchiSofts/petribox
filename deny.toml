@@ -3,6 +3,13 @@
 
 [graph]
 all-features = true
+# The platforms Petribox is built for. Crates used only on others (such as
+# macOS's OpenGL bindings) are left out until those builds exist.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+]
 
 [advisories]
 version = 2
@@ -18,6 +25,10 @@ allow = [
     "Unicode-3.0",
     # smoltcp, the guest network's packet parser
     "0BSD",
+    # the app's window and drawing: foldhash, slotmap, zlib-rs (Zlib) and
+    # libloading (ISC), both short permissive licenses like MIT
+    "Zlib",
+    "ISC",
 ]
 confidence-threshold = 0.9
 
