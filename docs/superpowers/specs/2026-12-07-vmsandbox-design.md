@@ -25,6 +25,13 @@ vmsandbox opens a clean virtual machine of the chosen OS in a window, the way Wi
 - Every guest OS image is stripped down as far as it will go: no bundled apps, stores, updaters or background services that a test does not need.
 - Commits carry the GitHub account `KuchiSofts` through its GitHub no-reply address.
 
+Added by the owner on 7 December 2026, while step 1 was being built:
+
+- Security comes first. Software that is installed or opened inside a sandbox must not be able to change, read or reach the real PC.
+- Files and folders can be dragged onto a sandbox window, which copies them into the guest.
+- Opening the app asks which OS to start and offers the last one used first.
+- The project has a GitHub repository under the `KuchiSofts` account, with issues, pull requests and discussions, kept to a professional standard. Everything written there is in plain English.
+
 Everything else in this document is the designer's proposal. The choices the owner is most likely to care about are listed under "Designer's calls" at the end.
 
 ## Goals
@@ -46,7 +53,7 @@ Everything else in this document is the designer's proposal. The choices the own
 - 3D acceleration in QEMU guests. Android gets the host GPU through Google's emulator.
 - Live shared folders and a shared clipboard. Files move by explicit copy.
 - A Linux host. The design leaves room for one.
-- Containing hostile software. This is a testing tool for a developer's own apps and makes no malware-lab promises.
+- A promise of perfect containment. Since 7 December 2026 the owner requires that software in a sandbox cannot affect the host, and "Host protection" below says how. The wall is a hardware virtual machine. That is strong, and it cannot be proved flawless: a bug in QEMU or in the hypervisor could cross it. The user guide lists what is blocked and what is not, and claims nothing beyond that list.
 
 ## Anti-goals
 
@@ -162,6 +169,23 @@ report = "./vsb-report"
 Networking is on by default, as the owner decided and as in Windows Sandbox. It uses QEMU's user-mode networking, so the guest reaches the internet without any host setup or admin rights. `mode = "none"` or the `--no-net` flag turns it off.
 
 With networking on, the guest can also reach the local network and services listening on the host. The user guide says this plainly. Step 1 checks whether the pinned QEMU can block the host's loopback address in this mode; if it can, that block is on by default and a config field lifts it for tests that need a server on the host. An internet-only mode that also filters local-network addresses is a possible later addition.
+
+### Host protection
+
+The owner's rule since 7 December 2026 is that security comes first: nothing that runs in a sandbox may change, read or reach the real PC. This section is the designer's reading of that rule.
+
+What holds from step 1 on:
+
+1. A guest is a full virtual machine under the host's hypervisor. It has no host folders, clipboard, microphone, camera, USB devices or printers.
+2. Its disk is an overlay on a read-only image, and a throwaway sandbox deletes the overlay when it closes.
+3. The control sockets live in a folder only the current user can open, and no guest device leads to them.
+4. QEMU runs as the normal user, never with admin rights, and is killed with its supervisor.
+
+What does not hold yet: with networking on, a program in a guest can open connections to services that listen on the host's loopback address and to other machines on the local network. Step 1 found that the user-mode networking of the pinned QEMU has no switch for either (`docs/engine-notes.md`).
+
+Closing that gap is required before the first release. The default network mode then lets a guest reach the internet and nothing on the host or the local network, and a config field lifts the block for tests that need a server on the host. The likely way is a small network helper of our own that QEMU connects to over a socket in the run folder and that refuses loopback, private and link-local addresses. Its design is written and approved before it is built. Until it exists, the user guide says what a guest can reach, and `--no-net` cuts all of it.
+
+Copying files in, including by dragging them onto the window, goes one way: from the host into the guest, as a copy. Nothing in a guest can ask for a host file.
 
 ### QEMU engine
 
@@ -291,6 +315,13 @@ Each step gets its own implementation plan. The first plan covers step 1 only.
 3. Windows 11 and XP. Rough effort: 2 to 3 days, most of it unattended-install trial runs.
 4. Android. Rough effort: 1 to 2 days.
 5. Launcher window with an OS picker and the warm spare, then the Mac engine. The Mac engine needs a Mac to build and test on.
+
+The owner's additions of 7 December 2026 land in these steps, and each is designed in its step's plan:
+
+- The network block of "Host protection" is the first part of step 2.
+- Step 2's agent does the copying behind drag and drop. `vsb run` with no OS named asks which one in a terminal, with the last one used first, and uses the last one when there is no terminal.
+- Step 5's OS picker remembers the last choice. The sandbox window becomes our own in step 5, because QEMU's window cannot take dropped files; dropped files and folders are copied into the guest's desktop folder.
+- The GitHub repository is created when step 1 has passed its review and the privacy check: readme, license, security policy, contributing guide, issue and pull request templates, CI and Discussions.
 
 Start time is measured from the supervisor process starting to the guest's ready signal, which fires once the `tester` desktop session is up. The run uses a window, the default hardware profile and a golden image with the desktop already trimmed. One run is thrown away to warm the disk cache, then the median of 10 is recorded. If the median is over 10 seconds, the builder adds direct kernel boot and measures again. If it is still over, the builder reports the numbers and the owner decides whether the HCS fast lane is worth its costs (elevated rights, no CPU name, an undocumented display channel) before step 3.
 
