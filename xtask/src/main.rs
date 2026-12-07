@@ -1,5 +1,6 @@
 //! Developer commands for this repository. Run with `cargo xtask <command>`.
 
+mod agent;
 mod bench;
 mod privacy;
 
@@ -7,7 +8,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: cargo xtask privacy-check [--staged]
-       cargo xtask bench-start [--runs 10]";
+       cargo xtask bench-start [--runs 10]
+       cargo xtask agent";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -17,6 +19,16 @@ fn main() -> ExitCode {
             Ok(_) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("bench-start: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("agent") => match agent::build(repo_root()) {
+            Ok(binary) => {
+                println!("{}", binary.display());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("agent: {error}");
                 ExitCode::FAILURE
             }
         },

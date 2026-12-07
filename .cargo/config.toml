@@ -1,2 +1,7 @@
 [alias]
 xtask = "run -q -p xtask --"
+
+# The guest agent is a static Linux program built on Windows with the
+# linker that ships with Rust.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
