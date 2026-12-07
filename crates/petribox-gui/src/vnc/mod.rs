@@ -2,6 +2,8 @@
 //! the run folder, so nothing listens on the network. Everything QEMU sends is
 //! checked: sizes are capped, rectangles must lie on the screen, and nothing
 //! the server sends can make the client panic.
+// The sandbox window (the next tasks) is what uses this module.
+#![cfg_attr(not(test), allow(dead_code))]
 
 pub mod framebuffer;
 pub mod keys;
