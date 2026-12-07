@@ -11,6 +11,8 @@ use petribox_core::spec::{GuestOs, NetworkMode, VmSpec};
 use petribox_core::supervisor::{READY_TIMEOUT, Supervise, supervise};
 use petribox_core::{Error, Result, os};
 use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -102,7 +104,78 @@ fn progress_text(status: &Status, mode: Mode) -> String {
     format!("{what}\n{how_to_end} {afterwards}\n")
 }
 
+/// The app that shows a sandbox's screen, next to `petri.exe`.
+pub const APP_FILE: &str = "Petribox.exe";
+
+/// Whether a run opens a window, and what to say when it cannot.
+#[derive(Debug, PartialEq, Eq)]
+struct WindowPlan {
+    headless: bool,
+    /// The app to open the window with.
+    app: Option<PathBuf>,
+    note: Option<String>,
+}
+
+fn window_plan(petri: &Path, headless: bool) -> WindowPlan {
+    if headless {
+        return WindowPlan {
+            headless: true,
+            app: None,
+            note: None,
+        };
+    }
+    let app = petri.with_file_name(APP_FILE);
+    if app.is_file() {
+        return WindowPlan {
+            headless: false,
+            app: Some(app),
+            note: None,
+        };
+    }
+    WindowPlan {
+        headless: true,
+        app: None,
+        note: Some(format!(
+            "{APP_FILE} is not next to petri.exe, so no window opens. The sandbox runs without one."
+        )),
+    }
+}
+
+/// `Petribox view <id>`: a window on the running sandbox `id`.
+fn viewer_command(app: &Path, id: &str) -> Command {
+    let mut cmd = Command::new(app);
+    cmd.arg("view")
+        .arg(id)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// Opens the window on `id`; when it cannot, says so and the run goes on.
+fn open_viewer(app: &Path, id: &str, json: bool) {
+    if let Err(e) = viewer_command(app, id).spawn()
+        && !json
+    {
+        output::say(&format!(
+            "The window could not open ({}). The sandbox runs without one.
+",
+            e.kind()
+        ));
+    }
+}
+
 pub fn run(args: &Args, started: Instant) -> Result<bool> {
+    let exe = std::env::current_exe().map_err(|e| Error::io("finding petri.exe", e))?;
+    let window = window_plan(&exe, args.headless);
+    if let Some(note) = &window.note
+        && !args.json
+    {
+        output::say(&format!(
+            "{note}
+"
+        ));
+    }
     let overrides = Overrides {
         cpus: args.cpus,
         memory: args.memory.clone(),
@@ -113,7 +186,7 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
             .net
             .as_deref()
             .and_then(|text| NetworkMode::ALL.into_iter().find(|m| m.as_str() == text)),
-        headless: args.headless,
+        headless: window.headless,
     };
     let spec = config::resolve(&args.target, &overrides, os::host_cpus())?;
     let paths = data_paths()?;
@@ -123,13 +196,13 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
     }
 
     if !args.detach {
-        let last = run_attached(&paths, &engine, spec, started, args.json)?;
+        let app = window.app.as_deref();
+        let last = run_attached(&paths, &engine, spec, started, args.json, app)?;
         if args.json {
             output::print_json(&last);
         }
         return Ok(true);
     }
-    let exe = std::env::current_exe().map_err(|e| Error::io("finding petri.exe", e))?;
     let json = args.json;
     let status = start_supervisor(&exe, &paths, &spec, &mut |id| {
         if !json {
@@ -141,6 +214,9 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
     } else {
         output::say(&progress_text(&status, Mode::Detached));
     }
+    if let Some(app) = &window.app {
+        open_viewer(app, &status.id, json);
+    }
     Ok(status.state == State::Ready)
 }
 
@@ -150,6 +226,7 @@ fn run_attached(
     spec: VmSpec,
     started: Instant,
     json: bool,
+    app: Option<&Path>,
 ) -> Result<Status> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
@@ -165,9 +242,19 @@ fn run_attached(
         ready_timeout: READY_TIMEOUT,
         stop,
     };
+    // The window opens as soon as the sandbox has an id, so the guest is
+    // seen booting. It closes itself when the sandbox ends.
+    let mut opened = false;
     supervise(job, &mut |status| {
         if !json {
             output::say(&progress_text(status, Mode::Attached));
+        }
+        if let Some(app) = app
+            && !opened
+            && status.state != State::Closing
+        {
+            opened = true;
+            open_viewer(app, &status.id, json);
         }
     })
 }
@@ -254,6 +341,59 @@ mod tests {
         assert!(progress_text(&ready(), Mode::Detached).ends_with(
             "\nIt runs in the background. End it with `petri stop 3fa9c2d1`. Everything inside is deleted.\n"
         ));
+    }
+
+    #[test]
+    fn a_missing_app_falls_back_to_headless_with_a_note() {
+        let d = tempfile::tempdir().unwrap();
+        let petri = d.path().join("petri.exe");
+        std::fs::write(&petri, b"").unwrap();
+        let plan = window_plan(&petri, false);
+        assert!(plan.headless && plan.app.is_none());
+        let note = plan.note.unwrap();
+        assert!(
+            note.contains("Petribox.exe") && note.contains("no window"),
+            "{note}"
+        );
+        assert!(
+            !note.contains(&d.path().display().to_string()),
+            "no folder names: {note}"
+        );
+        assert_eq!(
+            window_plan(&petri, true),
+            WindowPlan {
+                headless: true,
+                app: None,
+                note: None
+            },
+            "asked for no window: nothing to say"
+        );
+    }
+
+    #[test]
+    fn the_viewer_is_started_with_view_and_the_id() {
+        let d = tempfile::tempdir().unwrap();
+        let petri = d.path().join("petri.exe");
+        let app = d.path().join(APP_FILE);
+        std::fs::write(&app, b"").unwrap();
+        let plan = window_plan(&petri, false);
+        assert_eq!(
+            plan,
+            WindowPlan {
+                headless: false,
+                app: Some(app.clone()),
+                note: None
+            }
+        );
+        assert_eq!(
+            window_plan(&petri, true).app,
+            None,
+            "--headless opens nothing"
+        );
+        let cmd = viewer_command(&app, "3fa9c2d1");
+        assert_eq!(cmd.get_program(), app.as_os_str());
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["view", "3fa9c2d1"]);
     }
 
     #[test]

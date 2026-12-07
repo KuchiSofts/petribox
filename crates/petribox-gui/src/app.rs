@@ -379,7 +379,15 @@ impl Window {
         }
         while let Some(reading) = self.stats.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match reading {
-                Reading::Usage(usage) => self.sandbox.usage = Some(usage),
+                Reading::Usage(usage) => {
+                    self.sandbox.usage = Some(usage);
+                    // Guest numbers come from the agent, so it is there.
+                    if self.sandbox.copier.is_none()
+                        && let Some(dir) = &self.run_dir
+                    {
+                        self.sandbox.copier = Some(copier_for(dir.clone()));
+                    }
+                }
                 Reading::Gone => {
                     self.stats = None;
                     self.sandbox.phase = Phase::Ended;
@@ -420,12 +428,10 @@ impl Window {
             },
             None => self.sandbox.phase = Phase::Failed("This sandbox has no screen.".into()),
         }
-        // Only a sandbox with the guest agent can take files.
+        // Only a sandbox with the guest agent can take files. One that is
+        // still starting gets Copy in with its first guest numbers.
         if status.agent.is_some() {
-            let dir = run_dir.clone();
-            self.sandbox.copier = Some(std::sync::Arc::new(move |paths, progress| {
-                petribox_core::control::copy_in(&dir, paths, progress)
-            }));
+            self.sandbox.copier = Some(copier_for(run_dir.clone()));
         }
         self.stats = Some(session::watch(run_dir.clone(), ctx.clone()));
         self.run_dir = Some(run_dir);
@@ -443,6 +449,13 @@ impl Window {
             self.shot = Some(session::screenshot(dir.clone(), path));
         }
     }
+}
+
+/// Copies files into the sandbox whose run folder is `run_dir`.
+fn copier_for(run_dir: PathBuf) -> crate::copy::Copier {
+    std::sync::Arc::new(move |paths, progress| {
+        petribox_core::control::copy_in(&run_dir, paths, progress)
+    })
 }
 
 /// Where to save a screenshot, asked with Windows' own save dialog.
@@ -522,5 +535,37 @@ impl eframe::App for App {
         self.settings.last_system = Some(self.picker.selected_key().to_string());
         // A settings file that cannot be written loses this run's choices only.
         let _ = self.settings.save(&self.settings_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::Usage;
+    use std::sync::mpsc::channel;
+
+    /// A window opened while the sandbox starts has no agent to ask yet; the
+    /// first guest numbers come from the agent, so Copy in turns on then.
+    #[test]
+    fn a_window_that_came_early_gets_copy_in_once_the_agent_answers() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().display().to_string();
+        let paths = DataPaths::resolve(&|k| (k == "PETRIBOX_HOME").then(|| home.clone())).unwrap();
+        let (_news, starting) = channel();
+        let sandbox = Sandbox::new("ubuntu", Role::Viewer, NetworkMode::Internet);
+        let mut window = Window::new(sandbox, starting);
+        window.run_dir = Some(paths.run().join("ab12cd34"));
+        let (tx, readings) = channel();
+        window.stats = Some(readings);
+        let ctx = egui::Context::default();
+        window.poll(&ctx, &paths);
+        assert!(window.sandbox.copier.is_none());
+        tx.send(Reading::Usage(Usage {
+            cpu_percent: 1,
+            mem_used_mb: 600,
+        }))
+        .unwrap();
+        window.poll(&ctx, &paths);
+        assert!(window.sandbox.copier.is_some());
     }
 }

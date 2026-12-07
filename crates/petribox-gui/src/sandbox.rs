@@ -226,6 +226,11 @@ impl Sandbox {
         if let Some(answer) = self.question(ui.ctx()) {
             out = Some(answer);
         }
+        // The sandbox ended (Ctrl+C in petri, `petri stop`): the window goes
+        // with it. A failure stays on screen to be read.
+        if self.phase == Phase::Ended && !self.closing && out.is_none() {
+            out = Some(Out::Close);
+        }
         if let Some(Out::Close | Out::StopAndClose { .. }) = out {
             self.closing = true;
         }
@@ -511,6 +516,17 @@ mod tests {
             .events
             .push(ViewportEvent::Close);
         h.run_steps(2);
+    }
+
+    /// Ctrl+C in `petri run`, or `petri stop`: the window goes with the
+    /// sandbox.
+    #[test]
+    fn an_ended_sandbox_closes_its_window() {
+        let mut h = harness(running(Role::Viewer, NetworkMode::Internet));
+        assert_eq!(h.state().1, []);
+        h.state_mut().0.phase = Phase::Ended;
+        h.run_steps(2);
+        assert_eq!(h.state().1, [Out::Close], "once");
     }
 
     #[test]
