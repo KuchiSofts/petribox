@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod control;
+pub mod dropplan;
 pub mod engine;
 pub mod error;
 pub mod fetch;

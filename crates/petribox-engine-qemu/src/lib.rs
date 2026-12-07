@@ -1,6 +1,7 @@
 //! The QEMU engine. QEMU is a separate program under its own license (GPL
 //! version 2); this crate only starts it and talks to it over its sockets.
 
+pub mod agent;
 pub mod args;
 pub mod image_ubuntu;
 pub mod locate;

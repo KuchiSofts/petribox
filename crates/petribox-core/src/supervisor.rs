@@ -6,7 +6,8 @@
 
 use crate::config::check_sandbox_name;
 use crate::control::{self, Caller, Listener, Request, State, Status};
-use crate::engine::{Engine, ShutdownMode, Vm};
+use crate::dropplan::{self, CopyReport};
+use crate::engine::{AgentHandle, Engine, ShutdownMode, Vm};
 use crate::images::{SandboxInfo, load_sandbox_info, save_sandbox_info};
 use crate::paths::{DataPaths, scrub};
 use crate::rundir::{LOCKLESS_GRACE, RunDir, sweep};
@@ -213,6 +214,9 @@ fn run_sandbox(
 
     let mut force = false;
     let mut stop_callers: Vec<Caller> = Vec::new();
+    // Stats and copies run on their own threads so the loop stays quick.
+    let cancel_copies = Arc::new(AtomicBool::new(false));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut port_works = true;
     let ended_by_itself = loop {
         let tick = Instant::now();
@@ -260,14 +264,41 @@ fn run_sandbox(
                     });
                     caller.reply(&answer);
                 }
+                Request::Stats => match vm.agent() {
+                    Some(agent) => {
+                        workers.push(thread::spawn(move || caller.reply(&agent.stats())))
+                    }
+                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                },
+                Request::CopyIn { paths } => match vm.agent() {
+                    Some(agent) => {
+                        session
+                            .log
+                            .line(&format!("copying {} dropped items in", paths.len()));
+                        let cancel = cancel_copies.clone();
+                        workers.push(thread::spawn(move || {
+                            let mut caller = caller;
+                            let answer = serve_copy(agent.as_ref(), &paths, &mut caller, &cancel);
+                            caller.reply(&answer);
+                        }));
+                    }
+                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                },
             }
         }
+        workers.retain(|worker| !worker.is_finished());
         if !stop_callers.is_empty() || job.stop.load(Ordering::SeqCst) {
             break false;
         }
     };
 
     session.enter(State::Closing);
+    // A stop cancels copies first; their threads end at the next chunk.
+    cancel_copies.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + WORKER_GRACE;
+    while workers.iter().any(|w| !w.is_finished()) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
     let closing = Ok(session.current());
     for caller in stop_callers {
         caller.reply(&closing);
@@ -299,6 +330,24 @@ fn run_sandbox(
     Ok(session.current())
 }
 
+/// How long a stop waits for copies and stats calls to end.
+const WORKER_GRACE: Duration = Duration::from_secs(5);
+
+/// Plans a copy, checks the guest has room for it, and sends it.
+fn serve_copy(
+    agent: &dyn AgentHandle,
+    paths: &[PathBuf],
+    caller: &mut Caller,
+    cancel: &AtomicBool,
+) -> Result<CopyReport> {
+    let plan = dropplan::plan(paths)?;
+    plan.check_space(agent.stats()?.disk_free_kb)?;
+    let total = plan.total_bytes;
+    agent.copy_in(&plan, &mut |done| {
+        !cancel.load(Ordering::SeqCst) && caller.progress(done, total)
+    })
+}
+
 /// Shuts the machine down on another thread and keeps answering requests
 /// meanwhile, so `petri list` still shows a sandbox whose guest is slow to stop.
 fn shut_down(
@@ -315,8 +364,8 @@ fn shut_down(
             };
             match request {
                 Request::Status | Request::Stop { .. } => caller.reply(&Ok(session.current())),
-                Request::Screenshot { .. } => {
-                    caller.reply(&Err(Error::Engine("the sandbox is closing".into())));
+                Request::Screenshot { .. } | Request::Stats | Request::CopyIn { .. } => {
+                    caller.reply::<Status>(&Err(Error::Engine("the sandbox is closing".into())));
                 }
             }
         }

@@ -22,6 +22,9 @@ pub struct Receiver {
     /// The top-level name of the copy in progress, as the agent picked it.
     copy: Option<String>,
     file: Option<Incoming>,
+    /// Set when a file's data failed: its remaining chunks are dropped
+    /// without answers until the host's next message.
+    failed: bool,
 }
 
 fn error(code: ErrorCode, detail: impl Into<String>) -> Option<GuestMsg> {
@@ -45,16 +48,26 @@ impl Receiver {
             desktop,
             copy: None,
             file: None,
+            failed: false,
         }
     }
 
-    /// Handles one frame and returns the answer, if the frame needs one.
-    /// Chunks are answered only when they fail.
+    /// Handles one frame and returns the answer. Every message gets exactly
+    /// one answer; a chunk gets one only when it fails, and the chunks after
+    /// a failure get none.
     pub fn handle(&mut self, frame: Frame) -> Option<GuestMsg> {
         match frame {
-            Frame::Chunk(data) => self.chunk(&data),
+            Frame::Chunk(_) if self.failed => None,
+            Frame::Chunk(data) => {
+                let answer = self.chunk(&data);
+                self.failed = answer.is_some();
+                answer
+            }
             Frame::Msg(bytes) => match decode::<HostMsg>(&bytes) {
-                Ok(msg) => self.message(msg),
+                Ok(msg) => {
+                    self.failed = false;
+                    self.message(msg)
+                }
                 Err(e) => {
                     self.drop_file();
                     error(ErrorCode::Protocol, e.to_string())
@@ -120,7 +133,7 @@ impl Receiver {
                             written: 0,
                             hasher: Sha256::new(),
                         });
-                        None
+                        Some(GuestMsg::Ok)
                     }
                     Err(e) => error(io_code(&e), e.to_string()),
                 }
@@ -276,7 +289,7 @@ mod tests {
                 path: path.into(),
                 size: data.len() as u64
             })),
-            None
+            Some(GuestMsg::Ok)
         );
         for chunk in data.chunks(1000) {
             assert_eq!(r.handle(Frame::Chunk(chunk.to_vec())), None);
@@ -452,6 +465,14 @@ mod tests {
             "{answer:?}"
         );
         assert!(entries(dir.path()).is_empty());
+        // The rest of that file's data is dropped without more answers, so
+        // the host sees one error, not one per chunk.
+        assert_eq!(r.handle(Frame::Chunk(b"d".to_vec())), None);
+        assert_eq!(r.handle(Frame::Chunk(b"e".to_vec())), None);
+        assert!(matches!(
+            r.handle(msg(HostMsg::FileEnd { sha256: sum(b"") })),
+            Some(GuestMsg::Error { .. })
+        ));
         // Less data than announced fails at FileEnd.
         r.handle(msg(HostMsg::FileBegin {
             path: "f".into(),

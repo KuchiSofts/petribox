@@ -5,11 +5,13 @@
 //! and one answer, each a single line of JSON. The answer is a `Status`, or
 //! `{"error": {"code": ..., "message": ...}}`.
 
+use crate::dropplan::CopyReport;
 use crate::engine::GuestFacts;
 use crate::os::{UnixListener, UnixStream};
 use crate::paths::scrub;
 use crate::spec::GuestOs;
 use crate::{Error, Result};
+use petribox_proto::GuestStats;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -67,6 +69,13 @@ pub enum Request {
     /// Save what the guest's screen shows as a PNG file at `path`.
     Screenshot {
         path: PathBuf,
+    },
+    /// CPU, memory and disk numbers from the guest agent.
+    Stats,
+    /// Copy these host files and folders onto the guest's Desktop. The
+    /// answer is a stream of progress lines, then a `CopyReport`.
+    CopyIn {
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -130,9 +139,9 @@ pub fn request(run_dir: &Path, req: &Request, timeout: Duration) -> Result<Statu
     decode_reply(&answer)
 }
 
-fn encode_reply(answer: &Result<Status>) -> String {
+fn encode_reply<T: Serialize>(answer: &Result<T>) -> String {
     match answer {
-        Ok(status) => serde_json::to_string(status).expect("a status holds plain data"),
+        Ok(value) => serde_json::to_string(value).expect("answers hold plain data"),
         Err(error) => {
             let message = scrub(&error.to_string());
             json!({"error": {"code": error.code(), "message": message}}).to_string()
@@ -140,7 +149,7 @@ fn encode_reply(answer: &Result<Status>) -> String {
     }
 }
 
-fn decode_reply(line: &str) -> Result<Status> {
+fn decode_reply<T: serde::de::DeserializeOwned>(line: &str) -> Result<T> {
     let strange = || Error::Engine("the sandbox sent an answer that makes no sense".into());
     let value: Value = serde_json::from_str(line).map_err(|_| strange())?;
     if let Some(error) = value.get("error") {
@@ -157,11 +166,95 @@ pub(crate) struct Caller(UnixStream);
 
 impl Caller {
     /// Sends the answer. A caller that has gone away is not an error.
-    pub(crate) fn reply(mut self, answer: &Result<Status>) {
+    pub(crate) fn reply<T: Serialize>(mut self, answer: &Result<T>) {
         let mut line = encode_reply(answer);
         line.push('\n');
         let _ = self.0.write_all(line.as_bytes());
     }
+
+    /// Sends a progress line of a copy. `false` means the caller has gone.
+    pub(crate) fn progress(&mut self, done: u64, total: u64) -> bool {
+        let mut line = json!({"progress": {"done": done, "total": total}}).to_string();
+        line.push('\n');
+        self.0.write_all(line.as_bytes()).is_ok()
+    }
+}
+
+/// Asks the guest agent for CPU, memory and disk numbers.
+pub fn stats(run_dir: &Path, timeout: Duration) -> Result<GuestStats> {
+    let (mut stream, failed) = connect(run_dir, &Request::Stats, timeout)?;
+    let answer = read_line(&mut stream).map_err(&failed)?;
+    if answer.is_empty() {
+        return Err(gone(run_dir));
+    }
+    decode_reply(&answer)
+}
+
+/// How long a copy may go without a progress line before it counts as stuck.
+const COPY_SILENCE: Duration = Duration::from_secs(60);
+
+/// Copies host files and folders onto the guest's Desktop. `on_progress`
+/// gets the bytes sent and the total, and returns `false` to cancel: the
+/// connection is closed and the supervisor stops the copy.
+pub fn copy_in(
+    run_dir: &Path,
+    paths: &[PathBuf],
+    on_progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<CopyReport> {
+    let req = Request::CopyIn {
+        paths: paths.to_vec(),
+    };
+    let (mut stream, failed) = connect(run_dir, &req, COPY_SILENCE)?;
+    loop {
+        let line = read_line(&mut stream).map_err(&failed)?;
+        if line.is_empty() {
+            return Err(gone(run_dir));
+        }
+        let value: Value = serde_json::from_str(&line)
+            .map_err(|_| Error::Engine("the sandbox sent an answer that makes no sense".into()))?;
+        if let Some(progress) = value.get("progress") {
+            let done = progress["done"].as_u64().unwrap_or(0);
+            let total = progress["total"].as_u64().unwrap_or(0);
+            if !on_progress(done, total) {
+                return Err(Error::Cancelled);
+            }
+            continue;
+        }
+        return decode_reply(&line);
+    }
+}
+
+fn gone(run_dir: &Path) -> Error {
+    let id = run_dir.file_name().unwrap_or_default().to_string_lossy();
+    Error::NoSuchSandbox(id.to_string())
+}
+
+/// Connects and sends `req`. Gives the stream and how to explain its errors.
+fn connect(
+    run_dir: &Path,
+    req: &Request,
+    timeout: Duration,
+) -> Result<(UnixStream, impl Fn(io::Error) -> Error)> {
+    let id = run_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let failed = move |error: io::Error| {
+        if timed_out(&error) {
+            Error::Timeout(format!("waiting for sandbox {id} to answer"))
+        } else {
+            Error::io(format!("talking to sandbox {id}"), error)
+        }
+    };
+    let timeout = Some(timeout.max(Duration::from_millis(1)));
+    let mut stream = UnixStream::connect(run_dir.join(SOCKET_FILE)).map_err(|_| gone(run_dir))?;
+    stream.set_read_timeout(timeout).map_err(&failed)?;
+    stream.set_write_timeout(timeout).map_err(&failed)?;
+    let mut line = serde_json::to_string(req).expect("a request holds plain data");
+    line.push('\n');
+    stream.write_all(line.as_bytes()).map_err(&failed)?;
+    Ok((stream, failed))
 }
 
 /// Reads the one request a connection carries. Something that is not a
@@ -178,7 +271,7 @@ fn read_request(mut stream: UnixStream) -> Option<(Request, Caller)> {
     match serde_json::from_str(&line) {
         Ok(request) => Some((request, Caller(stream))),
         Err(_) => {
-            Caller(stream).reply(&Err(Error::Unsupported("this request".into())));
+            Caller(stream).reply::<Status>(&Err(Error::Unsupported("this request".into())));
             None
         }
     }
@@ -306,7 +399,7 @@ mod tests {
 
     #[test]
     fn a_status_reply_comes_back_whole() {
-        let back = decode_reply(&encode_reply(&Ok(status()))).unwrap();
+        let back = decode_reply::<Status>(&encode_reply(&Ok(status()))).unwrap();
         assert_eq!(back.facts, status().facts);
         assert_eq!(
             (back.state, back.start_ms, back.pid, back.uptime_s),
@@ -322,7 +415,7 @@ mod tests {
             Error::Timeout("waiting".into()),
         ] {
             let (code, text) = (error.code(), error.to_string());
-            let back = decode_reply(&encode_reply(&Err(error))).unwrap_err();
+            let back = decode_reply::<Status>(&encode_reply::<Status>(&Err(error))).unwrap_err();
             assert_eq!((back.code(), back.to_string()), (code, text));
         }
     }
@@ -330,7 +423,7 @@ mod tests {
     #[test]
     fn a_reply_that_makes_no_sense_is_an_error() {
         for line in ["", "hello", "{}", r#"{"error":7}"#, r#"{"state":"ready"}"#] {
-            assert!(decode_reply(line).is_err(), "{line}");
+            assert!(decode_reply::<Status>(line).is_err(), "{line}");
         }
     }
 }

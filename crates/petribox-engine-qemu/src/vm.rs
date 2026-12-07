@@ -1,10 +1,11 @@
 //! Starts QEMU for one sandbox and controls it while it runs.
 
+use crate::agent::AgentLink;
 use crate::args::{Firmware, Tuning, VmFiles, build_args};
 use crate::locate::QemuInstall;
 use crate::qmp::QmpClient;
 use crate::ready::GuestPort;
-use petribox_core::engine::{Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
+use petribox_core::engine::{AgentHandle, Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
 use petribox_core::images::{BootFiles, boot_files, load_manifest};
 use petribox_core::os::{self, KillOnDropJob, UnixStream};
 use petribox_core::paths::DataPaths;
@@ -16,6 +17,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::Child;
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -156,6 +158,7 @@ impl QemuEngine {
                 _job: job,
                 qmp,
                 port,
+                agent: None,
             }),
             // QEMU can open its socket and then end, for example when the
             // accelerator is missing. Its own words say more than ours.
@@ -226,7 +229,7 @@ impl Engine for QemuEngine {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             cpu_name: true,
-            agent: false,
+            agent: true,
             snapshot_start: false,
         }
     }
@@ -257,6 +260,7 @@ pub struct QemuVm {
     _job: KillOnDropJob,
     qmp: QmpClient<UnixStream>,
     port: GuestPort<UnixStream>,
+    agent: Option<Arc<AgentLink<UnixStream>>>,
 }
 
 impl QemuVm {
@@ -287,11 +291,25 @@ impl Vm for QemuVm {
     }
 
     fn poll_ready(&mut self) -> Result<Option<GuestFacts>> {
-        self.port.poll_ready()
+        let facts = self.port.poll_ready()?;
+        if facts.is_some() && self.port.agent_version().is_some() && self.agent.is_none() {
+            // From here on the agent link owns the port; nothing else reads it.
+            let stream = self
+                .port
+                .stream()
+                .try_clone()
+                .map_err(|e| Error::io("opening the guest agent's port", e))?;
+            self.agent = Some(Arc::new(AgentLink::new(stream, self.port.take_buffer())));
+        }
+        Ok(facts)
     }
 
     fn agent_version(&self) -> Option<u32> {
         self.port.agent_version()
+    }
+
+    fn agent(&self) -> Option<Arc<dyn AgentHandle>> {
+        self.agent.clone().map(|link| link as Arc<dyn AgentHandle>)
     }
 
     fn try_wait_exit(&mut self) -> Result<Option<i32>> {
@@ -407,7 +425,7 @@ mod tests {
     fn capabilities_of_this_engine() {
         let engine = engine_in(&DataPaths { root: "D".into() });
         let c = engine.capabilities();
-        assert!(c.cpu_name && !c.agent && !c.snapshot_start);
+        assert!(c.cpu_name && c.agent && !c.snapshot_start);
     }
 
     #[test]

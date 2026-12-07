@@ -231,6 +231,39 @@ fn screenshot_unknown_id() {
 }
 
 #[test]
+fn copy_unknown_id() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("drop.txt");
+    std::fs::write(&file, "x").unwrap();
+    petri(d.path())
+        .args(["copy", "nope1234"])
+        .arg(&file)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("no sandbox with id nope1234"));
+}
+
+#[test]
+fn copy_needs_a_path() {
+    let d = tempfile::tempdir().unwrap();
+    petri(d.path()).args(["copy", "aaaa0000"]).assert().code(2);
+}
+
+#[test]
+fn copy_unknown_id_in_json() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("drop.txt");
+    std::fs::write(&file, "x").unwrap();
+    let out = petri(d.path())
+        .args(["copy", "--json", "nope1234"])
+        .arg(&file)
+        .assert()
+        .code(1);
+    let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(json["error"]["code"], "no_such_sandbox");
+}
+
+#[test]
 fn reset_unknown_name() {
     let d = tempfile::tempdir().unwrap();
     let run = petri(d.path())
@@ -299,7 +332,7 @@ fn supervise_is_not_in_the_help() {
     let help = petri(d.path()).arg("--help").assert().success();
     let text = String::from_utf8(help.get_output().stdout.clone()).unwrap();
     assert!(
-        text.contains("screenshot") && !text.contains("supervise"),
+        text.contains("screenshot") && text.contains("copy") && !text.contains("supervise"),
         "{text}"
     );
 }

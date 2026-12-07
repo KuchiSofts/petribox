@@ -72,8 +72,22 @@ mod linux {
         write_frame(port, &Frame::Msg(encode(msg)))
     }
 
+    /// The port can come up as a terminal, which turns a line end into a
+    /// carriage return and line end, and reads bytes such as 0x03 and 0x04
+    /// as control keys. The protocol is binary, so a terminal is switched to
+    /// raw mode.
+    fn raw_mode(port: &fs::File) -> io::Result<()> {
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        let Ok(mut settings) = tcgetattr(port) else {
+            return Ok(()); // not a terminal: nothing to change
+        };
+        settings.make_raw();
+        tcsetattr(port, OptionalActions::Now, &settings).map_err(io::Error::from)
+    }
+
     pub fn run() -> io::Result<()> {
         let mut port = OpenOptions::new().read(true).write(true).open(PORT)?;
+        raw_mode(&port)?;
         let desktop = desktop();
         port.write_all(format!("{MAGIC_LINE}\n").as_bytes())?;
         let facts = facts::from_proc(&read("/proc/cpuinfo"), &read("/proc/meminfo"), nics());

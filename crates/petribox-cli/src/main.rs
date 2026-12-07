@@ -34,6 +34,8 @@ enum Command {
     Reset(cmd::reset::Args),
     /// Save a picture of a sandbox's screen
     Screenshot(cmd::screenshot::Args),
+    /// Copy files and folders onto a sandbox's Desktop
+    Copy(cmd::copy::Args),
     #[command(hide = true)]
     Supervise,
 }
@@ -49,6 +51,7 @@ fn main() -> ExitCode {
         Command::Stop(args) => finish(args.json, cmd::stop::run(&args)),
         Command::Reset(args) => finish(args.json, cmd::reset::run(&args)),
         Command::Screenshot(args) => finish(args.json, cmd::screenshot::run(&args)),
+        Command::Copy(args) => finish(args.json, cmd::copy::run(&args)),
         Command::Supervise => cmd::supervise::run(started),
     }
 }

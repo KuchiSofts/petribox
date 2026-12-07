@@ -119,6 +119,15 @@ impl<S: Read> GuestPort<S> {
         self.agent
     }
 
+    pub fn stream(&self) -> &S {
+        &self.stream
+    }
+
+    /// The bytes read past the hello, which belong to the agent link.
+    pub fn take_buffer(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buffer)
+    }
+
     /// The guest's ready report, if it has arrived: a `READY` line from an
     /// image without the agent, or the agent's `Hello`. Reads from the
     /// stream at most once.

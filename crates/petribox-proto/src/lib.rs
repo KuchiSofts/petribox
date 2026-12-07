@@ -10,7 +10,7 @@ pub mod path;
 
 pub use frame::{Frame, FrameReader, ProtoError, take_frame, write_frame};
 pub use msg::{AgentFacts, ErrorCode, GuestMsg, GuestStats, HostMsg, decode, encode};
-pub use path::{PathError, check_relative, unique_name};
+pub use path::{MAX_NAME, PathError, check_relative, unique_name};
 
 /// The agent writes this line, and a line end, before its first frame.
 /// Images from step 1 send `READY ...` lines instead.

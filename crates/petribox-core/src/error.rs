@@ -29,6 +29,14 @@ pub enum Error {
     PathTooLong(usize),
     #[error("engine: {0}")]
     Engine(String),
+    #[error("not enough free space in the sandbox: {0}")]
+    NoSpace(String),
+    #[error("cancelled")]
+    Cancelled,
+    #[error(
+        "this sandbox's image has no guest agent. Rebuild the image to copy files in: `petri image remove ubuntu`, then `petri image build ubuntu`."
+    )]
+    AgentMissing,
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -43,7 +51,7 @@ pub enum Error {
 }
 
 /// Every value `Error::code` can give.
-const CODES: [&str; 12] = [
+const CODES: [&str; 15] = [
     "config",
     "unsupported",
     "missing_engine",
@@ -56,6 +64,9 @@ const CODES: [&str; 12] = [
     "path_too_long",
     "engine",
     "io",
+    "no_space",
+    "cancelled",
+    "agent_missing",
 ];
 
 impl Error {
@@ -73,6 +84,9 @@ impl Error {
             Error::Checksum(_) => "checksum",
             Error::PathTooLong(_) => "path_too_long",
             Error::Engine(_) => "engine",
+            Error::NoSpace(_) => "no_space",
+            Error::Cancelled => "cancelled",
+            Error::AgentMissing => "agent_missing",
             Error::Io { .. } => "io",
             Error::Remote { code, .. } => code,
         }

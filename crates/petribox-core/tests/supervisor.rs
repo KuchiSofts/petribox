@@ -2,14 +2,16 @@
 //! virtual machine.
 
 use petribox_core::config::resolve;
-use petribox_core::control::{Request, State, Status, request};
-use petribox_core::engine::{Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
+use petribox_core::control::{Request, State, Status, copy_in, request, stats};
+use petribox_core::dropplan::{CopyReport, DropPlan};
+use petribox_core::engine::{AgentHandle, Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
 use petribox_core::os::UnixStream;
 use petribox_core::paths::DataPaths;
 use petribox_core::rundir::{RunDir, list_ids};
 use petribox_core::spec::{GuestOs, VmSpec};
 use petribox_core::supervisor::{GRACEFUL_WAIT, Supervise, supervise};
 use petribox_core::{Error, Result};
+use petribox_proto::GuestStats;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::ops::Deref;
@@ -29,6 +31,9 @@ struct FakeEngine {
     fail_launch: bool,
     fail_overlay: bool,
     agent: Option<u32>,
+    /// How long each of the 20 steps of a fake copy takes.
+    copy_step_ms: u64,
+    copy_cancelled: Arc<AtomicBool>,
     fail_screenshot: bool,
     shutdown_takes: Duration,
     shutdowns: Arc<Mutex<Vec<ShutdownMode>>>,
@@ -142,6 +147,14 @@ impl Vm for FakeVm {
         self.reported.then_some(self.engine.agent).flatten()
     }
 
+    fn agent(&self) -> Option<Arc<dyn AgentHandle>> {
+        self.agent_version()?;
+        Some(Arc::new(FakeAgent {
+            step: Duration::from_millis(self.engine.copy_step_ms),
+            cancelled: self.engine.copy_cancelled.clone(),
+        }))
+    }
+
     fn try_wait_exit(&mut self) -> Result<Option<i32>> {
         let ended = self
             .engine
@@ -169,6 +182,49 @@ impl Vm for FakeVm {
 impl Drop for FakeVm {
     fn drop(&mut self) {
         self.engine.vms_alive.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+const FAKE_STATS: GuestStats = GuestStats {
+    cpu_percent: 12.5,
+    mem_used_kb: 600_000,
+    mem_total_kb: 4_000_000,
+    disk_free_kb: 9_000_000,
+};
+
+struct FakeAgent {
+    step: Duration,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl AgentHandle for FakeAgent {
+    fn stats(&self) -> Result<GuestStats> {
+        Ok(FAKE_STATS)
+    }
+
+    fn copy_in(
+        &self,
+        plan: &DropPlan,
+        progress: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<CopyReport> {
+        for step in 1..=20 {
+            thread::sleep(self.step);
+            if !progress(plan.total_bytes * step / 20) {
+                self.cancelled.store(true, Ordering::SeqCst);
+                return Err(Error::Cancelled);
+            }
+        }
+        let names = plan
+            .items
+            .iter()
+            .filter(|item| !item.guest.contains('/'))
+            .map(|item| item.guest.clone())
+            .collect();
+        Ok(CopyReport {
+            names,
+            bytes: plan.total_bytes,
+            skipped: plan.skipped.clone(),
+        })
     }
 }
 
@@ -317,6 +373,104 @@ fn the_agent_version_reaches_the_status() {
     let old = FakeEngine::ready_then_exit(50, 300);
     let last = supervise(job(&paths, &old, spec()), &mut |_| {}).unwrap();
     assert_eq!(last.agent, None, "an image without the agent reports none");
+}
+
+#[test]
+fn copy_in_streams_progress_then_the_report() {
+    let paths = setup();
+    let eng = FakeEngine {
+        agent: Some(1),
+        copy_step_ms: 10,
+        ..FakeEngine::ready_forever(50)
+    };
+    let file = paths.root.join("drop.txt");
+    fs::write(&file, "hello").unwrap();
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let mut seen = vec![];
+        let report = copy_in(
+            &paths.run().join(&id),
+            &[file.clone()],
+            &mut |done, total| {
+                seen.push((done, total));
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(report.names, ["drop.txt"]);
+        assert_eq!(report.bytes, 5);
+        assert!(!seen.is_empty());
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "{seen:?}");
+        assert!(seen.iter().all(|(_, total)| *total == 5), "{seen:?}");
+        // The supervisor still answers while nothing is copied.
+        assert_eq!(
+            ask(&paths, &id, &Request::Status).unwrap().state,
+            State::Ready
+        );
+    });
+}
+
+#[test]
+fn a_caller_that_hangs_up_cancels_the_copy() {
+    let paths = setup();
+    let eng = FakeEngine {
+        agent: Some(1),
+        copy_step_ms: 100,
+        ..FakeEngine::ready_forever(50)
+    };
+    let file = paths.root.join("drop.txt");
+    fs::write(&file, "hello").unwrap();
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let answer = copy_in(&paths.run().join(&id), &[file.clone()], &mut |_, _| false);
+        assert_eq!(answer.unwrap_err().code(), "cancelled");
+        let deadline = Instant::now() + 5 * SECOND;
+        while !eng.copy_cancelled.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the copy went on after the caller left"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
+#[test]
+fn a_copy_of_a_missing_file_is_an_io_error() {
+    let paths = setup();
+    let eng = FakeEngine {
+        agent: Some(1),
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let gone = paths.root.join("gone.txt");
+        let answer = copy_in(&paths.run().join(&id), &[gone], &mut |_, _| true);
+        assert_eq!(answer.unwrap_err().code(), "io");
+    });
+}
+
+#[test]
+fn stats_without_an_agent_is_unsupported() {
+    let paths = setup();
+    let old = FakeEngine::ready_forever(50);
+    while_running(&paths, &old, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let answer = stats(&paths.run().join(&id), SECOND);
+        assert_eq!(answer.unwrap_err().code(), "agent_missing");
+        let file = paths.root.join("x.txt");
+        fs::write(&file, "x").unwrap();
+        let answer = copy_in(&paths.run().join(&id), &[file], &mut |_, _| true);
+        assert_eq!(answer.unwrap_err().code(), "agent_missing");
+    });
+    let eng = FakeEngine {
+        agent: Some(1),
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        assert_eq!(stats(&paths.run().join(&id), SECOND).unwrap(), FAKE_STATS);
+    });
 }
 
 #[test]

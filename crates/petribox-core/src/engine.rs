@@ -2,10 +2,13 @@
 //! knows a sandbox only through these two traits.
 
 use crate::Result;
+use crate::dropplan::{CopyReport, DropPlan};
 use crate::rundir::RunDir;
 use crate::spec::VmSpec;
+use petribox_proto::GuestStats;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// What an engine can do, so a request for something it cannot do is
@@ -66,6 +69,12 @@ pub trait Vm: Send {
         None
     }
 
+    /// A handle to the guest agent that other threads can use, once the
+    /// agent has said hello.
+    fn agent(&self) -> Option<Arc<dyn AgentHandle>> {
+        None
+    }
+
     /// The engine's exit code if it has ended.
     fn try_wait_exit(&mut self) -> Result<Option<i32>>;
 
@@ -74,4 +83,14 @@ pub trait Vm: Send {
 
     /// Returns once the engine process is gone.
     fn shutdown(&mut self, mode: ShutdownMode) -> Result<()>;
+}
+
+/// The guest agent of a running sandbox. Calls from several threads take
+/// turns; a copy holds the agent until it ends.
+pub trait AgentHandle: Send + Sync {
+    fn stats(&self) -> Result<GuestStats>;
+    /// Copies `plan` onto the guest's Desktop. `progress` gets the bytes sent
+    /// so far and returns `false` to cancel, which gives `Error::Cancelled`.
+    fn copy_in(&self, plan: &DropPlan, progress: &mut dyn FnMut(u64) -> bool)
+    -> Result<CopyReport>;
 }
