@@ -136,6 +136,7 @@ fn progress_printer() -> impl FnMut(u64, Option<u64>) {
 /// Returns whether this PC is ready.
 pub fn run(args: &Args) -> Result<bool> {
     let paths = DataPaths::resolve(&|key| std::env::var(key).ok())?;
+    paths.create_root()?;
     // With `--json` a program is reading, so nothing may be asked.
     let can_ask = !args.json && std::io::stdin().is_terminal();
     let allowed = |question: &str| args.yes || (can_ask && confirm(question));

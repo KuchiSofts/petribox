@@ -107,7 +107,7 @@ A virtual machine is a strong wall, and it is not a proof: a bug in QEMU or in t
 
 ## Where files go
 
-Everything lives in one folder: `%LOCALAPPDATA%\vmsandbox` on Windows. It holds the engine, the images, the disks of sandboxes that keep their data, and a `run` folder for the sandboxes that are running. Set `VSB_HOME` to use another folder. Delete the folder to remove everything.
+Everything lives in one folder: `%LOCALAPPDATA%\vmsandbox` on Windows. It holds the engine, the images, the disks of sandboxes that keep their data, and a `run` folder for the sandboxes that are running. Set `VSB_HOME` to use another folder. When `vsb` creates the folder, only your Windows account can open it, so other accounts on the PC cannot read your sandboxes or swap the engine or images. Delete the folder to remove everything.
 
 If `vsb` or the PC crashes, the next `vsb list` or `vsb stop` cleans up what the dead sandbox left behind.
 

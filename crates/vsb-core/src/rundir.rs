@@ -35,19 +35,17 @@ impl RunDir {
     /// current user only, and takes its lock.
     pub fn create(paths: &DataPaths) -> Result<RunDir> {
         const CONTEXT: &str = "creating the run folder";
+        paths.create_root()?;
         let run = paths.run();
         fs::create_dir_all(&run).map_err(|e| Error::io(CONTEXT, e))?;
         for _ in 0..CREATE_ATTEMPTS {
             let id = random_id();
             let path = run.join(&id);
-            match fs::create_dir(&path) {
+            // Private from the start, also where the data folder is not.
+            match os::create_private_dir(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::io(CONTEXT, e)),
-            }
-            if let Err(error) = os::restrict_to_current_user(&path) {
-                let _ = fs::remove_dir(&path);
-                return Err(error);
             }
             let lock = File::options()
                 .write(true)
@@ -177,6 +175,18 @@ mod tests {
     use std::fs::{self, File};
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    #[cfg(windows)]
+    fn the_first_run_folder_makes_the_data_folder_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = DataPaths {
+            root: dir.path().join("data"),
+        };
+        let run = RunDir::create(&p).unwrap();
+        assert_eq!(crate::os::access_entries(&p.root).len(), 1);
+        assert_eq!(crate::os::access_entries(&run.path).len(), 1);
+    }
 
     fn paths() -> (tempfile::TempDir, DataPaths) {
         let d = tempfile::tempdir().unwrap();

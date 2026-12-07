@@ -2,7 +2,6 @@
 //! yet, so this holds only what keeps the core compiling there.
 
 use crate::{Error, Result};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -34,11 +33,12 @@ pub fn own_process_group(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
-/// Leaves the current user as the only account with access to `dir`.
-pub fn restrict_to_current_user(dir: &Path) -> Result<()> {
+/// Makes the folder `dir` with access for the current user only. Fails
+/// with `AlreadyExists` when `dir` is there.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     const OWNER_ONLY: u32 = 0o700;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(OWNER_ONLY))
-        .map_err(|e| Error::io("setting folder permissions", e))
+    std::fs::DirBuilder::new().mode(OWNER_ONLY).create(dir)
 }
 
 pub fn run_elevated(_exe: &Path, _args: &[String]) -> Result<i32> {

@@ -206,6 +206,7 @@ fn build(os: GuestOs, json: bool) -> Result<bool> {
         return Err(Error::Unsupported(format!("building a {os} image")));
     }
     let paths = data_paths()?;
+    paths.create_root()?;
     check_not_built(&paths, os)?;
     let engine = engine(&paths)?;
     let mut progress = Progress::new();

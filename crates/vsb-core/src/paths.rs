@@ -33,6 +33,20 @@ impl DataPaths {
         Ok(DataPaths { root })
     }
 
+    /// Makes the data folder, with access for the current user only, when
+    /// it is not there yet. The folders above it are made as usual. A data
+    /// folder that is already there is left as it is.
+    pub fn create_root(&self) -> Result<()> {
+        const CONTEXT: &str = "creating the data folder";
+        if let Some(parent) = self.root.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io(CONTEXT, e))?;
+        }
+        match crate::os::create_private_dir(&self.root) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(Error::io(CONTEXT, e)),
+            _ => Ok(()),
+        }
+    }
+
     /// Engines that `vsb setup` installed.
     pub fn engines(&self) -> PathBuf {
         self.root.join("engines")
@@ -170,6 +184,33 @@ pub fn scrub(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Other accounts on the PC must not be able to swap QEMU, an image or
+    /// a kept disk, also when `VSB_HOME` is on a drive where every account
+    /// may write.
+    #[test]
+    fn the_data_folder_is_made_private_when_it_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: dir.path().join("a").join("data"),
+        };
+        paths.create_root().unwrap();
+        assert!(paths.root.is_dir());
+        #[cfg(windows)]
+        assert_eq!(crate::os::access_entries(&paths.root).len(), 1);
+        paths.create_root().unwrap();
+    }
+
+    #[test]
+    fn a_data_folder_that_is_there_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: dir.path().to_path_buf(),
+        };
+        std::fs::write(dir.path().join("keep"), "x").unwrap();
+        paths.create_root().unwrap();
+        assert!(dir.path().join("keep").is_file());
+    }
+
     use super::*;
     use crate::Error;
     use crate::spec::GuestOs;

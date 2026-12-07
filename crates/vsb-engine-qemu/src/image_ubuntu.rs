@@ -297,6 +297,7 @@ pub fn build_ubuntu(
     progress: &mut dyn FnMut(BuildStage),
 ) -> Result<ImageManifest> {
     let dir = paths.image_dir(OS);
+    paths.create_root()?;
     fs::create_dir_all(&dir).map_err(|e| Error::io("creating the image folder", e))?;
     let _lock = lock_sandbox(&dir, BUILD_LOCK)?;
     check_not_built(paths, OS)?;
