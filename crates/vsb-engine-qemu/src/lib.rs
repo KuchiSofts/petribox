@@ -2,3 +2,4 @@
 //! version 2); this crate only starts it and talks to it over its sockets.
 
 pub mod locate;
+pub mod qmp;

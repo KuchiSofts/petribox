@@ -903,6 +903,7 @@ dependencies = [
 name = "vsb-engine-qemu"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tempfile",
  "vsb-core",
 ]
