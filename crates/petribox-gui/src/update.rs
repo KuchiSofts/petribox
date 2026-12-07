@@ -11,6 +11,8 @@ pub const LATEST_URL: &str = "https://api.github.com/repos/KuchiSofts/petribox/r
 /// Release pages are only ever opened from here.
 pub const RELEASES: &str = "https://github.com/KuchiSofts/petribox/releases/";
 const DAY_S: u64 = 24 * 60 * 60;
+/// The only thing the request says about who asks.
+const CLIENT: &str = concat!("Petribox/", env!("CARGO_PKG_VERSION"));
 
 /// A release newer than this build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +79,7 @@ pub fn should_check(settings: &Settings, now: u64) -> bool {
 pub fn start(ctx: egui::Context) -> Receiver<Option<Release>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let found = petribox_core::fetch::fetch_text(LATEST_URL)
+        let found = petribox_core::fetch::fetch_text_as(LATEST_URL, CLIENT)
             .ok()
             .and_then(|json| parse_latest(&json))
             .filter(|(tag, _)| newer(env!("CARGO_PKG_VERSION"), tag))

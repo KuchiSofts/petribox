@@ -27,7 +27,9 @@ jobs:
       - name: Tests
         run: cargo test --workspace
       - name: Build
-        run: cargo build --release --locked -p petribox-cli
+        run: cargo build --release --locked -p petribox-cli -p petribox-gui
+      - name: Build the guest agent (static Linux, musl)
+        run: cargo xtask agent
       - name: Package
         shell: pwsh
         env:
@@ -35,7 +37,9 @@ jobs:
         run: |
           $name = "petribox-$env:TAG-windows-x64"
           New-Item -ItemType Directory -Path "dist/$name" | Out-Null
-          Copy-Item target/release/petri.exe, README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md "dist/$name/"
+          Copy-Item target/release/Petribox.exe, target/release/petri.exe, `
+            target/x86_64-unknown-linux-musl/release/petribox-agent, `
+            README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md "dist/$name/"
           Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
           $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -FilePath dist/SHA256SUMS -Encoding ascii -NoNewline

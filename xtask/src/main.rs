@@ -2,6 +2,7 @@
 
 mod agent;
 mod bench;
+mod budget;
 mod privacy;
 
 use std::path::Path;
@@ -9,7 +10,8 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: cargo xtask privacy-check [--staged]
        cargo xtask bench-start [--runs 10]
-       cargo xtask agent";
+       cargo xtask agent
+       cargo xtask budget [--minutes 30]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,6 +21,19 @@ fn main() -> ExitCode {
             Ok(_) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("bench-start: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("budget") => match budget::budget(repo_root(), &args[1..]) {
+            Ok(verdict) if verdict.problems.is_empty() => ExitCode::SUCCESS,
+            Ok(verdict) => {
+                for problem in &verdict.problems {
+                    eprintln!("budget: {problem}");
+                }
+                ExitCode::FAILURE
+            }
+            Err(error) => {
+                eprintln!("budget: {error}");
                 ExitCode::FAILURE
             }
         },

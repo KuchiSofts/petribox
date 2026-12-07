@@ -76,13 +76,19 @@ fn https_only(url: &str) -> bool {
 }
 
 fn agent(url: &str) -> ureq::Agent {
+    agent_as(url, CLIENT_NAME)
+}
+
+/// `client` is the whole user agent: a program name and version, nothing
+/// about the user or the PC.
+fn agent_as(url: &str, client: &str) -> ureq::Agent {
     // The operating system's own TLS code and certificate store.
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier)
         .build();
     ureq::Agent::config_builder()
-        .user_agent(CLIENT_NAME)
+        .user_agent(client)
         .https_only(https_only(url))
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_recv_response(Some(RESPONSE_TIMEOUT))
@@ -197,8 +203,13 @@ fn url_file_name(url: &str) -> &str {
 
 /// Downloads a small text file such as a checksum list.
 pub fn fetch_text(url: &str) -> Result<String> {
+    fetch_text_as(url, CLIENT_NAME)
+}
+
+/// [`fetch_text`] with `client` as the user agent, such as `Petribox/0.2.0`.
+pub fn fetch_text_as(url: &str, client: &str) -> Result<String> {
     let context = format!("downloading {}", url_file_name(url));
-    let mut response = agent(url)
+    let mut response = agent_as(url, client)
         .get(url)
         .call()
         .map_err(|e| request_error(&context, e))?;
@@ -512,6 +523,19 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    #[test]
+    fn fetch_text_as_names_only_the_given_client() {
+        let server = serve_status("200 OK", b"{}".to_vec(), 2);
+        assert_eq!(fetch_text_as(&server.url, "Petribox/9.8.7").unwrap(), "{}");
+        let requests = server.requests.lock().unwrap();
+        assert!(
+            requests[0].contains("user-agent: petribox/9.8.7\r\n"),
+            "{}",
+            requests[0]
+        );
+        assert!(!requests[0].contains("cookie"), "{}", requests[0]);
     }
 
     #[test]
