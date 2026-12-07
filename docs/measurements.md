@@ -83,3 +83,16 @@ Measured on 2026-12-07 with the app's copy job and the guest agent, into a runni
 |------|--------|------|
 | A folder named "תיקיית בדיקה" with one file, and a 1 GB file | both on the guest Desktop with the same names, nothing skipped | same names |
 | Speed of the 1 GB file | 70.6 MB/s (14.5 s) | at least 30 MB/s |
+
+## App budget over 30 minutes
+
+`cargo xtask budget --minutes 30` starts `Petribox run ubuntu`, measures the app's own process every 10 seconds, and copies a 50 MB folder into the sandbox every 2 minutes. The first 2 minutes after the desktop is ready are the idle period. Growth is the slope of a straight line through the private memory samples after the first 5 minutes. Measured on 2026-12-07 on the Ryzen 9 7950X desktop:
+
+| Measure | Result | Budget |
+|---|---|---|
+| CPU while the guest is idle | 0.18% of one core | under 1% |
+| Highest private memory | 126.7 MB | under 200 MB |
+| Memory growth after 5 minutes | 0.01 MB a minute | under 1 MB a minute |
+| Samples | 175 | |
+
+QEMU's own CPU and memory are not part of these numbers; they belong to the guest and are shown in the window's toolbar.

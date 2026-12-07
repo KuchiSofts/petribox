@@ -6,9 +6,32 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-The first version: Ubuntu sandboxes on Windows 11.
+The first version: Ubuntu sandboxes on Windows 11, in the Petribox window.
 
 ### Added
+
+- The Petribox app (`Petribox.exe`). It checks the PC, installs QEMU and
+  sets up a system after you click, shows each sandbox in its own window
+  with CPU and memory use, and remembers the last system and hardware.
+  Closing a throwaway sandbox's window deletes the sandbox after asking.
+- `petri run` shows the sandbox in the Petribox window when `Petribox.exe`
+  is next to `petri.exe`, and runs without a window otherwise.
+- Copy in: drop files and folders on the window, or use
+  `petri copy <id> <paths>`, to copy them onto the guest's Desktop. Links
+  inside folders are skipped and listed. Copying shows progress and can be
+  cancelled.
+- A small agent inside the guest reports the ready desktop, CPU and memory
+  use, and writes copied files. It accepts only plain relative paths under
+  the Desktop.
+- The `internet` network mode, now the default: the guest reaches public
+  internet addresses and never this PC, `localhost`, the local network or
+  any private address range. `--net none|internet|host` picks the mode;
+  `host` is the old behavior. A config file's `mode = "nat"` now means
+  `internet`.
+- Once a day at most, the app asks GitHub whether a newer release is out
+  and shows a link to it. `check_updates = false` in `settings.toml` turns
+  this off.
+- The release zip holds `Petribox.exe`, `petri.exe` and `petribox-agent`.
 
 - Ubuntu 26.04 desktop sandboxes on Windows 11, run by QEMU on the Windows
   hypervisor (WHPX).
