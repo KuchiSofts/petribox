@@ -237,6 +237,9 @@ fn connect(
     Ok((qmp, GuestPort::new(port_stream)))
 }
 
+/// How old the host's networks may get before the guest network reads them again.
+const HOST_NETS_EVERY: Duration = Duration::from_secs(5);
+
 /// Petribox's own guest network, which runs on a thread of its own until the
 /// sandbox is dropped or QEMU closes the link.
 struct Network {
@@ -253,7 +256,8 @@ fn start_network(link: UnixStream) -> Result<Network> {
     const CONTEXT: &str = "starting the guest network";
     let reader = link.try_clone().map_err(|e| Error::io(CONTEXT, e))?;
     let stop = Arc::new(AtomicBool::new(false));
-    let policy = Policy::new(os::host_ipv4_addresses());
+    // Read again every few seconds, so a VPN or a new Wi-Fi is covered.
+    let policy = Policy::watching(Arc::new(os::host_ipv4_networks), HOST_NETS_EVERY);
     let thread_stop = stop.clone();
     std::thread::Builder::new()
         .name("petribox-net".into())

@@ -99,8 +99,9 @@ fn loopback_server() -> (u16, Arc<AtomicUsize>) {
 
 /// The host's own non-loopback IPv4 address, if it has one.
 fn lan_address() -> Option<Ipv4Addr> {
-    os::host_ipv4_addresses()
+    os::host_ipv4_networks()
         .into_iter()
+        .map(|(ip, _)| ip)
         .find(|ip| !ip.is_loopback() && !ip.is_link_local())
 }
 

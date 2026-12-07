@@ -160,16 +160,36 @@ fn valid_sid(sid: &str) -> bool {
     sid.starts_with("S-1-") && digits_and_dashes
 }
 
-/// Every IPv4 address of the host's own network interfaces, so the guest
-/// network can refuse them.
-pub fn host_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
+/// The host's own IPv4 networks, so the guest network can refuse them:
+/// every interface address with its on-link prefix length, and every
+/// gateway as a /32.
+pub fn host_ipv4_networks() -> Vec<(std::net::Ipv4Addr, u8)> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
     };
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_IN};
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    /// The IPv4 address in a socket address, if it is one.
+    ///
+    /// SAFETY: `sockaddr` is null or points at a socket address that lives
+    /// as long as the call.
+    unsafe fn v4(sockaddr: *const SOCKADDR) -> Option<std::net::Ipv4Addr> {
+        // SAFETY: see above; an AF_INET address is a SOCKADDR_IN.
+        unsafe {
+            if sockaddr.is_null() || (*sockaddr).sa_family != AF_INET {
+                return None;
+            }
+            let v4 = &*sockaddr.cast::<SOCKADDR_IN>();
+            Some(std::net::Ipv4Addr::from(
+                v4.sin_addr.S_un.S_addr.to_ne_bytes(),
+            ))
+        }
+    }
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
     let mut size: u32 = 16 * 1024;
     for _ in 0..4 {
         // u64 items keep the buffer aligned for the structures written into it.
@@ -200,14 +220,17 @@ pub fn host_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
             while !adapter.is_null() {
                 let mut unicast = (*adapter).FirstUnicastAddress.cast_const();
                 while !unicast.is_null() {
-                    let sockaddr = (*unicast).Address.lpSockaddr;
-                    if !sockaddr.is_null() && (*sockaddr).sa_family == AF_INET {
-                        let v4 = &*sockaddr.cast::<SOCKADDR_IN>();
-                        found.push(std::net::Ipv4Addr::from(
-                            v4.sin_addr.S_un.S_addr.to_ne_bytes(),
-                        ));
+                    if let Some(ip) = v4((*unicast).Address.lpSockaddr) {
+                        found.push((ip, (*unicast).OnLinkPrefixLength));
                     }
                     unicast = (*unicast).Next;
+                }
+                let mut gateway = (*adapter).FirstGatewayAddress.cast_const();
+                while !gateway.is_null() {
+                    if let Some(ip) = v4((*gateway).Address.lpSockaddr) {
+                        found.push((ip, 32));
+                    }
+                    gateway = (*gateway).Next;
                 }
                 adapter = (*adapter).Next;
             }
@@ -593,15 +616,20 @@ pub fn windows_feature_enabled(name: &str) -> Option<bool> {
 mod tests {
 
     #[test]
-    fn the_host_has_at_least_one_ipv4_address() {
-        let addresses = host_ipv4_addresses();
+    fn host_networks_carry_their_on_link_prefix_and_the_gateway() {
+        let nets = host_ipv4_networks();
         assert!(
-            addresses.contains(&std::net::Ipv4Addr::LOCALHOST),
-            "{addresses:?}"
+            nets.contains(&(std::net::Ipv4Addr::LOCALHOST, 8)),
+            "loopback with its /8: {nets:?}"
+        );
+        let real: Vec<_> = nets.iter().filter(|(ip, _)| !ip.is_loopback()).collect();
+        assert!(
+            real.iter().any(|(_, prefix)| *prefix < 32),
+            "a real interface with its subnet: {nets:?}"
         );
         assert!(
-            addresses.len() >= 2,
-            "loopback and a real interface: {addresses:?}"
+            real.iter().any(|(_, prefix)| *prefix == 32),
+            "the default gateway as a /32: {nets:?}"
         );
     }
 

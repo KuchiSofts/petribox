@@ -1,6 +1,6 @@
 //! The guest's DNS server at 10.0.2.3. Questions for IPv4 addresses are
-//! answered through the host's resolver; everything else gets an empty
-//! answer. Queries come from the guest and are untrusted: anything odd gets
+//! answered through the host's resolver, except names only the local
+//! network knows, which get NXDOMAIN; everything else gets an empty answer. Queries come from the guest and are untrusted: anything odd gets
 //! FORMERR, and name compression in a query is refused.
 use std::net::Ipv4Addr;
 
@@ -40,7 +40,9 @@ pub fn answer(query: &[u8], resolve: &dyn Fn(&str) -> Vec<Ipv4Addr>) -> Option<V
     };
     let qtype = u16::from_be_bytes([fixed[0], fixed[1]]);
     let qclass = u16::from_be_bytes([fixed[2], fixed[3]]);
-    let found = if qtype == TYPE_A && qclass == CLASS_IN && !name.is_empty() {
+    let found = if qtype == TYPE_A && qclass == CLASS_IN && is_local(&name) {
+        Some(Vec::new())
+    } else if qtype == TYPE_A && qclass == CLASS_IN && !name.is_empty() {
         let mut found = resolve(&name);
         found.truncate(MAX_ANSWERS);
         Some(found)
@@ -64,6 +66,18 @@ pub fn answer(query: &[u8], resolve: &dyn Fn(&str) -> Vec<Ipv4Addr>) -> Option<V
         reply.extend_from_slice(&ip.octets());
     }
     Some(reply)
+}
+
+/// A name only the local network can answer. Windows would ask the LAN for
+/// it (LLMNR, NetBIOS, mDNS), with a name the guest chose, so it never goes
+/// to the host's resolver.
+fn is_local(name: &str) -> bool {
+    const LOCAL: [&str; 5] = ["local", "lan", "home.arpa", "internal", "localhost"];
+    let name = name.to_ascii_lowercase();
+    !name.contains('.')
+        || LOCAL
+            .iter()
+            .any(|zone| name == *zone || name.ends_with(&format!(".{zone}")))
 }
 
 /// A reply header: a response, recursion available, no authority records.
@@ -128,6 +142,28 @@ pub(crate) mod tests {
         q.extend_from_slice(&qtype.to_be_bytes());
         q.extend_from_slice(&1u16.to_be_bytes());
         q
+    }
+
+    #[test]
+    fn local_names_never_reach_the_host_resolver() {
+        let never = |name: &str| -> Vec<Ipv4Addr> { panic!("{name} went to the host") };
+        for name in [
+            "printer",
+            "wpad",
+            "nas.local",
+            "router.lan",
+            "box.home.arpa",
+            "dc.corp.internal",
+            "localhost",
+            "x.localhost",
+            "NAS.LOCAL",
+        ] {
+            let reply = answer(&query(9, name, TYPE_A), &never).unwrap();
+            assert_eq!(rcode(&reply), NXDOMAIN, "{name}");
+        }
+        let public = |_: &str| vec![Ipv4Addr::new(93, 184, 215, 14)];
+        let reply = answer(&query(9, "example.com", TYPE_A), &public).unwrap();
+        assert_eq!(rcode(&reply), NOERROR);
     }
 
     fn rcode(reply: &[u8]) -> u8 {

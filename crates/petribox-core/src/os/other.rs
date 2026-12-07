@@ -93,9 +93,9 @@ impl ProcessWatch {
     }
 }
 
-/// Every IPv4 address of the host's own network interfaces. Only loopback is
-/// known here; the guest network refuses private ranges anyway, and the
-/// Linux and Mac hosts come with their engines later.
-pub fn host_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
-    vec![std::net::Ipv4Addr::LOCALHOST]
+/// The host's own IPv4 networks. Only loopback is known here; the guest
+/// network refuses private ranges anyway, and the Linux and Mac hosts come
+/// with their engines later.
+pub fn host_ipv4_networks() -> Vec<(std::net::Ipv4Addr, u8)> {
+    vec![(std::net::Ipv4Addr::LOCALHOST, 8)]
 }
