@@ -39,6 +39,22 @@ pub fn print_json<T: Serialize>(value: &T) {
     say(&format!("{line}\n"));
 }
 
+/// Rows of text as a table: each column as wide as its widest cell, two
+/// spaces between columns, one line per row.
+pub fn columns<const N: usize>(rows: &[[String; N]]) -> String {
+    let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max();
+    let widths: Vec<usize> = (0..N).map(|column| width(column).unwrap_or(0)).collect();
+    let mut text = String::new();
+    for row in rows {
+        let cells: Vec<String> = (0..N)
+            .map(|i| format!("{:<1$}", row[i], widths[i]))
+            .collect();
+        text.push_str(cells.join("  ").trim_end());
+        text.push('\n');
+    }
+    text
+}
+
 fn show_path_from(path: &Path, home: Option<OsString>) -> String {
     redact_home(path, Path::new(&home.unwrap_or_default()))
 }

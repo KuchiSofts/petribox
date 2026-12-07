@@ -22,6 +22,8 @@ struct Cli {
 enum Command {
     /// Check that this PC can run sandboxes and install what is missing
     Setup(cmd::setup::Args),
+    /// Build, list or delete the system images sandboxes start from
+    Image(cmd::image::Args),
     /// Start a sandbox
     Run(cmd::run::Args),
     /// Show the sandboxes that are running
@@ -41,6 +43,7 @@ fn main() -> ExitCode {
     let started = Instant::now();
     match Cli::parse().command {
         Command::Setup(args) => finish(args.json, cmd::setup::run(&args)),
+        Command::Image(args) => finish(args.json, cmd::image::run(&args)),
         Command::Run(args) => finish(args.json, cmd::run::run(&args, started)),
         Command::List(args) => finish(args.json, cmd::list::run(&args)),
         Command::Stop(args) => finish(args.json, cmd::stop::run(&args)),

@@ -1,5 +1,6 @@
 //! One module per `vsb` command, and what the commands share.
 
+pub mod image;
 pub mod list;
 pub mod reset;
 pub mod run;

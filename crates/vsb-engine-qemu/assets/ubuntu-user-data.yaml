@@ -1,0 +1,102 @@
+#cloud-config
+hostname: sandbox
+timezone: Etc/UTC
+ssh_pwauth: false
+apt:
+  conf: |
+    APT::Install-Recommends "false";
+    APT::Install-Suggests "false";
+users:
+  - name: tester
+    gecos: tester
+    shell: /bin/bash
+    groups: [adm, sudo]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: false
+    plain_text_passwd: tester
+package_update: true
+packages:
+  - gdm3
+  - ubuntu-session
+  - gnome-terminal
+  - nautilus
+  - xwayland
+  - yaru-theme-gtk
+  - yaru-theme-icon
+  - fonts-ubuntu
+  - dconf-cli
+write_files:
+  - path: /etc/skel/.config/gnome-initial-setup-done
+    content: "yes\n"
+  - path: /etc/udev/rules.d/99-vsb.rules
+    content: |
+      SUBSYSTEM=="virtio-ports", ATTR{name}=="vsb.agent", MODE="0660", GROUP="tester"
+  - path: /usr/local/bin/vsb-ready
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      port=/dev/virtio-ports/vsb.agent
+      used() { awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print t-a}' /proc/meminfo; }
+      total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+      nics=$(ls /sys/class/net | grep -vc '^lo$')
+      cpu=$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)
+      printf 'READY cpus=%s mem_kb=%s used_kb=%s nics=%s cpu=%s\n' "$(nproc)" "$total" "$(used)" "$nics" "$cpu" > "$port"
+      if [ -e /etc/vsb/seal-pending ]; then
+        sleep 45
+        printf 'IDLE used_kb=%s\n' "$(used)" > "$port"
+        sudo rm -f /etc/vsb/seal-pending
+        sudo fstrim -av
+        sudo systemctl poweroff
+      fi
+  - path: /etc/xdg/autostart/vsb-ready.desktop
+    content: |
+      [Desktop Entry]
+      Type=Application
+      Name=vsb ready signal
+      Exec=/usr/local/bin/vsb-ready
+      NoDisplay=true
+  - path: /etc/vsb/seal-pending
+    content: "1\n"
+  - path: /etc/dconf/profile/user
+    content: |
+      user-db:user
+      system-db:local
+  - path: /etc/dconf/db/local.d/00-vsb
+    content: |
+      [org/gnome/desktop/interface]
+      enable-animations=false
+      [org/gnome/desktop/session]
+      idle-delay=uint32 0
+      [org/gnome/desktop/screensaver]
+      lock-enabled=false
+      [org/gnome/desktop/lockdown]
+      disable-lock-screen=true
+  - path: /etc/default/grub.d/99-vsb.cfg
+    content: |
+      GRUB_TIMEOUT=0
+      GRUB_TIMEOUT_STYLE=hidden
+      GRUB_CMDLINE_LINUX_DEFAULT="quiet console=tty1 console=ttyS0"
+  - path: /etc/gdm3/custom.conf
+    defer: true
+    content: |
+      [daemon]
+      AutomaticLoginEnable=true
+      AutomaticLogin=tester
+runcmd:
+  - |
+    export DEBIAN_FRONTEND=noninteractive
+    for p in snapd lxd-agent-loader ubuntu-pro-client unattended-upgrades update-notifier-common apport popularity-contest multipath-tools open-iscsi modemmanager packagekit fwupd plymouth open-vm-tools landscape-common needrestart; do
+      apt-get -o DPkg::Lock::Timeout=300 purge -y "$p" || true
+    done
+    apt-get -o DPkg::Lock::Timeout=300 autoremove --purge -y || true
+  - systemctl mask systemd-networkd-wait-online.service NetworkManager-wait-online.service apt-daily.timer apt-daily-upgrade.timer man-db.timer motd-news.timer e2scrub_all.timer fstrim.timer
+  - systemctl set-default graphical.target
+  - dconf update
+  - update-grub
+  - apt-get clean
+  - rm -rf /var/lib/apt/lists/*
+  - journalctl --vacuum-size=1M
+  - touch /etc/cloud/cloud-init.disabled
+power_state:
+  mode: poweroff
+  timeout: 300

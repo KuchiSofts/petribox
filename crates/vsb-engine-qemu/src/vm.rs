@@ -5,6 +5,7 @@ use crate::locate::QemuInstall;
 use crate::qmp::QmpClient;
 use crate::ready::GuestPort;
 use serde_json::json;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::Child;
@@ -25,12 +26,31 @@ const GUEST_PORT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const QUIT_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 const LOG_FILE: &str = "qemu.log";
+/// The file in the run folder that gets what the guest writes to its
+/// serial console.
+pub(crate) const SERIAL_LOG: &str = "serial.log";
 /// After a failed connection, how long to wait to see whether QEMU is ending.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 const ENDED_EARLY: &str = "QEMU ended before it was ready";
 
 fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+/// Runs `qemu-img` and waits for it. When it fails, the error is the first
+/// line it printed, or `failed` when it printed nothing.
+pub(crate) fn qemu_img(install: &QemuInstall, args: &[&OsStr], failed: &str) -> Result<()> {
+    let output = os::quiet_command(&install.img())
+        .args(args)
+        .output()
+        .map_err(|e| Error::io("starting qemu-img", e))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    Err(Error::Engine(
+        first_line(&said).unwrap_or(failed).to_string(),
+    ))
 }
 
 pub struct QemuEngine {
@@ -51,7 +71,7 @@ impl QemuEngine {
         const CONTEXT: &str = "starting QEMU";
         let at = |name: &str| run.path.join(name);
         let (qmp_sock, agent_sock) = (run.socket("qmp")?, run.socket("agent")?);
-        let (serial_log, log_path) = (at("serial.log"), at(LOG_FILE));
+        let (serial_log, log_path) = (at(SERIAL_LOG), at(LOG_FILE));
         let vars = match self.tuning.firmware {
             Firmware::Uefi => {
                 let vars = at("vars.fd");
@@ -176,21 +196,11 @@ impl Engine for QemuEngine {
     }
 
     fn create_overlay(&self, backing: &Path, overlay: &Path) -> Result<()> {
-        let output = os::quiet_command(&self.install.img())
-            .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
-            .arg(backing)
-            .arg(overlay)
-            .output()
-            .map_err(|e| Error::io("starting qemu-img", e))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let said = String::from_utf8_lossy(&output.stderr);
-        Err(Error::Engine(
-            first_line(&said)
-                .unwrap_or("qemu-img could not make the disk")
-                .to_string(),
-        ))
+        let mut args = ["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"]
+            .map(OsStr::new)
+            .to_vec();
+        args.extend([backing.as_os_str(), overlay.as_os_str()]);
+        qemu_img(&self.install, &args, "qemu-img could not make the disk")
     }
 
     fn launch(&self, spec: &VmSpec, run: &RunDir, disk: &Path) -> Result<Box<dyn Vm>> {

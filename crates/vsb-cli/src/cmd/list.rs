@@ -57,17 +57,7 @@ fn table(all: &[Status]) -> String {
             status.persist.clone().unwrap_or_else(|| "-".to_string()),
         ]);
     }
-    let width = |column: usize| rows.iter().map(|row| row[column].len()).max().unwrap_or(0);
-    let widths: Vec<usize> = (0..5).map(width).collect();
-    let mut text = String::new();
-    for row in &rows {
-        let cells: Vec<String> = (0..5)
-            .map(|i| format!("{:<1$}", row[i], widths[i]))
-            .collect();
-        text.push_str(cells.join("  ").trim_end());
-        text.push('\n');
-    }
-    text
+    output::columns(&rows)
 }
 
 #[cfg(test)]

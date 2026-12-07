@@ -1,0 +1,103 @@
+//! The small disk that carries first-boot settings into a cloud image.
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
+use vsb_core::{Error, Result};
+
+/// The size of the seed disk. The settings are a few KiB.
+const SEED_BYTES: u64 = 1024 * 1024;
+/// cloud-init takes its settings from a volume with this label. A FAT label
+/// is 11 bytes, padded with spaces.
+const LABEL: [u8; 11] = *b"CIDATA     ";
+
+fn write_volume(path: &Path, user_data: &str, meta_data: &str) -> io::Result<()> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.set_len(SEED_BYTES)?;
+    fatfs::format_volume(&file, fatfs::FormatVolumeOptions::new().volume_label(LABEL))?;
+    let volume = fatfs::FileSystem::new(&file, fatfs::FsOptions::new())?;
+    for (name, text) in [("user-data", user_data), ("meta-data", meta_data)] {
+        let mut entry = volume.root_dir().create_file(name)?;
+        entry.write_all(text.as_bytes())?;
+        entry.flush()?;
+    }
+    volume.unmount()
+}
+
+/// Writes a 1 MiB FAT volume labelled `CIDATA` that holds the two files
+/// cloud-init reads on a system's first boot.
+pub fn write_seed(path: &Path, user_data: &str, meta_data: &str) -> Result<()> {
+    let written = write_volume(path, user_data, meta_data);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written.map_err(|e| Error::io("writing the first-boot settings", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn open(path: &Path) -> fatfs::FileSystem<std::fs::File> {
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        fatfs::FileSystem::new(file, fatfs::FsOptions::new()).unwrap()
+    }
+
+    fn read(fs: &fatfs::FileSystem<std::fs::File>, name: &str) -> String {
+        let mut text = String::new();
+        fs.root_dir()
+            .open_file(name)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
+
+    #[test]
+    fn seed_is_a_cidata_fat_volume() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("seed.img");
+        write_seed(&p, "#cloud-config\n", "instance-id: x\n").unwrap();
+        let fs = open(&p);
+        assert_eq!(fs.volume_label().trim(), "CIDATA");
+        assert_eq!(read(&fs, "user-data"), "#cloud-config\n");
+        assert_eq!(read(&fs, "meta-data"), "instance-id: x\n");
+    }
+
+    #[test]
+    fn the_seed_is_one_mebibyte_and_replaces_an_older_one() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("seed.img");
+        std::fs::write(&p, vec![7u8; 3 * SEED_BYTES as usize]).unwrap();
+        write_seed(&p, "second", "m").unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), SEED_BYTES);
+        assert_eq!(read(&open(&p), "user-data"), "second");
+    }
+
+    #[test]
+    fn the_real_user_data_fits() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("seed.img");
+        let user_data = include_str!("../assets/ubuntu-user-data.yaml");
+        write_seed(&p, user_data, "instance-id: x\n").unwrap();
+        assert_eq!(read(&open(&p), "user-data"), user_data);
+    }
+
+    #[test]
+    fn settings_that_do_not_fit_are_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("seed.img");
+        let huge = "x".repeat(2 * SEED_BYTES as usize);
+        assert!(write_seed(&p, &huge, "m").is_err());
+    }
+}
