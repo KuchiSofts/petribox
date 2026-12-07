@@ -160,6 +160,63 @@ fn valid_sid(sid: &str) -> bool {
     sid.starts_with("S-1-") && digits_and_dashes
 }
 
+/// Every IPv4 address of the host's own network interfaces, so the guest
+/// network can refuse them.
+pub fn host_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    for _ in 0..4 {
+        // u64 items keep the buffer aligned for the structures written into it.
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let first = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: the buffer is `size` bytes long and suitably aligned; the
+        // call writes at most `size` bytes and updates `size` when it needs more.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET),
+                flags,
+                std::ptr::null(),
+                first,
+                &mut size,
+            )
+        };
+        if status == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if status != 0 {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        let mut adapter = first.cast_const();
+        // SAFETY: on success the buffer holds a linked list of adapters whose
+        // pointers all point inside `buf`, which lives until the walk ends.
+        unsafe {
+            while !adapter.is_null() {
+                let mut unicast = (*adapter).FirstUnicastAddress.cast_const();
+                while !unicast.is_null() {
+                    let sockaddr = (*unicast).Address.lpSockaddr;
+                    if !sockaddr.is_null() && (*sockaddr).sa_family == AF_INET {
+                        let v4 = &*sockaddr.cast::<SOCKADDR_IN>();
+                        found.push(std::net::Ipv4Addr::from(
+                            v4.sin_addr.S_un.S_addr.to_ne_bytes(),
+                        ));
+                    }
+                    unicast = (*unicast).Next;
+                }
+                adapter = (*adapter).Next;
+            }
+        }
+        return found;
+    }
+    Vec::new()
+}
+
 /// Watches another process, to notice when it has ended.
 pub struct ProcessWatch(Handle);
 
@@ -503,6 +560,19 @@ pub fn windows_feature_enabled(name: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_host_has_at_least_one_ipv4_address() {
+        let addresses = host_ipv4_addresses();
+        assert!(
+            addresses.contains(&std::net::Ipv4Addr::LOCALHOST),
+            "{addresses:?}"
+        );
+        assert!(
+            addresses.len() >= 2,
+            "loopback and a real interface: {addresses:?}"
+        );
+    }
 
     #[test]
     fn a_watch_sees_a_process_end() {

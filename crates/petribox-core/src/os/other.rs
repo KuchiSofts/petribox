@@ -86,3 +86,10 @@ impl ProcessWatch {
         !Path::new(&format!("/proc/{}", self.0)).exists()
     }
 }
+
+/// Every IPv4 address of the host's own network interfaces. Only loopback is
+/// known here; the guest network refuses private ranges anyway, and the
+/// Linux and Mac hosts come with their engines later.
+pub fn host_ipv4_addresses() -> Vec<std::net::Ipv4Addr> {
+    vec![std::net::Ipv4Addr::LOCALHOST]
+}
