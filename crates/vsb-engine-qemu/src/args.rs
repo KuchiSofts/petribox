@@ -48,6 +48,11 @@ pub struct VmFiles<'a> {
     pub qmp_sock: &'a Path,
     pub agent_sock: &'a Path,
     pub serial_log: &'a Path,
+    /// A writable disk the guest copies files onto, used when an image is built.
+    pub export: Option<&'a Path>,
+    /// Kernel, initial ramdisk and kernel command line. QEMU then starts
+    /// the kernel itself, with no firmware menu or boot loader.
+    pub kernel: Option<(&'a Path, &'a Path, &'a str)>,
 }
 
 /// QEMU splits option values at commas. A doubled comma stands for one.
@@ -83,7 +88,12 @@ pub fn build_args(
     add("-smp", hardware.cpus.to_string());
     add("-m", format!("{}M", hardware.memory_mib));
     add("-rtc", "base=utc".into());
-    if tuning.firmware == Firmware::Uefi {
+    if let Some((kernel, initrd, append)) = files.kernel {
+        // These are taken whole: QEMU does not split them at commas.
+        add("-kernel", kernel.display().to_string());
+        add("-initrd", initrd.display().to_string());
+        add("-append", append.to_string());
+    } else if tuning.firmware == Firmware::Uefi {
         let code = escape_path(&q.firmware_code());
         add(
             "-drive",
@@ -110,6 +120,12 @@ pub fn build_args(
                 "if=virtio,format=raw,readonly=on,file={}",
                 escape_path(seed)
             ),
+        );
+    }
+    if let Some(export) = files.export {
+        add(
+            "-drive",
+            format!("if=virtio,format=raw,file={}", escape_path(export)),
         );
     }
     match spec.network {
@@ -187,7 +203,37 @@ mod tests {
             qmp_sock: Path::new("R/qmp.sock"),
             agent_sock: Path::new("R/agent.sock"),
             serial_log: Path::new("R/serial.log"),
+            export: None,
+            kernel: None,
         }
+    }
+
+    const APPEND: &str = "root=LABEL=cloudimg-rootfs ro quiet console=ttyS0";
+
+    #[test]
+    fn direct_kernel_boot_skips_firmware() {
+        let kernel = (Path::new("K/vmlinuz"), Path::new("K/initrd.img"), APPEND);
+        let f = VmFiles {
+            kernel: Some(kernel),
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(has(&a, "-kernel", "K/vmlinuz") && has(&a, "-initrd", "K/initrd.img"));
+        assert!(has(&a, "-append", APPEND));
+        assert!(!a.iter().any(|x| x.contains("pflash")));
+    }
+
+    #[test]
+    fn the_export_disk_is_writable() {
+        let f = VmFiles {
+            export: Some(Path::new("R/export.img")),
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(has(&a, "-drive", "if=virtio,format=raw,file=R/export.img"));
+        let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
+        assert!(!plain.iter().any(|x| x.contains("export")));
+        assert!(!plain.iter().any(|x| x == "-kernel" || x == "-append"));
     }
 
     fn args(spec: &VmSpec, t: &Tuning) -> Vec<String> {
@@ -334,13 +380,15 @@ mod tests {
             qmp_sock: Path::new("a,b/qmp"),
             agent_sock: Path::new("a,b/agent"),
             serial_log: Path::new("a,b/serial"),
+            export: Some(Path::new("a,b/export")),
+            kernel: None,
         };
         let install = QemuInstall {
             dir: "q,q".into(),
             version: (11, 1, 0),
         };
         let a = build_args(&install, &spec(), &f, &tuning(), "t");
-        for name in ["disk", "seed", "vars", "qmp", "agent", "serial"] {
+        for name in ["disk", "seed", "vars", "qmp", "agent", "serial", "export"] {
             let arg = a.iter().find(|x| x.contains(&format!("/{name}"))).unwrap();
             assert!(arg.contains(&format!("a,,b/{name}")), "{arg}");
         }
@@ -427,6 +475,8 @@ mod tests {
             qmp_sock: &qmp_sock,
             agent_sock: &agent_sock,
             serial_log: &serial_log,
+            export: None,
+            kernel: None,
         };
         let mut s = spec();
         s.headless = true;

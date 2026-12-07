@@ -50,6 +50,7 @@ pub fn engine(paths: &DataPaths) -> Result<QemuEngine> {
     Ok(QemuEngine {
         install: locate::find(paths)?,
         tuning: tuning(&env),
+        paths: paths.clone(),
     })
 }
 

@@ -4,8 +4,8 @@
 use crate::args::{Firmware, Tuning};
 use crate::locate::QemuInstall;
 use crate::ready::parse_idle;
-use crate::seed::write_seed;
-use crate::vm::{QemuEngine, QemuVm, SERIAL_LOG, qemu_img};
+use crate::seed::{copy_from_volume, write_export_disk, write_seed};
+use crate::vm::{BootExtras, QemuEngine, QemuVm, SERIAL_LOG, qemu_img};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use vsb_core::config::{Overrides, resolve};
 use vsb_core::engine::{ShutdownMode, Vm};
 use vsb_core::fetch::{Digest, download_verified, fetch_text, parse_sums};
-use vsb_core::images::{ImageManifest, PartialImage, check_not_built, utc_timestamp};
+use vsb_core::images::{ImageManifest, PartialImage, boot_files, check_not_built, utc_timestamp};
 use vsb_core::paths::DataPaths;
 use vsb_core::rundir::RunDir;
 use vsb_core::spec::{GuestOs, VmSpec};
@@ -45,6 +45,13 @@ const TAIL_BYTES: u64 = 4096;
 const CONSOLE_LINE_CHARS: usize = 100;
 /// Where the console output of the last build is kept, in the image folder.
 const LOG_FILE: &str = "last-build.log";
+/// The guest copies its kernel and ramdisk onto this disk, under these
+/// names, and the host keeps them beside the image under the same names.
+const EXPORT_DISK: &str = "export.img";
+const KERNEL_FILE: &str = "vmlinuz";
+const INITRD_FILE: &str = "initrd.img";
+/// How the kernel finds the root file system of the cloud image.
+const ROOT: &str = "LABEL=cloudimg-rootfs";
 const BUILD_LOCK: &str = "the ubuntu image (a build of it is running)";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,14 +173,14 @@ impl Boot<'_> {
     /// is in the log and its run folder is deleted when this returns.
     fn run<T>(
         &self,
-        seed: Option<&Path>,
+        extras: &BootExtras,
         watch: &mut dyn FnMut(&mut QemuVm, &Path) -> Result<T>,
     ) -> Result<T> {
         let run = RunDir::create(self.paths)?;
         let serial = run.path.join(SERIAL_LOG);
         let outcome = self
             .engine
-            .start(self.spec, &run, self.disk, seed)
+            .start(self.spec, &run, self.disk, extras)
             .and_then(|mut vm| {
                 let outcome = watch(&mut vm, &serial);
                 if outcome.is_err() {
@@ -309,21 +316,27 @@ pub fn build_ubuntu(
 
     let mut partial = PartialImage::new(&dir);
     let (disk, seed) = (dir.join("disk.partial.qcow2"), dir.join("seed.img"));
-    let sealed = dir.join("disk.sealed.qcow2");
-    for file in [&disk, &seed, &sealed] {
+    let (sealed, export) = (dir.join("disk.sealed.qcow2"), dir.join(EXPORT_DISK));
+    for file in [&disk, &seed, &sealed, &export] {
         partial.track(file);
+    }
+    let (kernel, initrd) = (dir.join(KERNEL_FILE), dir.join(INITRD_FILE));
+    for file in [&kernel, &initrd] {
+        partial.keep(file);
     }
     fs::copy(&download, &disk).map_err(|e| Error::io("copying the downloaded system", e))?;
     let resize = ["resize", "-q"].map(OsStr::new);
     let resize = [&resize[..], &[disk.as_os_str(), OsStr::new(DISK_SIZE)]].concat();
     qemu_img(q, &resize, "qemu-img could not resize the disk")?;
     write_seed(&seed, USER_DATA, META_DATA)?;
+    write_export_disk(&export)?;
 
     let log = dir.join(LOG_FILE);
     let _ = fs::remove_file(&log);
     let engine = QemuEngine {
         install: q.clone(),
         tuning: tuning.clone(),
+        paths: paths.clone(),
     };
     let overrides = Overrides {
         headless: true,
@@ -338,12 +351,28 @@ pub fn build_ubuntu(
         log: &log,
     };
     let install = &mut |vm: &mut QemuVm, serial: &Path| watch_install(vm, serial, progress);
-    boot.run(Some(&seed), install)
+    let first_boot = BootExtras {
+        seed: Some(&seed),
+        export: Some(&export),
+        ..BootExtras::default()
+    };
+    boot.run(&first_boot, install)
         .map_err(|error| with_log(error, &log))?;
+    for (name, to) in [(KERNEL_FILE, &kernel), (INITRD_FILE, &initrd)] {
+        copy_from_volume(&export, name, to).map_err(|error| with_log(error, &log))?;
+    }
+
+    // The measuring boot starts the kernel the way every sandbox will, so
+    // an image whose kernel does not start this way is never built.
     progress(BuildStage::Settle);
+    let append = format!("root={ROOT} {}", crate::vm::KERNEL_ARGS);
+    let settle_boot = BootExtras {
+        kernel: Some((&kernel, &initrd, &append)),
+        ..BootExtras::default()
+    };
     let settle = &mut |vm: &mut QemuVm, _: &Path| watch_settle(vm);
     let idle_used_kb = boot
-        .run(None, settle)
+        .run(&settle_boot, settle)
         .map_err(|error| with_log(error, &log))?;
 
     progress(BuildStage::Seal);
@@ -362,7 +391,16 @@ pub fn build_ubuntu(
         .to_string(),
         disk_bytes,
         idle_used_kb,
+        kernel: Some(KERNEL_FILE.to_string()),
+        initrd: Some(INITRD_FILE.to_string()),
+        root: Some(ROOT.to_string()),
     };
+    if boot_files(paths, &manifest).is_none() {
+        let _ = fs::remove_file(&golden);
+        return Err(Error::Engine(
+            "the kernel of the new system was not kept".to_string(),
+        ));
+    }
     if let Err(error) = partial.commit(&manifest) {
         // Without its manifest the disk would block the next build.
         let _ = fs::remove_file(&golden);
@@ -610,6 +648,29 @@ mod tests {
                 "{kept} is needed or drags the kernel along"
             );
         }
+    }
+
+    /// The kernel and its ramdisk change whenever packages do, so they are
+    /// copied out after the last package change and the boot loader update.
+    #[test]
+    fn the_kernel_is_handed_over_after_the_last_package_change() {
+        let y: serde_yaml::Value = serde_yaml::from_str(USER_DATA).unwrap();
+        let steps: Vec<String> = y["runcmd"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|step| step.as_str().unwrap().to_string())
+            .collect();
+        let at = |needle: &str| steps.iter().position(|s| s.contains(needle)).unwrap();
+        let copy = at("LABEL=VSBEXPORT");
+        assert!(copy > at("purge --autoremove -y ") && copy > at("update-grub"));
+        assert!(copy < at("cloud-init.disabled"));
+        let step = &steps[copy];
+        for file in ["/boot/vmlinuz", "/boot/initrd.img"] {
+            assert!(step.contains(file), "{file}");
+        }
+        assert!(step.contains("cp -L "), "the names in /boot are links");
+        assert!(step.contains("umount"), "written out before power-off");
     }
 
     #[test]

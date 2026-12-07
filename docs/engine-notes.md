@@ -30,6 +30,14 @@ QEMU 11.1.0, installer qemu-w64-setup-20260811.exe, checked 2026-12-07 on Window
 - Ready is reported once `gnome-shell` owns a picture buffer on the virtual graphics card (`/sys/kernel/debug/dri/*/framebuffer`). The session starts the ready script 1 to 2 s before the first desktop frame; before this wait, a screenshot taken on the ready line still showed the firmware's 1280x800 picture. The card's number differs between firmwares, so the path has a wildcard. The wait gives up after 10 s.
 - With both changes the image is 2.1 GB on disk and the idle desktop uses 687 MB. The build took 6 min 33 s with the download.
 
+## Starting the kernel directly
+
+- The image build attaches a second, writable 128 MiB FAT disk labelled `VSBEXPORT` at the install boot. The last step of the install copies `/boot/vmlinuz` and `/boot/initrd.img` onto it (`cp -L`, because both names are links to the versioned files). The host copies them beside `disk.qcow2` and names them in the manifest.
+- Every sandbox, and the build's measuring boot, then starts with `-kernel`, `-initrd` and `-append "root=LABEL=cloudimg-rootfs ro quiet console=tty1 console=ttyS0"`, the words GRUB passes in the built image. QEMU loads the kernel through its own small BIOS, and there is no UEFI firmware, no firmware settings file and no GRUB.
+- The median start went from 20.9 s to 16.1 s (`docs/measurements.md`).
+- An image built before this has no kernel in its manifest and starts through the firmware as before.
+- The kernel's own config has `CONFIG_VIRTIO_BLK=y` and `CONFIG_EXT4_FS=y`, so starting without the ramdisk (root given as a partition) could save the ramdisk stage, about 2.5 s. Not tried.
+
 ## The Windows hypervisor
 
 - QEMU's `-accel whpx` works when Windows runs on its hypervisor. On the test PC the optional feature "Windows Hypervisor Platform" reads as off and "Virtual Machine Platform" is on, and the accelerator works. So the state of that one feature does not decide it. `vsb setup` starts a paused machine for 3 seconds and takes that as the answer.

@@ -264,6 +264,9 @@ mod tests {
             firmware: "uefi".into(),
             disk_bytes,
             idle_used_kb,
+            kernel: None,
+            initrd: None,
+            root: None,
         }
     }
 

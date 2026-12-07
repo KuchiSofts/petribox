@@ -34,6 +34,45 @@ pub struct ImageManifest {
     pub disk_bytes: u64,
     /// Memory in use, in KiB, once the desktop had settled.
     pub idle_used_kb: u64,
+    /// The guest's kernel and initial ramdisk, copied beside the disk so
+    /// that QEMU can start the kernel itself. File names in the image
+    /// folder. Images built before this was added have none.
+    #[serde(default)]
+    pub kernel: Option<String>,
+    #[serde(default)]
+    pub initrd: Option<String>,
+    /// How the kernel finds the root file system, such as `LABEL=cloudimg-rootfs`.
+    #[serde(default)]
+    pub root: Option<String>,
+}
+
+/// The files for starting an image's kernel directly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BootFiles {
+    pub kernel: PathBuf,
+    pub initrd: PathBuf,
+    pub root: String,
+}
+
+/// The image's kernel and ramdisk, if its manifest names both and both are
+/// there. Only plain file names in the image folder count, and only a root
+/// of one word, so a changed manifest cannot point QEMU elsewhere or add
+/// to the kernel's command line.
+pub fn boot_files(paths: &DataPaths, manifest: &ImageManifest) -> Option<BootFiles> {
+    let dir = paths.image_dir(manifest.os);
+    let file = |name: &Option<String>| {
+        let name = name.as_deref()?;
+        let plain = Path::new(name).file_name().is_some_and(|n| n == name);
+        let path = dir.join(name);
+        (plain && path.is_file()).then_some(path)
+    };
+    let root = manifest.root.as_deref()?;
+    let one_word = !root.is_empty() && !root.chars().any(char::is_whitespace);
+    Some(BootFiles {
+        kernel: file(&manifest.kernel)?,
+        initrd: file(&manifest.initrd)?,
+        root: one_word.then(|| root.to_string())?,
+    })
 }
 
 /// Reads `images/<os>/manifest.json`. `None` when that image is not built.
@@ -129,6 +168,8 @@ pub fn remove_image(paths: &DataPaths, os: GuestOs) -> Result<()> {
 pub struct PartialImage {
     dir: PathBuf,
     files: Vec<PathBuf>,
+    kept: Vec<PathBuf>,
+    committed: bool,
 }
 
 impl PartialImage {
@@ -136,7 +177,15 @@ impl PartialImage {
         PartialImage {
             dir: dir.to_path_buf(),
             files: Vec::new(),
+            kept: Vec::new(),
+            committed: false,
         }
+    }
+
+    /// Marks `file` as part of the image: it stays once the image is
+    /// committed and is deleted if the build fails before that.
+    pub fn keep(&mut self, file: &Path) {
+        self.kept.push(file.to_path_buf());
     }
 
     /// Marks `file` as temporary. It need not exist yet.
@@ -146,14 +195,21 @@ impl PartialImage {
 
     /// Writes the manifest, which is what makes the image count as built.
     /// The temporary files are deleted either way.
-    pub fn commit(self, manifest: &ImageManifest) -> Result<()> {
-        write_json(&self.dir.join(MANIFEST_FILE), manifest)
+    pub fn commit(mut self, manifest: &ImageManifest) -> Result<()> {
+        write_json(&self.dir.join(MANIFEST_FILE), manifest)?;
+        self.committed = true;
+        Ok(())
     }
 }
 
 impl Drop for PartialImage {
     fn drop(&mut self) {
-        for file in &self.files {
+        let kept = if self.committed {
+            &[][..]
+        } else {
+            &self.kept[..]
+        };
+        for file in self.files.iter().chain(kept) {
             let _ = fs::remove_file(file);
         }
     }
@@ -304,6 +360,97 @@ mod tests {
             firmware: "uefi".into(),
             disk_bytes: 3_000_000_000,
             idle_used_kb: 600_000,
+            kernel: None,
+            initrd: None,
+            root: None,
+        }
+    }
+
+    fn with_boot_files(kernel: &str, initrd: &str, root: &str) -> ImageManifest {
+        ImageManifest {
+            kernel: Some(kernel.into()),
+            initrd: Some(initrd.into()),
+            root: Some(root.into()),
+            ..manifest()
+        }
+    }
+
+    #[test]
+    fn kept_files_are_deleted_unless_the_image_is_committed() {
+        let (_dir, paths) = home();
+        let image = paths.image_dir(GuestOs::Ubuntu);
+        fs::create_dir_all(&image).unwrap();
+        let kernel = image.join("vmlinuz");
+        for commit in [false, true] {
+            fs::write(&kernel, "k").unwrap();
+            let mut partial = PartialImage::new(&image);
+            partial.keep(&kernel);
+            if commit {
+                partial.commit(&manifest()).unwrap();
+            } else {
+                drop(partial);
+            }
+            assert_eq!(kernel.exists(), commit);
+        }
+    }
+
+    #[test]
+    fn a_manifest_from_before_direct_boot_still_loads() {
+        let (_dir, paths) = home();
+        let image = paths.image_dir(GuestOs::Ubuntu);
+        fs::create_dir_all(&image).unwrap();
+        let mut old = serde_json::to_value(manifest()).unwrap();
+        for key in ["kernel", "initrd", "root"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        fs::write(image.join("manifest.json"), old.to_string()).unwrap();
+        let loaded = load_manifest(&paths, GuestOs::Ubuntu).unwrap().unwrap();
+        assert_eq!(loaded, manifest());
+        assert!(boot_files(&paths, &loaded).is_none());
+    }
+
+    #[test]
+    fn boot_files_are_found_beside_the_disk() {
+        let (_dir, paths) = home();
+        let image = paths.image_dir(GuestOs::Ubuntu);
+        fs::create_dir_all(&image).unwrap();
+        fs::write(image.join("vmlinuz"), "k").unwrap();
+        fs::write(image.join("initrd.img"), "i").unwrap();
+        let m = with_boot_files("vmlinuz", "initrd.img", "LABEL=cloudimg-rootfs");
+        let found = boot_files(&paths, &m).unwrap();
+        assert_eq!(found.kernel, image.join("vmlinuz"));
+        assert_eq!(found.initrd, image.join("initrd.img"));
+        assert_eq!(found.root, "LABEL=cloudimg-rootfs");
+    }
+
+    /// The manifest is a file anyone with the user's rights can edit. It
+    /// must not point QEMU at a file outside the image folder, or add
+    /// words to the kernel's command line.
+    #[test]
+    fn boot_files_must_be_plain_names_in_the_image_folder() {
+        let (_dir, paths) = home();
+        let image = paths.image_dir(GuestOs::Ubuntu);
+        fs::create_dir_all(&image).unwrap();
+        fs::write(image.join("vmlinuz"), "k").unwrap();
+        fs::write(image.join("initrd.img"), "i").unwrap();
+        // Every file named below exists, so only the name check refuses it.
+        fs::create_dir_all(image.join("sub")).unwrap();
+        fs::write(image.join("sub").join("initrd.img"), "i").unwrap();
+        fs::write(image.parent().unwrap().join("vmlinuz"), "k").unwrap();
+        let outside = image.parent().unwrap().join("elsewhere");
+        fs::write(&outside, "k").unwrap();
+        let outside = outside.to_str().unwrap();
+        let root = "LABEL=cloudimg-rootfs";
+        for bad in [
+            with_boot_files("../vmlinuz", "initrd.img", root),
+            with_boot_files("vmlinuz", "sub/initrd.img", root),
+            with_boot_files(outside, "initrd.img", root),
+            with_boot_files("", "initrd.img", root),
+            with_boot_files("missing", "initrd.img", root),
+            with_boot_files("vmlinuz", "initrd.img", "LABEL=x init=/bin/sh"),
+            with_boot_files("vmlinuz", "initrd.img", ""),
+        ] {
+            assert!(boot_files(&paths, &bad).is_none(), "{bad:?}");
         }
     }
 
