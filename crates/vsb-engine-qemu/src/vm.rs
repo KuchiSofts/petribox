@@ -22,6 +22,9 @@ use vsb_core::{Error, Result};
 /// How long QEMU gets to open its sockets after it was started.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const QMP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// QEMU greets on its control socket once the machine is set up, which a
+/// busy PC can take a while to do. This long is waited while QEMU runs.
+const GREETING_TIMEOUT: Duration = Duration::from_secs(60);
 /// Keeps `poll_ready` within its promise of about 100 ms.
 const GUEST_PORT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// How long QEMU gets to end by itself after `quit` before it is killed.
@@ -173,7 +176,9 @@ fn connect(
     };
     let qmp_stream = connect_or_exit(child, qmp_sock, log_path)?;
     with_timeout(&qmp_stream, QMP_READ_TIMEOUT)?;
-    let qmp = QmpClient::handshake(qmp_stream)?;
+    let deadline = Instant::now() + GREETING_TIMEOUT;
+    let mut qemu_runs = || Instant::now() < deadline && matches!(child.try_wait(), Ok(None));
+    let qmp = QmpClient::handshake_waiting(qmp_stream, &mut qemu_runs)?;
     let port_stream = connect_or_exit(child, agent_sock, log_path)?;
     with_timeout(&port_stream, GUEST_PORT_READ_TIMEOUT)?;
     Ok((qmp, GuestPort::new(port_stream)))
@@ -323,8 +328,56 @@ impl Vm for QemuVm {
 mod tests {
     use super::*;
     use crate::locate;
+    use std::process::{Command, Stdio};
     use std::time::Instant;
     use vsb_core::paths::DataPaths;
+
+    /// A program that stays up for a while and does nothing, in place of QEMU.
+    fn idle_child() -> Child {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new(r"C:\Windows\System32\ping.exe");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        command.stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    /// QEMU opens its control socket at once but greets only when the
+    /// machine is set up. A greeting later than one read timeout must not
+    /// fail the start while QEMU is still running.
+    #[test]
+    fn a_greeting_after_the_read_timeout_is_waited_for() {
+        use std::io::{BufRead, BufReader, Write};
+        use vsb_core::os::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let (qmp_sock, agent_sock) = (dir.path().join("q.sock"), dir.path().join("a.sock"));
+        let qmp = UnixListener::bind(&qmp_sock).unwrap();
+        let agent = UnixListener::bind(&agent_sock).unwrap();
+        let fake_qemu = std::thread::spawn(move || {
+            let (stream, _) = qmp.accept().unwrap();
+            sleep(QMP_READ_TIMEOUT + Duration::from_secs(1));
+            let mut writer = stream.try_clone().unwrap();
+            writeln!(
+                writer,
+                r#"{{"QMP": {{"version": {{}}, "capabilities": []}}}}"#
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            writeln!(writer, r#"{{"return": {{}}}}"#).unwrap();
+            agent.accept().unwrap()
+        });
+        let mut child = idle_child();
+        let log = dir.path().join("qemu.log");
+        let connected = connect(&mut child, &qmp_sock, &agent_sock, &log);
+        let _ = child.kill();
+        assert!(connected.is_ok(), "{:?}", connected.err());
+        fake_qemu.join().unwrap();
+    }
 
     #[test]
     fn first_line_skips_blank_lines() {
