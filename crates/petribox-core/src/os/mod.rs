@@ -22,6 +22,20 @@ pub fn host_cpus() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
 }
 
+/// A page the app may hand to the browser: https only, and nothing a shell
+/// could read as more than one address.
+pub fn is_web_page(url: &str) -> bool {
+    const MAX: usize = 2048;
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && url.len() <= MAX
+        && url
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '<' | '>' | '`' | '^' | '|'))
+}
+
 /// Connects to a Unix socket that another process is about to open, trying
 /// again until it accepts or `timeout` has passed.
 pub fn connect_retry(path: &Path, timeout: Duration) -> Result<UnixStream> {
@@ -37,6 +51,31 @@ pub fn connect_retry(path: &Path, timeout: Duration) -> Result<UnixStream> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_plain_https_pages_open() {
+        use super::is_web_page;
+        assert!(is_web_page(
+            "https://github.com/KuchiSofts/petribox/issues/4"
+        ));
+        for bad in [
+            "http://github.com/x",
+            "file:///C:/Windows/System32/calc.exe",
+            r"C:\Windows\notepad.exe",
+            "https://github.com/x y",
+            "https://github.com/x\"y",
+            r"https://github.com/\x",
+            "https://github.com/x\n",
+            "https://",
+            "",
+        ] {
+            assert!(!is_web_page(bad), "{bad:?}");
+        }
+        assert!(!is_web_page(&format!(
+            "https://github.com/{}",
+            "a".repeat(3000)
+        )));
+    }
+
     use super::*;
     use crate::Error;
     use std::thread::{self, sleep};

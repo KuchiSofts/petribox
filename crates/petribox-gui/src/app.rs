@@ -42,6 +42,9 @@ pub struct App {
     whp_turned_on: bool,
     /// Started as `run` or `view`: the sandbox this window shows.
     window: Option<Window>,
+    /// The update check started (after the first frame, never before).
+    update_asked: bool,
+    update: Option<Receiver<Option<crate::update::Release>>>,
 }
 
 /// A sandbox window and the threads that feed it.
@@ -100,6 +103,8 @@ impl App {
             running_read: None,
             whp_turned_on: false,
             window: None,
+            update_asked: false,
+            update: None,
         };
         let ctx = &cc.egui_ctx;
         match (app.mode.clone(), app.paths.clone()) {
@@ -277,6 +282,35 @@ impl App {
             .collect()
     }
 
+    /// Opens a project page in the browser, through Windows' own "open".
+    fn open_page(&mut self, url: &str) {
+        if let Err(e) = petribox_core::os::open_web_page(url) {
+            self.picker.notice = Some(format!("The page could not open: {e}"));
+        }
+    }
+
+    /// Asks GitHub for a newer release once the window is up, at most once a
+    /// day, and only when the settings allow it.
+    fn check_for_update(&mut self, ctx: &egui::Context) {
+        if self.update_asked {
+            if let Some(rx) = &self.update
+                && let Ok(found) = rx.try_recv()
+            {
+                self.update = None;
+                self.picker.update = found;
+            }
+            return;
+        }
+        self.update_asked = true;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if crate::update::should_check(&self.settings, now) {
+            self.settings.last_update_check = Some(now);
+            self.update = Some(crate::update::start(ctx.clone()));
+        }
+    }
+
     fn act(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::Setup(kind) => {
@@ -313,9 +347,8 @@ impl App {
                     .err()
                     .map(|e| format!("The sandbox window could not open: {e}"));
             }
-            Action::OpenIssue(issue) => {
-                ctx.open_url(egui::OpenUrl::new_tab(issue_url(issue)));
-            }
+            Action::OpenIssue(issue) => self.open_page(&issue_url(issue)),
+            Action::OpenRelease(url) => self.open_page(&url),
         }
     }
 }
@@ -501,6 +534,10 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| ui.strong("Petribox"));
             });
+        // The first frame is drawn before anything goes to the network.
+        if ctx.cumulative_frame_nr() > 0 {
+            self.check_for_update(&ctx);
+        }
         if let Some(problem) = &self.problem {
             egui::Frame::central_panel(ui.style()).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());

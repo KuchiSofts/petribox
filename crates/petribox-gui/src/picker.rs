@@ -30,6 +30,8 @@ pub enum Action {
     Setup(JobKind),
     Cancel,
     OpenIssue(u32),
+    /// A release page from the update notice.
+    OpenRelease(String),
 }
 
 /// What the PC still needs before a sandbox can start.
@@ -53,6 +55,8 @@ pub struct Picker {
     pub busy: bool,
     /// A line about QEMU's or the hypervisor's setup, while or after it runs.
     pub notice: Option<String>,
+    /// A newer release than this build.
+    pub update: Option<crate::update::Release>,
 }
 
 impl Picker {
@@ -68,6 +72,7 @@ impl Picker {
             host: Host::Checking,
             busy: false,
             notice: None,
+            update: None,
         }
     }
 
@@ -84,6 +89,15 @@ impl Picker {
         let mut action = None;
         ui.heading("Pick a system");
         ui.add_space(8.0);
+        if let Some(release) = &self.update {
+            ui.horizontal(|ui| {
+                ui.label(format!("Petribox {} is out.", release.tag));
+                if ui.link("See what changed").clicked() {
+                    action = Some(Action::OpenRelease(release.url.clone()));
+                }
+            });
+            ui.add_space(8.0);
+        }
         self.host_banner(ui, &mut action);
         // As many cards in a row as the window has room for. egui's own
         // wrapping cannot see a card's width before placing it.
@@ -397,6 +411,26 @@ mod tests {
             h.state().1,
             Some(Action::Setup(JobKind::Image("ubuntu".into())))
         );
+    }
+
+    #[test]
+    fn an_update_notice_links_to_the_release() {
+        let url = "https://github.com/KuchiSofts/petribox/releases/tag/v0.2.0";
+        let h = harness(picker(catalog(&[])));
+        assert!(
+            h.query_by_label_contains("is out").is_none(),
+            "no notice without a release"
+        );
+        let mut p = picker(catalog(&[]));
+        p.update = Some(crate::update::Release {
+            tag: "v0.2.0".into(),
+            url: url.into(),
+        });
+        let mut h = harness(p);
+        h.get_by_label("Petribox v0.2.0 is out.");
+        h.get_by_label("See what changed").click();
+        h.run();
+        assert_eq!(h.state().1, Some(Action::OpenRelease(url.into())));
     }
 
     #[test]

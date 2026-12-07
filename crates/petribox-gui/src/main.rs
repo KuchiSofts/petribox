@@ -14,6 +14,7 @@ mod setup;
 mod systems;
 mod theme;
 mod toolbar;
+mod update;
 mod vnc;
 
 use eframe::egui;

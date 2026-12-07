@@ -65,6 +65,12 @@ pub fn run_as_invoker(_exe: &Path, _arguments: &str) -> Result<i32> {
     Err(unsupported())
 }
 
+pub fn open_web_page(_url: &str) -> Result<()> {
+    Err(Error::Unsupported(
+        "opening a web page on this system".into(),
+    ))
+}
+
 pub fn enable_windows_feature(_name: &str) -> Result<()> {
     Err(unsupported())
 }

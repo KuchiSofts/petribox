@@ -511,6 +511,37 @@ pub fn run_as_invoker(exe: &Path, arguments: &str) -> Result<i32> {
     Ok(status.code().unwrap_or(-1))
 }
 
+/// Opens an https page in the user's browser, with Windows' own "open".
+pub fn open_web_page(url: &str) -> Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    if !super::is_web_page(url) {
+        return Err(Error::config("link", "not an https web page"));
+    }
+    let (verb, page) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated and live through the call;
+    // the other pointers may be null.
+    let done = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            page.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Anything above 32 means the browser was asked.
+    if done as isize > 32 {
+        Ok(())
+    } else {
+        Err(Error::io(
+            "opening the page in the browser",
+            io::Error::other(format!("Windows answered {}", done as isize)),
+        ))
+    }
+}
+
 fn is_feature_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
