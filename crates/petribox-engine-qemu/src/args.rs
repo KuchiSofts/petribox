@@ -47,6 +47,8 @@ pub struct VmFiles<'a> {
     pub vars: Option<&'a Path>,
     pub qmp_sock: &'a Path,
     pub agent_sock: &'a Path,
+    /// The VNC socket a Petribox window shows the guest's screen through.
+    pub vnc_sock: Option<&'a Path>,
     pub serial_log: &'a Path,
     /// A writable disk the guest copies files onto, used when an image is built.
     pub export: Option<&'a Path>,
@@ -144,6 +146,9 @@ pub fn build_args(
         "-display",
         if spec.headless { "none" } else { "sdl" }.into(),
     );
+    if let Some(vnc) = files.vnc_sock {
+        add("-vnc", format!("unix:{}", escape_path(vnc)));
+    }
     add("-device", "qemu-xhci".into());
     add("-device", "usb-tablet".into());
     add("-device", "virtio-serial-pci".into());
@@ -202,6 +207,7 @@ mod tests {
             vars: Some(Path::new("R/vars.fd")),
             qmp_sock: Path::new("R/qmp.sock"),
             agent_sock: Path::new("R/agent.sock"),
+            vnc_sock: None,
             serial_log: Path::new("R/serial.log"),
             export: None,
             kernel: None,
@@ -298,6 +304,31 @@ mod tests {
     }
 
     #[test]
+    fn every_sandbox_has_a_vnc_socket() {
+        let vnc = Path::new("C:/data/run/ab12cd34/vnc.sock");
+        let f = VmFiles {
+            vnc_sock: Some(vnc),
+            ..files()
+        };
+        for headless in [true, false] {
+            let s = VmSpec { headless, ..spec() };
+            let a = build_args(&q(), &s, &f, &tuning(), "t");
+            assert!(
+                has(&a, "-vnc", "unix:C:/data/run/ab12cd34/vnc.sock"),
+                "{a:?}"
+            );
+        }
+        let without = build_args(&q(), &spec(), &files(), &tuning(), "t");
+        assert!(!without.iter().any(|x| x == "-vnc"));
+    }
+
+    #[test]
+    fn a_usb_tablet_gives_absolute_pointer_positions() {
+        let a = build_args(&q(), &spec(), &files(), &tuning(), "t");
+        assert!(has(&a, "-device", "qemu-xhci") && has(&a, "-device", "usb-tablet"));
+    }
+
+    #[test]
     fn hardware_and_switches() {
         let mut s = spec();
         s.hardware = Hardware {
@@ -379,6 +410,7 @@ mod tests {
             vars: Some(Path::new("a,b/vars")),
             qmp_sock: Path::new("a,b/qmp"),
             agent_sock: Path::new("a,b/agent"),
+            vnc_sock: None,
             serial_log: Path::new("a,b/serial"),
             export: Some(Path::new("a,b/export")),
             kernel: None,
@@ -474,6 +506,7 @@ mod tests {
             vars: Some(&vars),
             qmp_sock: &qmp_sock,
             agent_sock: &agent_sock,
+            vnc_sock: None,
             serial_log: &serial_log,
             export: None,
             kernel: None,

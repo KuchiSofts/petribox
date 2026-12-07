@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Globalization::{GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
 use windows_sys::Win32::Security::Authorization::{
@@ -26,8 +26,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS, GetCurrentProcess,
-    OpenProcessToken,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS, GetCurrentProcess, OpenProcess,
+    OpenProcessToken, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 pub use uds_windows::{UnixListener, UnixStream};
@@ -158,6 +158,31 @@ fn powershell(script: &str) -> Command {
 fn valid_sid(sid: &str) -> bool {
     let digits_and_dashes = sid.bytes().skip(1).all(|b| b.is_ascii_digit() || b == b'-');
     sid.starts_with("S-1-") && digits_and_dashes
+}
+
+/// Watches another process, to notice when it has ended.
+pub struct ProcessWatch(Handle);
+
+impl ProcessWatch {
+    pub fn open(pid: u32) -> Result<ProcessWatch> {
+        if pid == 0 {
+            return Err(Error::Engine("no process to watch".into()));
+        }
+        // SAFETY: OpenProcess takes plain values; a null handle means failure.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return Err(Error::io(
+                "watching the owner process",
+                io::Error::last_os_error(),
+            ));
+        }
+        Ok(ProcessWatch(Handle(handle)))
+    }
+
+    pub fn exited(&self) -> bool {
+        // SAFETY: the handle is open for as long as self lives.
+        unsafe { WaitForSingleObject(self.0.0, 0) == WAIT_OBJECT_0 }
+    }
 }
 
 #[cfg(test)]
@@ -478,6 +503,22 @@ pub fn windows_feature_enabled(name: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_watch_sees_a_process_end() {
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let watch = ProcessWatch::open(child.id()).unwrap();
+        assert!(!watch.exited());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(watch.exited());
+        assert!(ProcessWatch::open(0).is_err(), "pid 0 is never an owner");
+    }
+
     use super::*;
     use std::process::{Command, Stdio};
     use std::thread::sleep;

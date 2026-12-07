@@ -1,24 +1,19 @@
 //! `petri run`: starts a sandbox, in this terminal or in the background.
 
-use crate::cmd::{REQUEST_TIMEOUT, data_paths, engine};
+use crate::cmd::{data_paths, engine};
 use crate::output;
 use petribox_core::config::{self, Overrides};
-use petribox_core::control::{Request, State, Status, request};
+use petribox_core::control::{State, Status};
 use petribox_core::engine::Engine;
-use petribox_core::paths::{DataPaths, scrub};
+use petribox_core::launch::start_supervisor;
+use petribox_core::paths::DataPaths;
 use petribox_core::spec::{GuestOs, VmSpec};
 use petribox_core::supervisor::{READY_TIMEOUT, Supervise, supervise};
 use petribox_core::{Error, Result, os};
-use serde_json::Value;
-use std::io::{self, BufRead, BufReader, Read};
-use std::process::{Child, Command, Stdio};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
-
-/// How often a background start is looked at.
-const POLL: Duration = Duration::from_millis(100);
+use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -126,7 +121,13 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
         }
         return Ok(true);
     }
-    let status = start_detached(&paths, &spec, args.json)?;
+    let exe = std::env::current_exe().map_err(|e| Error::io("finding petri.exe", e))?;
+    let json = args.json;
+    let status = start_supervisor(&exe, &paths, &spec, &mut |id| {
+        if !json {
+            output::say(&starting_line(spec.os, id));
+        }
+    })?;
     if args.json {
         output::print_json(&status);
     } else {
@@ -163,92 +164,6 @@ fn run_attached(
     })
 }
 
-/// What the background process wrote on a line of its standard output.
-enum Said {
-    /// The sandbox's control socket is up. This is its id.
-    Id(String),
-    Failed(Error),
-    Nothing,
-}
-
-fn child_said(line: Option<io::Result<String>>) -> Said {
-    let Some(Ok(line)) = line else {
-        return Said::Nothing;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&line) else {
-        return Said::Nothing;
-    };
-    if let Some(id) = value["id"].as_str() {
-        return Said::Id(id.to_string());
-    }
-    let error = &value["error"];
-    match (error["code"].as_str(), error["message"].as_str()) {
-        (Some(code), Some(message)) => Said::Failed(Error::remote(code, message.to_string())),
-        _ => Said::Nothing,
-    }
-}
-
-/// The error for a background process that ended without a word on its
-/// standard output: the first line it left on its error output, if any.
-fn silent_end(child: &mut Child) -> Error {
-    let mut said = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut said);
-    }
-    let first = said.lines().map(str::trim).find(|line| !line.is_empty());
-    Error::Engine(scrub(
-        first.unwrap_or("the sandbox process ended without saying why"),
-    ))
-}
-
-/// Starts `petri supervise` as a process of its own and waits until the guest
-/// has reported, or has run out of time to.
-fn start_detached(paths: &DataPaths, spec: &VmSpec, json: bool) -> Result<Status> {
-    const CONTEXT: &str = "starting the sandbox in the background";
-    let closed_early = || Error::Engine("the sandbox closed while it was starting".into());
-    let exe = std::env::current_exe().map_err(|e| Error::io(CONTEXT, e))?;
-    let mut command = Command::new(exe);
-    command
-        .arg("supervise")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = os::spawn_detached(&mut command)?;
-    if let Some(stdin) = child.stdin.take() {
-        // If the process is gone already, what it wrote says why.
-        let _ = serde_json::to_writer(stdin, spec);
-    }
-    let stdout = child.stdout.take().ok_or_else(closed_early)?;
-    let mut lines = BufReader::new(stdout).lines();
-    let id = match child_said(lines.next()) {
-        Said::Id(id) => id,
-        Said::Failed(error) => return Err(error),
-        Said::Nothing => return Err(silent_end(&mut child)),
-    };
-    if !json {
-        output::say(&starting_line(spec.os, &id));
-    }
-    let run_dir = paths.run().join(&id);
-    loop {
-        match request(&run_dir, &Request::Status, REQUEST_TIMEOUT) {
-            Ok(status) if status.state == State::Closing => return Err(closed_early()),
-            Ok(status) if status.state != State::Starting => return Ok(status),
-            _ => {}
-        }
-        if child
-            .try_wait()
-            .map_err(|e| Error::io(CONTEXT, e))?
-            .is_some()
-        {
-            return Err(match child_said(lines.next()) {
-                Said::Failed(error) => error,
-                _ => closed_early(),
-            });
-        }
-        sleep(POLL);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +179,7 @@ mod tests {
             pid: 1,
             supervisor_pid: 2,
             headless: false,
+            display: None,
             start_ms: None,
             facts: None,
             agent: None,
@@ -314,6 +230,7 @@ mod tests {
     fn a_run_without_a_window_does_not_mention_one() {
         let headless = Status {
             headless: true,
+            display: None,
             ..ready()
         };
         assert!(
@@ -347,22 +264,5 @@ mod tests {
              `petri screenshot 3fa9c2d1 <file.png>` shows its screen.\n\
              Close the window or press Ctrl+C to end. Everything inside is deleted.\n"
         );
-    }
-
-    #[test]
-    fn what_the_background_process_says_first() {
-        let said = |line: &str| child_said(Some(Ok(line.to_string())));
-        assert!(matches!(said(r#"{"id":"3fa9c2d1"}"#), Said::Id(id) if id == "3fa9c2d1"));
-        let failed = said(r#"{"error":{"code":"missing_image","message":"No ubuntu image yet."}}"#);
-        let Said::Failed(error) = failed else {
-            panic!("expected an error")
-        };
-        assert_eq!(
-            (error.code(), error.to_string()),
-            ("missing_image", "No ubuntu image yet.".to_string())
-        );
-        assert!(matches!(child_said(None), Said::Nothing));
-        assert!(matches!(said("hello"), Said::Nothing));
-        assert!(matches!(said(r#"{"id":7}"#), Said::Nothing));
     }
 }

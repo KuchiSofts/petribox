@@ -335,6 +335,82 @@ fn while_running<R>(
     value
 }
 
+/// A process to stand in for the app that owns a sandbox.
+fn owner_process() -> std::process::Child {
+    let mut ping = std::process::Command::new("ping");
+    if cfg!(windows) {
+        ping.args(["-n", "30", "127.0.0.1"]);
+    } else {
+        ping.args(["-c", "30", "127.0.0.1"]);
+    }
+    ping.stdout(std::process::Stdio::null()).spawn().unwrap()
+}
+
+/// Runs a sandbox owned by a process, kills the owner once the sandbox is
+/// ready, and gives what the supervisor returned and how long it took.
+fn owner_dies(paths: &DataPaths, eng: &FakeEngine, spec: VmSpec) -> (Result<Status>, Duration) {
+    let mut owner = owner_process();
+    let spec = VmSpec {
+        owner_pid: Some(owner.id()),
+        ..spec
+    };
+    let job = job(paths, eng, spec);
+    thread::scope(|scope| {
+        let sandbox = scope.spawn(move || supervise(job, &mut |_| {}));
+        wait_for_state(paths, State::Ready);
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        let killed = Instant::now();
+        let result = sandbox.join().unwrap();
+        (result, killed.elapsed())
+    })
+}
+
+#[test]
+fn a_throwaway_sandbox_closes_when_its_owner_dies() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    let (result, took) = owner_dies(&paths, &eng, spec());
+    assert_eq!(result.unwrap().state, State::Closing);
+    assert!(took < 3 * SECOND, "{took:?}");
+    assert_eq!(eng.shutdowns(), [ShutdownMode::Kill]);
+    assert!(run_ids(&paths).is_empty());
+}
+
+#[test]
+fn a_kept_sandbox_shuts_down_cleanly_when_its_owner_dies() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    let (result, _) = owner_dies(&paths, &eng, kept("owned"));
+    result.unwrap();
+    assert!(
+        matches!(eng.shutdowns()[..], [ShutdownMode::Graceful { .. }]),
+        "{:?}",
+        eng.shutdowns()
+    );
+    assert!(paths.sandboxes().join("owned").exists(), "its disk is kept");
+}
+
+#[test]
+fn no_owner_means_no_watch() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    let ready_a_while = while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        thread::sleep(Duration::from_millis(500));
+        ask(&paths, &id, &Request::Status).unwrap().state
+    });
+    assert_eq!(ready_a_while, State::Ready);
+}
+
+#[test]
+fn the_status_names_the_display_socket() {
+    let (paths, eng) = (setup(), FakeEngine::ready_forever(50));
+    let display = while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        ask(&paths, &id, &Request::Status).unwrap().display
+    });
+    let display = display.expect("every sandbox has a display socket");
+    assert_eq!(display.file_name().unwrap(), "vnc.sock");
+}
+
 #[test]
 fn throwaway_run_leaves_nothing() {
     let (paths, eng) = (setup(), FakeEngine::ready_then_exit(50, 300));
@@ -422,7 +498,11 @@ fn a_caller_that_hangs_up_cancels_the_copy() {
     fs::write(&file, "hello").unwrap();
     while_running(&paths, &eng, spec(), || {
         let id = wait_for_state(&paths, State::Ready);
-        let answer = copy_in(&paths.run().join(&id), std::slice::from_ref(&file), &mut |_, _| false);
+        let answer = copy_in(
+            &paths.run().join(&id),
+            std::slice::from_ref(&file),
+            &mut |_, _| false,
+        );
         assert_eq!(answer.unwrap_err().code(), "cancelled");
         let deadline = Instant::now() + 5 * SECOND;
         while !eng.copy_cancelled.load(Ordering::SeqCst) {

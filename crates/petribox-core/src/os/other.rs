@@ -68,3 +68,21 @@ pub fn run_as_invoker(_exe: &Path, _arguments: &str) -> Result<i32> {
 pub fn enable_windows_feature(_name: &str) -> Result<()> {
     Err(unsupported())
 }
+
+/// Watches another process, to notice when it has ended.
+pub struct ProcessWatch(u32);
+
+impl ProcessWatch {
+    pub fn open(pid: u32) -> Result<ProcessWatch> {
+        if pid == 0 || !Path::new(&format!("/proc/{pid}")).exists() {
+            return Err(Error::Engine("no process to watch".into()));
+        }
+        Ok(ProcessWatch(pid))
+    }
+
+    /// Only Linux is checked; this crate's other hosts come with the Mac
+    /// engine later.
+    pub fn exited(&self) -> bool {
+        !Path::new(&format!("/proc/{}", self.0)).exists()
+    }
+}

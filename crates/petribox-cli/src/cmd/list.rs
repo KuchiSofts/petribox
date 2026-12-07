@@ -75,6 +75,7 @@ mod tests {
             pid: 1,
             supervisor_pid: 2,
             headless: false,
+            display: None,
             start_ms: None,
             facts: None,
             agent: None,

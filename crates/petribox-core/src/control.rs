@@ -90,6 +90,9 @@ pub struct Status {
     pub pid: u32,
     pub supervisor_pid: u32,
     pub headless: bool,
+    /// The VNC socket that shows the guest's screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<PathBuf>,
     /// Milliseconds from the start of `petri run` to the guest's report.
     pub start_ms: Option<u64>,
     pub facts: Option<GuestFacts>,
@@ -357,6 +360,7 @@ mod tests {
             pid: 7,
             supervisor_pid: 8,
             headless: false,
+            display: None,
             start_ms: Some(8400),
             facts: Some(GuestFacts {
                 cpus: 4,

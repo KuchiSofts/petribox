@@ -149,6 +149,7 @@ fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSp
         },
         network,
         headless: overrides.headless,
+        owner_pid: None,
     })
 }
 

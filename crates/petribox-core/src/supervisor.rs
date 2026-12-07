@@ -9,6 +9,7 @@ use crate::control::{self, Caller, Listener, Request, State, Status};
 use crate::dropplan::{self, CopyReport};
 use crate::engine::{AgentHandle, Engine, ShutdownMode, Vm};
 use crate::images::{SandboxInfo, load_sandbox_info, save_sandbox_info};
+use crate::os;
 use crate::paths::{DataPaths, scrub};
 use crate::rundir::{LOCKLESS_GRACE, RunDir, sweep};
 use crate::spec::{GuestOs, VmSpec};
@@ -199,6 +200,7 @@ fn run_sandbox(
         pid: vm.pid(),
         supervisor_pid: std::process::id(),
         headless: job.spec.headless,
+        display: Some(run.path.join(DISPLAY_FILE)),
         start_ms: None,
         facts: None,
         agent: None,
@@ -213,6 +215,18 @@ fn run_sandbox(
     session.enter(State::Starting);
 
     let mut force = false;
+    // An owner that cannot be watched is an owner that is gone already.
+    let owner = match job.spec.owner_pid.map(os::ProcessWatch::open) {
+        Some(Err(_)) => {
+            session
+                .log
+                .line("the owner is gone before the sandbox started");
+            None
+        }
+        Some(Ok(watch)) => Some(watch),
+        None => None,
+    };
+    let mut owner_gone = job.spec.owner_pid.is_some() && owner.is_none();
     let mut stop_callers: Vec<Caller> = Vec::new();
     // Stats and copies run on their own threads so the loop stays quick.
     let cancel_copies = Arc::new(AtomicBool::new(false));
@@ -287,7 +301,11 @@ fn run_sandbox(
             }
         }
         workers.retain(|worker| !worker.is_finished());
-        if !stop_callers.is_empty() || job.stop.load(Ordering::SeqCst) {
+        if !owner_gone && owner.as_ref().is_some_and(os::ProcessWatch::exited) {
+            session.log.line("the owner ended, so the sandbox closes");
+            owner_gone = true;
+        }
+        if owner_gone || !stop_callers.is_empty() || job.stop.load(Ordering::SeqCst) {
             break false;
         }
     };
@@ -329,6 +347,9 @@ fn run_sandbox(
     ended?;
     Ok(session.current())
 }
+
+/// The VNC socket in the run folder that shows the guest's screen.
+pub const DISPLAY_FILE: &str = "vnc.sock";
 
 /// How long a stop waits for copies and stats calls to end.
 const WORKER_GRACE: Duration = Duration::from_secs(5);

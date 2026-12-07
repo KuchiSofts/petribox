@@ -35,8 +35,25 @@ pub fn say(text: &str) {
 }
 
 pub fn print_json<T: Serialize>(value: &T) {
-    let line = serde_json::to_string(value).expect("output types hold plain data");
-    say(&format!("{line}\n"));
+    say(&format!("{}\n", json_line(value)));
+}
+
+/// One line of JSON with the home folder written as `~` in every string,
+/// so that no field, now or later, carries the account name.
+fn json_line<T: Serialize>(value: &T) -> String {
+    let mut value = serde_json::to_value(value).expect("output types hold plain data");
+    scrub_strings(&mut value);
+    value.to_string()
+}
+
+fn scrub_strings(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => *text = petribox_core::paths::scrub(text),
+        Value::Array(items) => items.iter_mut().for_each(scrub_strings),
+        Value::Object(map) => map.values_mut().for_each(scrub_strings),
+        _ => {}
+    }
 }
 
 /// Rows of text as a table: each column as wide as its widest cell, two
@@ -70,6 +87,25 @@ pub fn show_path(path: &Path) -> String {
 mod tests {
     use super::*;
     use petribox_core::Error;
+
+    #[test]
+    fn json_output_does_not_name_the_home_folder() {
+        let Some(home) = petribox_core::paths::home_dir() else {
+            return;
+        };
+        let socket = home.join("AppData").join("vnc.sock");
+        let value = serde_json::json!({
+            "display": socket,
+            "nested": [{"path": home.join("x").display().to_string()}],
+            "n": 3
+        });
+        let line = json_line(&value);
+        let account = home.file_name().unwrap().to_string_lossy().to_string();
+        assert!(!line.contains(&account), "{line}");
+        let back: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert!(back["display"].as_str().unwrap().starts_with('~'), "{line}");
+        assert_eq!(back["n"], 3);
+    }
 
     #[test]
     fn error_text_does_not_name_the_home_folder() {

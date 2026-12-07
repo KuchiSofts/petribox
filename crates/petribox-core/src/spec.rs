@@ -73,4 +73,8 @@ pub struct VmSpec {
     pub hardware: Hardware,
     pub network: NetworkMode,
     pub headless: bool,
+    /// The process that owns the sandbox, such as the Petribox app. When it
+    /// ends, the sandbox closes: a throwaway one at once, a kept one cleanly.
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
 }

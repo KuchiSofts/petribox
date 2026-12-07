@@ -8,6 +8,7 @@ pub mod engine;
 pub mod error;
 pub mod fetch;
 pub mod images;
+pub mod launch;
 pub mod os;
 pub mod paths;
 pub mod rundir;

@@ -105,6 +105,7 @@ impl QemuEngine {
         const CONTEXT: &str = "starting QEMU";
         let at = |name: &str| run.path.join(name);
         let (qmp_sock, agent_sock) = (run.socket("qmp")?, run.socket("agent")?);
+        let vnc_sock = run.socket("vnc")?;
         let (serial_log, log_path) = (at(SERIAL_LOG), at(LOG_FILE));
         let vars = match self.tuning.firmware {
             Firmware::Uefi if extras.kernel.is_none() => {
@@ -121,6 +122,7 @@ impl QemuEngine {
             vars: vars.as_deref(),
             qmp_sock: &qmp_sock,
             agent_sock: &agent_sock,
+            vnc_sock: Some(&vnc_sock),
             serial_log: &serial_log,
             export: extras.export,
             kernel: extras.kernel,
