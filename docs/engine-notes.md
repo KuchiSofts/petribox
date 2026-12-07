@@ -26,6 +26,9 @@ QEMU 11.1.0, installer qemu-w64-setup-20260811.exe, checked 2026-12-07 on Window
 - `needrestart` is on the removal list. It restarts services after package work, which a throwaway system has no use for.
 - The build on the test PC, with the download already there: 4 min 23 s. The image is 2.7 GB on disk (budget 5 GB) and the idle desktop uses 713 MB of memory (budget 1024 MB). The download is 845 MB.
 - A build that fails keeps the guest's console output in `images/ubuntu/last-build.log`. The last lines say where it stopped.
+- A second removal list takes the server tools a desktop test machine does not use: manual pages, `command-not-found`, the tracing tools (`bpftrace`, `bpfcc-tools`, `linux-perf`), `rsyslog`, the SSH server, `git`, `vim`, the AWS libraries and a few more. apt pulls other packages along with them, so the list runs only after a dry run shows that nothing on a protected list (kernel, boot loader, systemd, the desktop, `sudo`) goes too. A trial on a copy removed 92 packages and 535 MB; the desktop, Files, Terminal and the network still worked. Kernel headers stay: removing them takes the running kernel's packages along, and the first trial hung on that question.
+- Ready is reported once `gnome-shell` owns a picture buffer on the virtual graphics card (`/sys/kernel/debug/dri/*/framebuffer`). The session starts the ready script 1 to 2 s before the first desktop frame; before this wait, a screenshot taken on the ready line still showed the firmware's 1280x800 picture. The card's number differs between firmwares, so the path has a wildcard. The wait gives up after 10 s.
+- With both changes the image is 2.1 GB on disk and the idle desktop uses 687 MB. The build took 6 min 33 s with the download.
 
 ## The Windows hypervisor
 

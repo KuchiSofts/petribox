@@ -1,0 +1,188 @@
+//! `cargo xtask bench-start`: how long a default Ubuntu sandbox takes from
+//! `vsb run` until its desktop is up.
+
+use serde_json::Value;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const DEFAULT_RUNS: usize = 10;
+
+/// Start times of a series of runs, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    pub median: u64,
+    pub min: u64,
+    pub max: u64,
+    pub runs: usize,
+}
+
+impl fmt::Display for Summary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = |ms: u64| ms as f64 / 1000.0;
+        write!(
+            f,
+            "start time over {} runs: median {:.1} s, minimum {:.1} s, maximum {:.1} s",
+            self.runs,
+            s(self.median),
+            s(self.min),
+            s(self.max)
+        )
+    }
+}
+
+/// The number after `--runs`, or 10.
+pub fn parse_runs(args: &[String]) -> Result<usize, String> {
+    match args {
+        [] => Ok(DEFAULT_RUNS),
+        [flag, count] if flag == "--runs" => match count.parse() {
+            Ok(runs) if runs > 0 => Ok(runs),
+            _ => Err(format!("--runs takes a number from 1 up, not `{count}`")),
+        },
+        _ => Err("usage: cargo xtask bench-start [--runs 10]".to_string()),
+    }
+}
+
+pub fn summarize(values: &[u64]) -> Option<Summary> {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let (min, max) = (*sorted.first()?, *sorted.last()?);
+    let middle = sorted.len() / 2;
+    let median = if sorted.len() % 2 == 1 {
+        sorted[middle]
+    } else {
+        (sorted[middle - 1] + sorted[middle]) / 2
+    };
+    Some(Summary {
+        median,
+        min,
+        max,
+        runs: sorted.len(),
+    })
+}
+
+/// The id and the start time in what `vsb run --detach --json` printed.
+pub fn started(stdout: &str) -> Result<(String, u64), String> {
+    let status: Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| format!("vsb printed no JSON: {}", stdout.trim()))?;
+    if let Some(message) = status["error"]["message"].as_str() {
+        return Err(message.to_string());
+    }
+    let id = status["id"].as_str().ok_or("vsb reported no id")?;
+    let start_ms = status["start_ms"]
+        .as_u64()
+        .ok_or_else(|| format!("sandbox {id} reported no start_ms"))?;
+    Ok((id.to_string(), start_ms))
+}
+
+fn release_binary(root: &Path) -> Result<PathBuf, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let built = Command::new(cargo)
+        .current_dir(root)
+        .args(["build", "--release", "-p", "vsb-cli"])
+        .status()
+        .map_err(|e| format!("cargo did not start: {e}"))?;
+    if !built.success() {
+        return Err("the release build failed".to_string());
+    }
+    let name = format!("vsb{}", std::env::consts::EXE_SUFFIX);
+    Ok(root.join("target").join("release").join(name))
+}
+
+/// Starts one windowed sandbox, closes it again and gives its start time.
+fn one_start(vsb: &Path) -> Result<u64, String> {
+    let run = Command::new(vsb)
+        .args(["run", "ubuntu", "--detach", "--json"])
+        .output()
+        .map_err(|e| format!("vsb did not start: {e}"))?;
+    let (id, start_ms) = started(&String::from_utf8_lossy(&run.stdout))?;
+    let stop = Command::new(vsb)
+        .args(["stop", &id])
+        .output()
+        .map_err(|e| format!("vsb did not start: {e}"))?;
+    if !stop.status.success() {
+        let said = String::from_utf8_lossy(&stop.stderr);
+        return Err(format!("sandbox {id} did not stop: {}", said.trim()));
+    }
+    Ok(start_ms)
+}
+
+/// Measures `runs` starts after one that is thrown away, and prints them.
+pub fn bench_start(root: &Path, args: &[String]) -> Result<Summary, String> {
+    let runs = parse_runs(args)?;
+    let vsb = release_binary(root)?;
+    println!("warm-up: {} ms (not counted)", one_start(&vsb)?);
+    let mut times = Vec::with_capacity(runs);
+    for run in 1..=runs {
+        let start_ms = one_start(&vsb)?;
+        println!("run {run}: {start_ms} ms");
+        times.push(start_ms);
+    }
+    let summary = summarize(&times).expect("at least one run");
+    println!("{summary}");
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn ten_runs_unless_told_otherwise() {
+        assert_eq!(parse_runs(&args(&[])), Ok(10));
+        assert_eq!(parse_runs(&args(&["--runs", "3"])), Ok(3));
+    }
+
+    #[test]
+    fn a_bad_run_count_is_refused() {
+        for bad in [
+            &["--runs"][..],
+            &["--runs", "0"],
+            &["--runs", "x"],
+            &["--fast"],
+        ] {
+            assert!(parse_runs(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_median_of_an_odd_count_is_the_middle_value() {
+        let s = summarize(&[9000, 7000, 8000]).unwrap();
+        assert_eq!((s.median, s.min, s.max, s.runs), (8000, 7000, 9000, 3));
+    }
+
+    #[test]
+    fn the_median_of_an_even_count_is_between_the_middle_two() {
+        let s = summarize(&[10, 40, 20, 30]).unwrap();
+        assert_eq!((s.median, s.min, s.max), (25, 10, 40));
+        assert!(summarize(&[]).is_none());
+    }
+
+    #[test]
+    fn a_ready_sandbox_gives_its_id_and_start_time() {
+        let out = r#"{"id":"ab12cd","state":"ready","start_ms":8449,"pid":1}"#;
+        assert_eq!(started(out), Ok(("ab12cd".to_string(), 8449)));
+    }
+
+    #[test]
+    fn a_failed_start_gives_the_message_of_vsb() {
+        let out = r#"{"error":{"code":"missing_image","message":"No ubuntu image."}}"#;
+        assert_eq!(started(out), Err("No ubuntu image.".to_string()));
+        let no_time = r#"{"id":"ab12cd","state":"starting","start_ms":null}"#;
+        assert!(started(no_time).unwrap_err().contains("start_ms"));
+        assert!(started("not json").is_err());
+    }
+
+    #[test]
+    fn the_summary_is_printed_in_seconds() {
+        let s = summarize(&[12_340, 11_900, 13_049]).unwrap();
+        assert_eq!(
+            s.to_string(),
+            "start time over 3 runs: median 12.3 s, minimum 11.9 s, maximum 13.0 s"
+        );
+    }
+}

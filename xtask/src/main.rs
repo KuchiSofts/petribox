@@ -1,16 +1,25 @@
 //! Developer commands for this repository. Run with `cargo xtask <command>`.
 
+mod bench;
 mod privacy;
 
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo xtask privacy-check [--staged]";
+const USAGE: &str = "usage: cargo xtask privacy-check [--staged]
+       cargo xtask bench-start [--runs 10]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("privacy-check") => privacy_check(args.iter().any(|a| a == "--staged")),
+        Some("bench-start") => match bench::bench_start(repo_root(), &args[1..]) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("bench-start: {error}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -18,11 +27,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn privacy_check(staged: bool) -> ExitCode {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn repo_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("xtask sits in the repo");
-    match privacy::scan_repo(root, staged) {
+        .expect("xtask sits in the repo")
+}
+
+fn privacy_check(staged: bool) -> ExitCode {
+    match privacy::scan_repo(repo_root(), staged) {
         Ok(findings) if findings.is_empty() => ExitCode::SUCCESS,
         Ok(findings) => {
             for finding in &findings {

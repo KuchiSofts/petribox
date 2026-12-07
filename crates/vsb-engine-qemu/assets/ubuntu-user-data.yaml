@@ -36,6 +36,9 @@ write_files:
     content: |
       #!/bin/sh
       port=/dev/virtio-ports/vsb.agent
+      # The session starts this script about a second before the desktop is
+      # drawn. Wait until the picture of the desktop exists.
+      sudo -n sh -c 'n=0; until grep -qs "allocated by = gnome-shell" /sys/kernel/debug/dri/*/framebuffer || [ $n -ge 200 ]; do sleep 0.05; n=$((n+1)); done'
       used() { awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print t-a}' /proc/meminfo; }
       total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
       nics=$(ls /sys/class/net | grep -vc '^lo$')
@@ -89,7 +92,26 @@ runcmd:
       apt-get -o DPkg::Lock::Timeout=300 purge -y "$p" || true
     done
     apt-get -o DPkg::Lock::Timeout=300 autoremove --purge -y || true
-  - systemctl mask systemd-networkd-wait-online.service NetworkManager-wait-online.service apt-daily.timer apt-daily-upgrade.timer man-db.timer motd-news.timer e2scrub_all.timer fstrim.timer
+  - |
+    # Server tools a desktop test machine does not need. apt may take more
+    # packages with them, so a dry run is checked first and the whole list
+    # is skipped if anything the system needs would go too.
+    export DEBIAN_FRONTEND=noninteractive
+    apt="apt-get -o DPkg::Lock::Timeout=300"
+    apt-mark manual nano apparmor > /dev/null
+    gone=""
+    for p in man-db manpages command-not-found python3-commandnotfound bpftrace bpfcc-tools python3-bpfcc linux-perf linux-tools-common trace-cmd sysstat python3-botocore python3-boto3 rsyslog networkd-dispatcher lxd-installer sos tmux motd-news-config git vim vim-runtime openssh-server openssh-sftp-server ssh-import-id bolt friendly-recovery; do
+      dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null | grep -qx installed && gone="$gone $p"
+    done
+    $apt -s purge --autoremove $gone < /dev/null | awk '$1 == "Purg" || $1 == "Remv" {print $2}' > /var/tmp/vsb-removal-plan
+    if grep -E '^(linux-(image|modules|virtual|generic|base|firmware)|grub|shim|dracut|initramfs|systemd|udev|gdm3|gnome-shell|gnome-session|ubuntu-session|nautilus|gnome-terminal|xwayland|cloud-init|netplan|sudo|apparmor|nano|mutter|libmutter|mesa|libgl|libegl|libgbm|libdrm)' /var/tmp/vsb-removal-plan; then
+      echo "vsb: the second removal list would take a package the system needs, so it is skipped"
+    else
+      timeout 900 $apt purge --autoremove -y $gone < /dev/null || echo "vsb: the second removal list failed"
+    fi
+    rm -f /var/tmp/vsb-removal-plan
+  - systemctl mask systemd-networkd-wait-online.service NetworkManager-wait-online.service apt-daily.timer apt-daily-upgrade.timer man-db.timer motd-news.timer e2scrub_all.timer fstrim.timer grub-common.service grub-initrd-fallback.service e2scrub_reap.service
+  - systemctl --global mask localsearch-3.service
   - systemctl set-default graphical.target
   - dconf update
   - update-grub

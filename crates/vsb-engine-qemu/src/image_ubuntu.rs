@@ -468,15 +468,43 @@ mod tests {
     }
 
     /// The lines the guest script prints must be the ones the host reads.
-    #[test]
-    fn the_guest_script_speaks_the_host_format() {
+    /// The script in the image that reports to the host.
+    fn ready_script() -> String {
         let y: serde_yaml::Value = serde_yaml::from_str(USER_DATA).unwrap();
         let files = y["write_files"].as_sequence().unwrap();
         let script = files
             .iter()
             .find(|f| f["path"] == "/usr/local/bin/vsb-ready")
             .unwrap();
-        let script = script["content"].as_str().unwrap();
+        script["content"].as_str().unwrap().to_string()
+    }
+
+    /// The session starts the script about a second before the desktop is
+    /// drawn. A screenshot taken on the first ready line showed the
+    /// firmware's picture, in the firmware's size.
+    #[test]
+    fn ready_is_reported_once_the_desktop_is_on_screen() {
+        let script = ready_script();
+        let picture = "allocated by = gnome-shell";
+        let wait = script
+            .lines()
+            .find(|line| line.contains(picture))
+            .expect("the script waits for the picture of the desktop");
+        assert!(script.find(picture).unwrap() < script.find("printf 'READY ").unwrap());
+        assert!(wait.contains("sudo -n "), "read as root, never ask");
+        assert!(
+            wait.contains("/sys/kernel/debug/dri/*/framebuffer"),
+            "the number of the card differs between firmwares"
+        );
+        assert!(
+            wait.contains("-ge 200") && wait.contains("sleep 0.05"),
+            "ready is reported after 10 seconds whatever happens"
+        );
+    }
+
+    #[test]
+    fn the_guest_script_speaks_the_host_format() {
+        let script = ready_script();
         let format_of = |start: &str| {
             let line = script.lines().find(|line| line.contains(start)).unwrap();
             let from = line.find(start).unwrap();
@@ -527,6 +555,63 @@ mod tests {
     /// A package script that asks systemd to start a service from the
     /// early-boot hook waits for the boot to go on, and the boot waits for
     /// the hook. The first real build stood still for 44 minutes that way.
+    /// The second removal list takes server tools a desktop test machine
+    /// does not need. apt may pull more packages along with them, so the
+    /// list runs only when a dry run shows nothing the system needs goes too.
+    #[test]
+    fn the_second_removal_runs_only_after_a_dry_run_passes() {
+        let y: serde_yaml::Value = serde_yaml::from_str(USER_DATA).unwrap();
+        let block = y["runcmd"][1].as_str().unwrap();
+        let dry = block.find(" -s purge --autoremove ").expect("a dry run");
+        let real = block.find("purge --autoremove -y ").expect("the removal");
+        assert!(dry < real);
+        assert!(block.contains("DEBIAN_FRONTEND=noninteractive"));
+        assert!(block.contains("timeout 900 "), "the build never hangs here");
+        assert!(
+            block.contains("< /dev/null"),
+            "no question may stop the build"
+        );
+        let guard = block
+            .lines()
+            .find(|line| line.starts_with("if grep -E"))
+            .expect("the dry run is checked");
+        for needed in [
+            "linux-(image|modules",
+            "systemd",
+            "gdm3",
+            "gnome-shell",
+            "sudo",
+        ] {
+            assert!(guard.contains(needed), "{needed} is not protected");
+        }
+        let list = block
+            .lines()
+            .find(|line| line.starts_with("for p in "))
+            .unwrap();
+        for wanted in [
+            "man-db",
+            "command-not-found",
+            "bpftrace",
+            "linux-perf",
+            "rsyslog",
+        ] {
+            assert!(list.split(' ').any(|w| w == wanted), "{wanted} stays");
+        }
+        for kept in [
+            "linux-headers",
+            "nano",
+            "apparmor",
+            "sudo",
+            "gdm3",
+            "ubuntu-session",
+        ] {
+            assert!(
+                !list.contains(kept),
+                "{kept} is needed or drags the kernel along"
+            );
+        }
+    }
+
     #[test]
     fn packages_are_only_touched_late_in_the_boot() {
         let y: serde_yaml::Value = serde_yaml::from_str(USER_DATA).unwrap();
