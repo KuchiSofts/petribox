@@ -12,9 +12,11 @@ use std::process::Child;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use vsb_core::engine::{Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
+use vsb_core::images::{BootFiles, boot_files, load_manifest};
 use vsb_core::os::{self, KillOnDropJob, UnixStream};
+use vsb_core::paths::DataPaths;
 use vsb_core::rundir::RunDir;
-use vsb_core::spec::VmSpec;
+use vsb_core::spec::{GuestOs, VmSpec};
 use vsb_core::{Error, Result};
 
 /// How long QEMU gets to open its sockets after it was started.
@@ -26,6 +28,9 @@ const GUEST_PORT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const QUIT_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 const LOG_FILE: &str = "qemu.log";
+/// The kernel command line after `root=`, the same one the image's boot
+/// loader passes.
+pub(crate) const KERNEL_ARGS: &str = "ro quiet console=tty1 console=ttyS0";
 /// The file in the run folder that gets what the guest writes to its
 /// serial console.
 pub(crate) const SERIAL_LOG: &str = "serial.log";
@@ -56,38 +61,64 @@ pub(crate) fn qemu_img(install: &QemuInstall, args: &[&OsStr], failed: &str) -> 
 pub struct QemuEngine {
     pub install: QemuInstall,
     pub tuning: Tuning,
+    /// The data folder, where `launch` looks for the image's kernel.
+    pub paths: DataPaths,
+}
+
+/// What a boot gets besides the sandbox's disk.
+#[derive(Default)]
+pub struct BootExtras<'a> {
+    /// A read-only disk with first-boot settings, used when an image is built.
+    pub seed: Option<&'a Path>,
+    /// A writable disk the guest copies files onto, used when an image is built.
+    pub export: Option<&'a Path>,
+    /// Kernel, ramdisk and command line, to start the kernel directly.
+    pub kernel: Option<(&'a Path, &'a Path, &'a str)>,
 }
 
 impl QemuEngine {
+    /// The image's kernel and ramdisk with the command line to start them,
+    /// when the image has them. QEMU then starts the kernel itself and the
+    /// firmware and boot loader are skipped.
+    pub fn direct_boot(&self, os: GuestOs) -> Result<Option<(BootFiles, String)>> {
+        let manifest = load_manifest(&self.paths, os)?;
+        let files = manifest.and_then(|m| boot_files(&self.paths, &m));
+        Ok(files.map(|f| {
+            let append = format!("root={} {KERNEL_ARGS}", f.root);
+            (f, append)
+        }))
+    }
+
     /// Starts QEMU and connects to its control socket and its guest port.
-    /// `seed` is an extra read-only disk, used when an image is built.
     pub fn start(
         &self,
         spec: &VmSpec,
         run: &RunDir,
         disk: &Path,
-        seed: Option<&Path>,
+        extras: &BootExtras,
     ) -> Result<QemuVm> {
         const CONTEXT: &str = "starting QEMU";
         let at = |name: &str| run.path.join(name);
         let (qmp_sock, agent_sock) = (run.socket("qmp")?, run.socket("agent")?);
         let (serial_log, log_path) = (at(SERIAL_LOG), at(LOG_FILE));
         let vars = match self.tuning.firmware {
-            Firmware::Uefi => {
+            Firmware::Uefi if extras.kernel.is_none() => {
                 let vars = at("vars.fd");
                 fs::copy(self.install.firmware_vars_template(), &vars)
                     .map_err(|e| Error::io("copying the firmware settings", e))?;
                 Some(vars)
             }
-            Firmware::Bios => None,
+            _ => None,
         };
         let files = VmFiles {
             disk,
-            seed,
+            seed: extras.seed,
             vars: vars.as_deref(),
             qmp_sock: &qmp_sock,
             agent_sock: &agent_sock,
             serial_log: &serial_log,
+            export: extras.export,
+            kernel: extras.kernel,
         };
         let title = format!("vmsandbox {} {}", spec.os, run.id);
         let log = File::create(&log_path).map_err(|e| Error::io(CONTEXT, e))?;
@@ -204,7 +235,15 @@ impl Engine for QemuEngine {
     }
 
     fn launch(&self, spec: &VmSpec, run: &RunDir, disk: &Path) -> Result<Box<dyn Vm>> {
-        Ok(Box::new(self.start(spec, run, disk, None)?))
+        let boot = self.direct_boot(spec.os)?;
+        let kernel = boot
+            .as_ref()
+            .map(|(f, append)| (f.kernel.as_path(), f.initrd.as_path(), append.as_str()));
+        let extras = BootExtras {
+            kernel,
+            ..BootExtras::default()
+        };
+        Ok(Box::new(self.start(spec, run, disk, &extras)?))
     }
 }
 
@@ -296,17 +335,50 @@ mod tests {
         assert_eq!(first_line(" \n"), None);
     }
 
-    #[test]
-    fn capabilities_of_this_engine() {
-        let engine = QemuEngine {
+    fn engine_in(paths: &DataPaths) -> QemuEngine {
+        QemuEngine {
             install: QemuInstall {
                 dir: "Q".into(),
                 version: (11, 1, 0),
             },
             tuning: Tuning::default(),
-        };
+            paths: paths.clone(),
+        }
+    }
+
+    #[test]
+    fn capabilities_of_this_engine() {
+        let engine = engine_in(&DataPaths { root: "D".into() });
         let c = engine.capabilities();
         assert!(c.cpu_name && !c.agent && !c.snapshot_start);
+    }
+
+    #[test]
+    fn the_kernel_is_used_when_the_image_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: dir.path().into(),
+        };
+        let engine = engine_in(&paths);
+        assert_eq!(engine.direct_boot(GuestOs::Ubuntu).unwrap(), None);
+
+        let image = paths.image_dir(GuestOs::Ubuntu);
+        std::fs::create_dir_all(&image).unwrap();
+        std::fs::write(image.join("vmlinuz"), "k").unwrap();
+        std::fs::write(image.join("initrd.img"), "i").unwrap();
+        let manifest = serde_json::json!({
+            "os": "ubuntu", "release": "26.04", "source_url": "u", "source_sha256": "s",
+            "built_utc": "t", "firmware": "uefi", "disk_bytes": 1, "idle_used_kb": 1,
+            "kernel": "vmlinuz", "initrd": "initrd.img", "root": "LABEL=cloudimg-rootfs"
+        });
+        std::fs::write(image.join("manifest.json"), manifest.to_string()).unwrap();
+        let (files, append) = engine.direct_boot(GuestOs::Ubuntu).unwrap().unwrap();
+        assert_eq!(files.kernel, image.join("vmlinuz"));
+        assert_eq!(files.initrd, image.join("initrd.img"));
+        assert_eq!(
+            append,
+            "root=LABEL=cloudimg-rootfs ro quiet console=tty1 console=ttyS0"
+        );
     }
 
     // The tests below start the real program with software emulation and no
@@ -340,7 +412,11 @@ mod tests {
         };
         Real {
             _dir: dir,
-            engine: QemuEngine { install, tuning },
+            engine: QemuEngine {
+                install,
+                tuning,
+                paths: paths.clone(),
+            },
             paths,
             spec,
         }

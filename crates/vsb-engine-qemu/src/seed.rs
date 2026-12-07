@@ -1,7 +1,7 @@
 //! The small disk that carries first-boot settings into a cloud image.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use vsb_core::{Error, Result};
 
@@ -12,14 +12,7 @@ const SEED_BYTES: u64 = 1024 * 1024;
 const LABEL: [u8; 11] = *b"CIDATA     ";
 
 fn write_volume(path: &Path, user_data: &str, meta_data: &str) -> io::Result<()> {
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
-    file.set_len(SEED_BYTES)?;
-    fatfs::format_volume(&file, fatfs::FormatVolumeOptions::new().volume_label(LABEL))?;
+    let file = blank_volume(path, SEED_BYTES, LABEL)?;
     let volume = fatfs::FileSystem::new(&file, fatfs::FsOptions::new())?;
     for (name, text) in [("user-data", user_data), ("meta-data", meta_data)] {
         let mut entry = volume.root_dir().create_file(name)?;
@@ -27,6 +20,61 @@ fn write_volume(path: &Path, user_data: &str, meta_data: &str) -> io::Result<()>
         entry.flush()?;
     }
     volume.unmount()
+}
+
+/// The size of the disk the guest copies its kernel and ramdisk onto.
+/// Together they are about 60 MB.
+const EXPORT_BYTES: u64 = 128 * 1024 * 1024;
+const EXPORT_LABEL: [u8; 11] = *b"VSBEXPORT  ";
+
+fn blank_volume(path: &Path, bytes: u64, label: [u8; 11]) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.set_len(bytes)?;
+    fatfs::format_volume(&file, fatfs::FormatVolumeOptions::new().volume_label(label))?;
+    Ok(file)
+}
+
+/// Writes an empty 128 MiB FAT volume labelled `VSBEXPORT`, which a guest
+/// that is being built copies files onto.
+pub fn write_export_disk(path: &Path) -> Result<()> {
+    let written = blank_volume(path, EXPORT_BYTES, EXPORT_LABEL);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
+        .map(drop)
+        .map_err(|e| Error::io("making the disk the new system copies its kernel onto", e))
+}
+
+fn copy_out(volume: &Path, name: &str, to: &Path) -> io::Result<()> {
+    let image = File::options().read(true).write(true).open(volume)?;
+    let volume = fatfs::FileSystem::new(image, fatfs::FsOptions::new())?;
+    let mut file = volume.root_dir().open_file(name)?;
+    let mut out = File::create(to)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        out.write_all(&buffer[..read])?;
+    }
+    out.sync_all()
+}
+
+/// Copies the file `name` from the top folder of the FAT volume in
+/// `volume` to `to`. On failure nothing is left at `to`.
+pub fn copy_from_volume(volume: &Path, name: &str, to: &Path) -> Result<()> {
+    let copied = copy_out(volume, name, to);
+    if copied.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    copied.map_err(|e| Error::io(format!("copying {name} from the new system"), e))
 }
 
 /// Writes a 1 MiB FAT volume labelled `CIDATA` that holds the two files
@@ -42,7 +90,7 @@ pub fn write_seed(path: &Path, user_data: &str, meta_data: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
 
     fn open(path: &Path) -> fatfs::FileSystem<std::fs::File> {
         let file = std::fs::File::options()
@@ -61,6 +109,44 @@ mod tests {
             .read_to_string(&mut text)
             .unwrap();
         text
+    }
+
+    #[test]
+    fn the_export_disk_is_an_empty_fat_volume_labelled_vsbexport() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("export.img");
+        write_export_disk(&p).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 128 * 1024 * 1024);
+        let fs = open(&p);
+        assert_eq!(fs.volume_label().trim(), "VSBEXPORT");
+        assert_eq!(fs.root_dir().iter().count(), 0);
+    }
+
+    #[test]
+    fn a_file_is_copied_off_a_volume_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("export.img");
+        write_export_disk(&p).unwrap();
+        let body: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+        {
+            let fs = open(&p);
+            let mut file = fs.root_dir().create_file("vmlinuz").unwrap();
+            file.write_all(&body).unwrap();
+        }
+        let out = d.path().join("vmlinuz");
+        copy_from_volume(&p, "vmlinuz", &out).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), body);
+    }
+
+    #[test]
+    fn a_file_missing_from_the_volume_is_an_error_and_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("export.img");
+        write_export_disk(&p).unwrap();
+        let out = d.path().join("initrd.img");
+        let error = copy_from_volume(&p, "initrd.img", &out).unwrap_err();
+        assert!(error.to_string().contains("initrd.img"), "{error}");
+        assert!(!out.exists());
     }
 
     #[test]

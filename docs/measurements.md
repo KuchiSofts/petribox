@@ -13,6 +13,9 @@ Numbers from the step 1 acceptance runs. Start time is the `start_ms` that `vsb 
 | Boot path | Display device | Median | Minimum | Maximum | 10 s target |
 |---|---|---|---|---|---|
 | UEFI firmware, GRUB | virtio-vga | 20.9 s | 17.9 s | 24.5 s | missed |
+| Kernel started directly by QEMU | virtio-vga | 16.1 s | 14.8 s | 82.3 s (see below) | missed |
+
+Without its one slow run, the direct start series lies between 14.8 s and 18.0 s. The slow run took 82.3 s; what it waited for is described under "Slow starts" below.
 
 ## Display device and firmware
 
@@ -33,5 +36,14 @@ virtio-vga stays: VGA is no faster, and bochs-display never reported ready. The 
 |---|---|---|---|
 | First build | 2.7 GB | 713 MB | met |
 | With the second removal list | 2.1 GB | 687 MB | met |
+| With the kernel kept beside the disk (17 MB kernel, 43 MB ramdisk) | 2.1 GB | 685 MB | met |
 
-The image build took 6 min 33 s, including the 845 MB download.
+The image build took 6 min 33 s, including the 845 MB download. With the kernel copied out and the measuring boot started directly, it took 5 min 33 s with the download already there.
+
+## Slow starts
+
+One start in the direct series took 82.3 s. Its run folder was gone before its logs could be read. Fifteen more starts with their logs kept took between 13.7 s and 17.6 s (median 15.0 s), and none was slow. The cause is not known yet.
+
+In the fastest of those fifteen (13.7 s), QEMU was up and connected 1.35 s after the supervisor started, and the remaining 12.3 s were the guest starting Linux and the desktop.
+
+One image build failed 20 s in with "timed out: waiting for QEMU to answer": QEMU accepted the control connection but did not greet within 5 s at the first boot. The same build run again straight after worked. The cause is not known yet.

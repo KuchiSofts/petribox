@@ -118,6 +118,12 @@ runcmd:
   - apt-get clean
   - rm -rf /var/lib/apt/lists/*
   - journalctl --vacuum-size=1M
+  # Hand the kernel and its ramdisk to the host, which starts them directly.
+  - |
+    mkdir -p /run/vsb-export
+    mount LABEL=VSBEXPORT /run/vsb-export
+    cp -L /boot/vmlinuz /boot/initrd.img /run/vsb-export/
+    umount /run/vsb-export
   - touch /etc/cloud/cloud-init.disabled
 power_state:
   mode: poweroff
