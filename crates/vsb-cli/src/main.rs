@@ -5,6 +5,7 @@ mod output;
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
@@ -21,11 +22,31 @@ struct Cli {
 enum Command {
     /// Check that this PC can run sandboxes and install what is missing
     Setup(cmd::setup::Args),
+    /// Start a sandbox
+    Run(cmd::run::Args),
+    /// Show the sandboxes that are running
+    List(cmd::list::Args),
+    /// Close a sandbox
+    Stop(cmd::stop::Args),
+    /// Delete the data a sandbox kept
+    Reset(cmd::reset::Args),
+    /// Save a picture of a sandbox's screen
+    Screenshot(cmd::screenshot::Args),
+    #[command(hide = true)]
+    Supervise,
 }
 
 fn main() -> ExitCode {
+    // The start time of a sandbox is measured from here.
+    let started = Instant::now();
     match Cli::parse().command {
         Command::Setup(args) => finish(args.json, cmd::setup::run(&args)),
+        Command::Run(args) => finish(args.json, cmd::run::run(&args, started)),
+        Command::List(args) => finish(args.json, cmd::list::run(&args)),
+        Command::Stop(args) => finish(args.json, cmd::stop::run(&args)),
+        Command::Reset(args) => finish(args.json, cmd::reset::run(&args)),
+        Command::Screenshot(args) => finish(args.json, cmd::screenshot::run(&args)),
+        Command::Supervise => cmd::supervise::run(started),
     }
 }
 

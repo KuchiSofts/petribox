@@ -3,13 +3,15 @@
 use serde::Serialize;
 use serde_json::json;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::Path;
 use vsb_core::Error;
-use vsb_core::paths::redact_home;
+use vsb_core::paths::{redact_home, scrub};
 
 /// The error object every command prints with `--json` when it fails.
 pub fn error_json(err: &Error) -> String {
-    json!({"error": {"code": err.code(), "message": err.to_string()}}).to_string()
+    let message = scrub(&err.to_string());
+    json!({"error": {"code": err.code(), "message": message}}).to_string()
 }
 
 /// Prints the error, as JSON on stdout when asked and as text on stderr
@@ -18,16 +20,23 @@ pub fn fail(json: bool, err: &Error) -> ! {
     if json {
         println!("{}", error_json(err));
     } else {
-        eprintln!("error: {err}");
+        eprintln!("error: {}", scrub(&err.to_string()));
     }
     std::process::exit(1)
 }
 
+/// Writes text for the user. Whoever was reading may be gone, for example
+/// when the output was piped into a program that has ended, and that must
+/// not stop a sandbox from being cleaned up.
+pub fn say(text: &str) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
 pub fn print_json<T: Serialize>(value: &T) {
-    println!(
-        "{}",
-        serde_json::to_string(value).expect("output types hold plain data")
-    );
+    let line = serde_json::to_string(value).expect("output types hold plain data");
+    say(&format!("{line}\n"));
 }
 
 fn show_path_from(path: &Path, home: Option<OsString>) -> String {
@@ -45,6 +54,18 @@ pub fn show_path(path: &Path) -> String {
 mod tests {
     use super::*;
     use vsb_core::Error;
+
+    #[test]
+    fn error_text_does_not_name_the_home_folder() {
+        let Some(home) = vsb_core::paths::home_dir() else {
+            return;
+        };
+        let error = Error::Engine(format!("cannot open {}", home.join("x.png").display()));
+        let v: serde_json::Value = serde_json::from_str(&error_json(&error)).unwrap();
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("engine: cannot open ~"), "{message}");
+        assert!(!message.contains(&*home.to_string_lossy()));
+    }
 
     #[test]
     fn errors_as_json() {
