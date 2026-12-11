@@ -10,6 +10,7 @@ pub mod setup;
 pub mod stop;
 pub mod supervise;
 
+use petribox_core::config::check_sandbox_name;
 use petribox_core::paths::DataPaths;
 use petribox_core::rundir::list_ids;
 use petribox_core::{Error, Result};
@@ -38,10 +39,17 @@ pub fn engine(paths: &DataPaths) -> Result<QemuEngine> {
 /// could show has one, so nothing typed as an id is ever used as a path.
 pub fn run_dir_of(paths: &DataPaths, id: &str) -> Result<PathBuf> {
     if list_ids(paths)?.iter().any(|known| known == id) {
-        Ok(paths.run().join(id))
-    } else {
-        Err(Error::NoSuchSandbox(id.to_string()))
+        return Ok(paths.run().join(id));
     }
+    if check_sandbox_name(id).is_ok() && paths.sandbox_dir(id).is_dir() {
+        return Err(Error::Remote {
+            code: "no_such_sandbox",
+            message: format!(
+                "no running sandbox with id {id}. '{id}' is a saved sandbox: run `petri list` to find its running id, or `petri reset {id}` to delete it."
+            ),
+        });
+    }
+    Err(Error::NoSuchSandbox(id.to_string()))
 }
 
 #[cfg(test)]
@@ -66,5 +74,20 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn a_saved_sandbox_name_gets_a_helpful_next_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: dir.path().into(),
+        };
+        std::fs::create_dir_all(paths.sandbox_dir("my-box")).unwrap();
+        let err = run_dir_of(&paths, "my-box").unwrap_err();
+        assert_eq!(err.code(), "no_such_sandbox");
+        let text = err.to_string();
+        assert!(text.contains("saved sandbox"), "{text}");
+        assert!(text.contains("petri list"), "{text}");
+        assert!(text.contains("petri reset my-box"), "{text}");
     }
 }
