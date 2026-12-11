@@ -895,14 +895,32 @@ impl Picker {
                     }
                     if self.keep_files {
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        let matching_kept: Vec<String> = self
+                            .kept
+                            .iter()
+                            .filter(|k| k.os.is_none_or(|os| os.as_str() == key))
+                            .map(|k| k.name.clone())
+                            .collect();
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Name").color(p.text_muted));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.keep_name)
                                     .hint_text("e.g. dev-box or work")
-                                    .desired_width(220.0)
+                                    .desired_width(200.0)
                                     .char_limit(64),
                             );
+                            if !matching_kept.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Existing:").size(11.5).color(p.text_muted),
+                                );
+                                for name in matching_kept {
+                                    let active = self.keep_name.trim() == name;
+                                    if ui.selectable_label(active, &name).clicked() {
+                                        self.keep_name = name;
+                                    }
+                                }
+                            }
                         });
                         let trimmed = self.keep_name.trim();
                         if !trimmed.is_empty()
@@ -961,6 +979,29 @@ impl Picker {
             {
                 *action = Some(Action::OpenConfig);
             }
+            if !self.can_start() {
+                let hint = if self.host == Host::Checking {
+                    Some("Checking this PC...")
+                } else if self.host != Host::Ready {
+                    Some("Finish PC setup above first")
+                } else {
+                    match &card.state {
+                        CardState::NotSetUp { .. } | CardState::Failed { .. } => {
+                            Some("Download and set up this system above first")
+                        }
+                        CardState::SettingUp(_) => Some("Wait for setup to finish"),
+                        CardState::ComingSoon => Some("Not available yet"),
+                        CardState::Ready { .. } if self.keep_files => {
+                            Some("Enter a valid saved sandbox name above")
+                        }
+                        CardState::Ready { .. } => None,
+                    }
+                };
+                if let Some(hint) = hint {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(hint).size(12.0).color(p.text_muted));
+                }
+            }
         });
     }
 
@@ -1002,12 +1043,15 @@ impl Picker {
                             ui.label(RichText::new(format!("{} {name}", status.os)).strong());
                             let (dot, fg, bg) = match status.state {
                                 State::Ready => (p.accent, p.accent, p.accent_bg),
-                                State::Starting => (p.amber, p.amber, p.amber_bg),
-                                State::Unresponsive | State::Closing => {
-                                    (p.text_muted, p.text_muted, p.pill_bg)
+                                State::Starting | State::Unresponsive => {
+                                    (p.amber, p.amber, p.amber_bg)
                                 }
+                                State::Closing => (p.text_muted, p.text_muted, p.pill_bg),
                             };
                             theme::pill(ui, status.state.as_str(), fg, bg, Some(dot));
+                            if status.persist.is_some() {
+                                theme::pill(ui, "saved", p.text_muted, p.pill_bg, None);
+                            }
                             if status.network == NetworkMode::Host {
                                 theme::pill(ui, "host", p.amber, p.amber_bg, Some(p.amber));
                             }
@@ -1358,9 +1402,23 @@ impl Picker {
                         .size(16.0)
                         .strong(),
                 );
+                let line_count = log.lines().count();
+                if line_count > 0 {
+                    let word = if line_count == 1 { "line" } else { "lines" };
+                    theme::pill(
+                        ui,
+                        &format!("{line_count} {word}"),
+                        p.text_muted,
+                        p.pill_bg,
+                        None,
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Close").clicked() {
                         close = true;
+                    }
+                    if !log.trim().is_empty() && ui.button("Copy log").clicked() {
+                        ui.ctx().copy_text(log.clone());
                     }
                 });
             });
@@ -1958,5 +2016,35 @@ mod tests {
         h.query_all_by_label("Stop all").last().unwrap().click();
         h.run();
         assert_eq!(h.state().2, Some(Action::StopAllSandboxes));
+    }
+
+    #[test]
+    fn disabled_start_hints_quick_pick_and_build_log_copy() {
+        // Not set up card shows an inline explanation beside the disabled Start button.
+        let h = harness(picker(catalog(&[])));
+        h.get_by_label("Download and set up this system above first");
+
+        // Build log modal displays line count and Copy log button.
+        let mut p = picker(ready_ubuntu());
+        p.build_log = Some(("Ubuntu 26.04".into(), "first line\nsecond line\n".into()));
+        let h = harness(p);
+        h.get_by_label("2 lines");
+        h.get_by_label("Copy log");
+
+        // Storage quick-pick chip populates the saved sandbox name in one click.
+        let mut p = picker(ready_ubuntu());
+        p.kept = vec![KeptSandbox {
+            name: "my-lab".into(),
+            os: Some(petribox_core::spec::GuestOs::Ubuntu),
+        }];
+        let mut h = harness(p);
+        h.get_by_label("Configure").click();
+        h.run();
+        h.get_by_label("Keep my files as a saved sandbox").click();
+        h.run();
+        h.get_by_label("Existing:");
+        h.query_all_by_label("my-lab").next().unwrap().click();
+        h.run();
+        h.get_by_label("Start Ubuntu 26.04 (my-lab)");
     }
 }

@@ -166,13 +166,39 @@ impl Bar<'_> {
                     }
                 }
                 if let Some(usage) = self.usage {
+                    let low_disk = usage.disk_free_tenths_gb.is_some_and(|t| t < 10);
+                    let (fg, bg, dot) = if low_disk {
+                        (AMBER, p.amber_bg, Some(AMBER))
+                    } else {
+                        (p.text, p.pill_bg, None)
+                    };
+                    let mut tip = if usage.mem_total_mb > 0 {
+                        format!(
+                            "CPU: {}%  |  RAM: {} / {} MB",
+                            usage.cpu_percent, usage.mem_used_mb, usage.mem_total_mb
+                        )
+                    } else {
+                        format!(
+                            "CPU: {}%  |  RAM: {} MB",
+                            usage.cpu_percent, usage.mem_used_mb
+                        )
+                    };
+                    if let Some(tenths) = usage.disk_free_tenths_gb {
+                        let gb = tenths as f32 / 10.0;
+                        if low_disk {
+                            tip.push_str(&format!("  |  Low guest disk: {gb:.1} GB free"));
+                        } else {
+                            tip.push_str(&format!("  |  Guest disk free: {gb:.1} GB"));
+                        }
+                    }
                     theme::pill(
                         ui,
                         &format!("CPU {}%   RAM {} MB", usage.cpu_percent, usage.mem_used_mb),
-                        p.text,
-                        p.pill_bg,
-                        None,
-                    );
+                        fg,
+                        bg,
+                        dot,
+                    )
+                    .on_hover_text(tip);
                 }
                 if let Some(name) = self.saved_name {
                     theme::pill(

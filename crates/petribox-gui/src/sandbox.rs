@@ -32,11 +32,14 @@ pub enum Phase {
     Ended,
 }
 
-/// CPU and memory use in the guest, rounded as shown.
+/// CPU, memory, and disk use in the guest, rounded as shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
     pub cpu_percent: u32,
     pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    /// Guest free disk space in tenths of a GB (`Some(142)` = `14.2 GB`), when reported.
+    pub disk_free_tenths_gb: Option<u64>,
 }
 
 /// What the window asks the app to do.
@@ -400,6 +403,13 @@ impl Sandbox {
         }
         let focused = response.has_focus() && self.asking.is_none();
         if focused {
+            // Subtle accent ring shows keyboard input is going to the guest.
+            ui.painter_at(clip).rect_stroke(
+                view,
+                0.0,
+                Stroke::new(2.0, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
             // Tab, the arrows and Escape belong to the guest.
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
@@ -763,6 +773,8 @@ mod tests {
         s.usage = Some(Usage {
             cpu_percent: 3,
             mem_used_mb: 690,
+            mem_total_mb: 4096,
+            disk_free_tenths_gb: Some(150),
         });
         let mut h = harness(s);
         h.run();

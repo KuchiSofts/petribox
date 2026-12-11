@@ -653,10 +653,26 @@ impl Window {
         let (Some(dir), None) = (&self.run_dir, &self.shot) else {
             return;
         };
-        let name = format!("{} screenshot.png", title_of(&self.sandbox.system));
+        let label = self.sandbox.name.as_deref().or(self.sandbox.id.as_deref());
+        let name = screenshot_filename(&self.sandbox.system, label, std::time::SystemTime::now());
         if let Some(path) = save_dialog(&name) {
             self.shot = Some(session::screenshot(dir.clone(), path, ctx.clone()));
         }
+    }
+}
+
+/// Default Windows-safe PNG filename with a UTC timestamp so repeated
+/// screenshots never overwrite each other.
+fn screenshot_filename(system: &str, label: Option<&str>, at: std::time::SystemTime) -> String {
+    let stamp = petribox_core::images::utc_timestamp(at)
+        .replace('T', " ")
+        .replace(':', "-")
+        .trim_end_matches('Z')
+        .to_string();
+    let title = title_of(system);
+    match label {
+        Some(tag) if !tag.is_empty() => format!("{title} ({tag}) {stamp}.png"),
+        _ => format!("{title} {stamp}.png"),
     }
 }
 
@@ -895,9 +911,23 @@ mod tests {
         tx.send(Reading::Usage(Usage {
             cpu_percent: 1,
             mem_used_mb: 600,
+            mem_total_mb: 4096,
+            disk_free_tenths_gb: Some(120),
         }))
         .unwrap();
         window.poll(&ctx, &paths);
         assert!(window.sandbox.copier.is_some());
+    }
+
+    #[test]
+    fn screenshot_filenames_include_label_and_windows_safe_timestamp() {
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let named = screenshot_filename("ubuntu", Some("dev-box"), at);
+        assert_eq!(named, "Ubuntu 26.04 (dev-box) 2023-11-14 22-13-20.png");
+        assert!(!named.contains(':'));
+        assert_eq!(
+            screenshot_filename("ubuntu", None, at),
+            "Ubuntu 26.04 2023-11-14 22-13-20.png"
+        );
     }
 }

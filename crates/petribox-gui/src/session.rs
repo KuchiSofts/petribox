@@ -194,9 +194,15 @@ pub fn find(id: String, paths: DataPaths, ctx: egui::Context) -> Receiver<News> 
 
 /// The numbers shown in the toolbar.
 pub fn usage(stats: &GuestStats) -> Usage {
+    let disk_free_tenths_gb = (stats.disk_free_kb > 0).then(|| {
+        // Round to 0.1 GB (100 MB) so minor guest writes do not cause idle repaints.
+        (stats.disk_free_kb * 10) / (1024 * 1024)
+    });
     Usage {
         cpu_percent: stats.cpu_percent.clamp(0.0, 100.0).round() as u32,
         mem_used_mb: stats.mem_used_kb / 1024,
+        mem_total_mb: stats.mem_total_kb / 1024,
+        disk_free_tenths_gb,
     }
 }
 
@@ -427,20 +433,23 @@ mod tests {
 
     #[test]
     fn usage_is_rounded_and_capped() {
-        let stats = |cpu: f32, kb: u64| GuestStats {
+        let stats = |cpu: f32, kb: u64, disk_kb: u64| GuestStats {
             cpu_percent: cpu,
             mem_used_kb: kb,
             mem_total_kb: 4 << 20,
-            disk_free_kb: 0,
+            disk_free_kb: disk_kb,
         };
         assert_eq!(
-            usage(&stats(12.6, 700 * 1024)),
+            usage(&stats(12.6, 700 * 1024, 14_500_000)),
             Usage {
                 cpu_percent: 13,
-                mem_used_mb: 700
+                mem_used_mb: 700,
+                mem_total_mb: 4096,
+                disk_free_tenths_gb: Some(138),
             }
         );
-        assert_eq!(usage(&stats(250.0, 0)).cpu_percent, 100);
-        assert_eq!(usage(&stats(f32::NAN, 0)).cpu_percent, 0);
+        assert_eq!(usage(&stats(250.0, 0, 0)).cpu_percent, 100);
+        assert_eq!(usage(&stats(f32::NAN, 0, 0)).cpu_percent, 0);
+        assert_eq!(usage(&stats(0.0, 0, 0)).disk_free_tenths_gb, None);
     }
 }
