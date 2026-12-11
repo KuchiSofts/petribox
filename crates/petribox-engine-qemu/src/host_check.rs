@@ -13,6 +13,8 @@ pub const WHPX_FEATURE: &str = "HypervisorPlatform";
 /// The size of the pinned QEMU installer, for the question before it is
 /// downloaded.
 pub const QEMU_DOWNLOAD_MB: u64 = 197;
+/// Approximate space QEMU takes on disk once extracted and installed.
+pub const QEMU_INSTALLED_MB: u64 = 1207;
 
 /// QEMU and the hypervisor, as found on this PC.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +120,7 @@ mod tests {
     #[test]
     fn the_installer_size_matches_the_question_petri_asks() {
         assert_eq!(QEMU_DOWNLOAD_MB, 197);
+        assert_eq!(QEMU_INSTALLED_MB, 1207);
         assert!(locate::pin::URL.ends_with(".exe"));
     }
 }

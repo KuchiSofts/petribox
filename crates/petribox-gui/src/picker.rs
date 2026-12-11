@@ -289,7 +289,7 @@ impl Picker {
                 Some("Engine required"),
                 Some(
                     "Petribox runs each sandbox in QEMU, a free machine emulator. \
-                     It is not on this PC yet."
+                     It is not on this PC yet (197 MB download, about 1.2 GB on disk once installed)."
                         .to_string(),
                 ),
                 Some((
@@ -301,8 +301,9 @@ impl Picker {
             Host::HypervisorOff => (
                 Some("Hypervisor required"),
                 Some(
-                    "Sandboxes need the Windows Hypervisor Platform, a Windows feature that \
-                     is turned off. Windows asks for permission, then needs a restart."
+                    "Sandboxes need the Windows Hypervisor Platform, a built-in Windows feature \
+                     that lets QEMU run virtual machines at full speed. Windows asks for \
+                     administrator permission, then needs a restart."
                         .to_string(),
                 ),
                 Some((
@@ -1062,10 +1063,18 @@ impl Picker {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button(RichText::new("Stop").color(p.danger)).clicked() {
+                                    let (stop_label, force) = if status.state == State::Closing {
+                                        ("Force stop", true)
+                                    } else {
+                                        ("Stop", status.persist.is_none())
+                                    };
+                                    if ui
+                                        .button(RichText::new(stop_label).color(p.danger))
+                                        .clicked()
+                                    {
                                         *action = Some(Action::StopSandbox {
                                             id: status.id.clone(),
-                                            force: status.persist.is_none(),
+                                            force,
                                         });
                                     }
                                     if ui.button("Open window").clicked() {
@@ -2046,5 +2055,33 @@ mod tests {
         h.query_all_by_label("my-lab").next().unwrap().click();
         h.run();
         h.get_by_label("Start Ubuntu 26.04 (my-lab)");
+
+        // A closing saved sandbox offers Force stop (force: true).
+        let mut p = picker(ready_ubuntu());
+        p.running = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "ee55ff66",
+                "os": "ubuntu",
+                "state": "closing",
+                "persist": "my-lab",
+                "pid": 1,
+                "supervisor_pid": 2,
+                "headless": false,
+                "start_ms": 12000,
+                "facts": null,
+                "uptime_s": 90
+            }))
+            .unwrap(),
+        ];
+        let mut h = harness(p);
+        h.get_by_label("Force stop").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::StopSandbox {
+                id: "ee55ff66".into(),
+                force: true,
+            })
+        );
     }
 }
