@@ -29,6 +29,9 @@ pub enum Error {
     PathTooLong(usize),
     #[error("engine: {0}")]
     Engine(String),
+    /// The guest could not start a program it was asked to run.
+    #[error("{0}")]
+    CannotStart(String),
     #[error("not enough free space in the sandbox: {0}")]
     NoSpace(String),
     #[error("cancelled")]
@@ -37,6 +40,11 @@ pub enum Error {
         "this sandbox's image has no guest agent. Rebuild the image to copy files in: `petri image remove ubuntu`, then `petri image build ubuntu`."
     )]
     AgentMissing,
+    #[error(
+        "This image was built before Petribox could run programs in it. Rebuild it with \
+         `petri image remove ubuntu` and `petri image build ubuntu`."
+    )]
+    OldAgent,
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -51,7 +59,7 @@ pub enum Error {
 }
 
 /// Every value `Error::code` can give.
-const CODES: [&str; 15] = [
+const CODES: [&str; 17] = [
     "config",
     "unsupported",
     "missing_engine",
@@ -67,6 +75,8 @@ const CODES: [&str; 15] = [
     "no_space",
     "cancelled",
     "agent_missing",
+    "old_agent",
+    "cannot_start",
 ];
 
 impl Error {
@@ -87,6 +97,8 @@ impl Error {
             Error::NoSpace(_) => "no_space",
             Error::Cancelled => "cancelled",
             Error::AgentMissing => "agent_missing",
+            Error::OldAgent => "old_agent",
+            Error::CannotStart(_) => "cannot_start",
             Error::Io { .. } => "io",
             Error::Remote { code, .. } => code,
         }
@@ -131,6 +143,10 @@ mod remote_tests {
             Error::Timeout("waiting".into()),
             Error::PathTooLong(120),
             Error::io("reading", std::io::Error::other("denied")),
+            Error::OldAgent,
+            Error::AgentMissing,
+            Error::NoSpace("needs 2 GB".into()),
+            Error::CannotStart("no program named x".into()),
         ] {
             let back = Error::remote(error.code(), error.to_string());
             assert_eq!(

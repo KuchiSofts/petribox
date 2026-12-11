@@ -24,6 +24,18 @@ pub struct GuestStats {
     pub disk_free_kb: u64,
 }
 
+/// One reading of a guest process.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProcSample {
+    pub pid: u32,
+    /// False once the process has ended; the numbers are then zero.
+    pub alive: bool,
+    /// Of one CPU, so a process busy on two CPUs reads 200.
+    pub cpu_percent: f32,
+    pub rss_kb: u64,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     BadPath,
@@ -31,6 +43,8 @@ pub enum ErrorCode {
     Checksum,
     Io,
     Protocol,
+    /// A program to run does not exist. Since agent version 2.
+    NotFound,
 }
 
 /// What the agent sends.
@@ -51,6 +65,24 @@ pub enum GuestMsg {
         code: ErrorCode,
         detail: String,
     },
+    /// The program a `Run` asked for started.
+    RunStarted {
+        pid: u32,
+    },
+    /// Some of what it printed: `err` for its error output. Invalid UTF-8
+    /// is replaced.
+    Output {
+        err: bool,
+        text: String,
+    },
+    /// It ended: by itself with `code`, by `signal`, or ended by the agent
+    /// at its time limit.
+    Exited {
+        code: Option<i32>,
+        signal: Option<i32>,
+        timed_out: bool,
+    },
+    Proc(ProcSample),
 }
 
 /// What the host sends. No message asks the host for anything.
@@ -58,12 +90,33 @@ pub enum GuestMsg {
 #[serde(deny_unknown_fields)]
 pub enum HostMsg {
     StatsRequest,
-    CopyBegin { name: String },
-    MakeDir { path: String },
-    FileBegin { path: String, size: u64 },
-    FileEnd { sha256: String },
+    CopyBegin {
+        name: String,
+    },
+    MakeDir {
+        path: String,
+    },
+    FileBegin {
+        path: String,
+        size: u64,
+    },
+    FileEnd {
+        sha256: String,
+    },
     CopyEnd,
     CopyCancel,
+    /// Run `argv` as the desktop user in `cwd`, a folder relative to its
+    /// home (the home itself when `None`), and end it after `timeout_s`.
+    Run {
+        argv: Vec<String>,
+        cwd: Option<String>,
+        timeout_s: u32,
+    },
+    /// End the running program and everything it started.
+    RunCancel,
+    ProcStats {
+        pid: u32,
+    },
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
@@ -133,6 +186,43 @@ mod tests {
             size: 9,
         };
         assert_eq!(decode::<HostMsg>(&encode(&h)).unwrap(), h);
+    }
+
+    #[test]
+    fn run_and_watch_messages_round_trip() {
+        let host = [
+            HostMsg::Run {
+                argv: vec!["sh".into(), "-c".into(), "echo hi".into()],
+                cwd: Some("Desktop".into()),
+                timeout_s: 600,
+            },
+            HostMsg::RunCancel,
+            HostMsg::ProcStats { pid: 42 },
+        ];
+        for m in host {
+            assert_eq!(decode::<HostMsg>(&encode(&m)).unwrap(), m);
+        }
+        let guest = [
+            GuestMsg::RunStarted { pid: 42 },
+            GuestMsg::Output {
+                err: true,
+                text: "oops\n".into(),
+            },
+            GuestMsg::Exited {
+                code: Some(3),
+                signal: None,
+                timed_out: false,
+            },
+            GuestMsg::Proc(ProcSample {
+                pid: 42,
+                alive: true,
+                cpu_percent: 99.5,
+                rss_kb: 1024,
+            }),
+        ];
+        for m in guest {
+            assert_eq!(decode::<GuestMsg>(&encode(&m)).unwrap(), m);
+        }
     }
 
     #[test]

@@ -36,6 +36,10 @@ enum Command {
     Screenshot(cmd::screenshot::Args),
     /// Copy files and folders onto a sandbox's Desktop
     Copy(cmd::copy::Args),
+    /// Run a program in a sandbox and print its output
+    Exec(cmd::exec::Args),
+    /// Record a sandbox process's CPU and memory over time
+    Watch(cmd::watch::Args),
     #[command(hide = true)]
     Supervise,
 }
@@ -52,6 +56,8 @@ fn main() -> ExitCode {
         Command::Reset(args) => finish(args.json, cmd::reset::run(&args)),
         Command::Screenshot(args) => finish(args.json, cmd::screenshot::run(&args)),
         Command::Copy(args) => finish(args.json, cmd::copy::run(&args)),
+        Command::Exec(args) => cmd::exec::run(&args),
+        Command::Watch(args) => finish(args.json, cmd::watch::run(&args)),
         Command::Supervise => cmd::supervise::run(started),
     }
 }

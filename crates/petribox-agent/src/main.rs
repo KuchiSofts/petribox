@@ -1,7 +1,8 @@
 //! The Petribox guest agent. It runs as the desktop user, talks to the
-//! host over the virtio serial port, receives copies onto the Desktop and
-//! reports CPU and memory use. It never reads or sends a guest file to
-//! the host, and the host has no message that could ask for one.
+//! host over the virtio serial port, receives copies onto the Desktop,
+//! runs programs the host asks for and reports CPU and memory use. It
+//! never sends a guest file to the host, and never asks the host for
+//! anything.
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "linux")]
@@ -17,27 +18,30 @@ fn main() {}
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use petribox_agent::{facts, receive::Receiver, stats};
+    use petribox_agent::serve::{Guest, serve};
+    use petribox_agent::{facts, stats};
     use petribox_proto::{
-        Frame, FrameReader, GuestMsg, GuestStats, HostMsg, MAGIC_LINE, VERSION, decode, encode,
-        write_frame,
+        Frame, GuestMsg, GuestStats, MAGIC_LINE, ProcSample, VERSION, encode, write_frame,
     };
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
-    use std::path::PathBuf;
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     const PORT: &str = "/dev/virtio-ports/petribox.agent";
 
-    fn read(path: &str) -> String {
+    fn read(path: impl AsRef<Path>) -> String {
         fs::read_to_string(path).unwrap_or_default()
     }
 
-    fn desktop() -> PathBuf {
-        let home = std::env::var_os("HOME")
+    fn home() -> PathBuf {
+        std::env::var_os("HOME")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/home/tester"));
-        let desktop = home.join("Desktop");
+            .unwrap_or_else(|| PathBuf::from("/home/tester"))
+    }
+
+    fn desktop() -> PathBuf {
+        let desktop = home().join("Desktop");
         let _ = fs::create_dir_all(&desktop);
         desktop
     }
@@ -52,7 +56,7 @@ mod linux {
             .unwrap_or(0)
     }
 
-    fn sample(desktop: &PathBuf) -> GuestStats {
+    fn sample(desktop: &Path) -> GuestStats {
         let before = read("/proc/stat");
         std::thread::sleep(Duration::from_millis(200));
         let cpu_percent = stats::parse_cpu(&before, &read("/proc/stat"));
@@ -68,8 +72,29 @@ mod linux {
         }
     }
 
-    fn send(port: &mut fs::File, msg: &GuestMsg) -> io::Result<()> {
-        write_frame(port, &Frame::Msg(encode(msg)))
+    /// One reading of process `pid`, over 200 ms.
+    fn proc_sample(pid: u32) -> ProcSample {
+        let dir = Path::new("/proc").join(pid.to_string());
+        let ticks = || stats::proc_cpu_ticks(&read(dir.join("stat")));
+        let began = Instant::now();
+        let before = ticks();
+        std::thread::sleep(Duration::from_millis(200));
+        let after = ticks();
+        let rss = stats::proc_rss_kb(&read(dir.join("status")));
+        match (before, after, rss) {
+            (Some(b), Some(a), Some(rss_kb)) => ProcSample {
+                pid,
+                alive: true,
+                cpu_percent: stats::proc_cpu_percent(b, a, began.elapsed().as_secs_f32()),
+                rss_kb,
+            },
+            _ => ProcSample {
+                pid,
+                alive: false,
+                cpu_percent: 0.0,
+                rss_kb: 0,
+            },
+        }
     }
 
     /// The port can come up as a terminal, which turns a line end into a
@@ -91,33 +116,18 @@ mod linux {
         let desktop = desktop();
         port.write_all(format!("{MAGIC_LINE}\n").as_bytes())?;
         let facts = facts::from_proc(&read("/proc/cpuinfo"), &read("/proc/meminfo"), nics());
-        send(
-            &mut port,
-            &GuestMsg::Hello {
-                version: VERSION,
-                facts,
-            },
-        )?;
-        let mut reader = FrameReader::new(port.try_clone()?);
-        let mut receiver = Receiver::new(desktop.clone());
-        loop {
-            let frame = match reader.read_frame() {
-                Ok(Some(frame)) => frame,
-                // The host closed the port; the sandbox is going away.
-                Ok(None) => return Ok(()),
-                Err(error) => return Err(io::Error::other(error.to_string())),
-            };
-            let answer = match &frame {
-                Frame::Msg(bytes)
-                    if matches!(decode::<HostMsg>(bytes), Ok(HostMsg::StatsRequest)) =>
-                {
-                    Some(GuestMsg::Stats(sample(&desktop)))
-                }
-                _ => receiver.handle(frame),
-            };
-            if let Some(answer) = answer {
-                send(&mut port, &answer)?;
-            }
-        }
+        let hello = GuestMsg::Hello {
+            version: VERSION,
+            facts,
+        };
+        write_frame(&mut port, &Frame::Msg(encode(&hello)))?;
+        let for_stats = desktop.clone();
+        let guest = Guest {
+            home: home(),
+            desktop,
+            stats: Box::new(move || sample(&for_stats)),
+            proc_sample: Box::new(proc_sample),
+        };
+        serve(port.try_clone()?, port, guest)
     }
 }

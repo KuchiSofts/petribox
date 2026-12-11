@@ -7,13 +7,14 @@
 use crate::config::check_sandbox_name;
 use crate::control::{self, Caller, Listener, Request, State, Status};
 use crate::dropplan::{self, CopyReport};
-use crate::engine::{AgentHandle, Engine, ShutdownMode, Vm};
+use crate::engine::{AgentHandle, Engine, RunEvent, RunReport, RunRequest, ShutdownMode, Vm};
 use crate::images::{SandboxInfo, load_sandbox_info, save_sandbox_info};
 use crate::os;
 use crate::paths::{DataPaths, scrub};
 use crate::rundir::{LOCKLESS_GRACE, RunDir, sweep};
 use crate::spec::{GuestOs, VmSpec};
 use crate::{Error, Result};
+use petribox_proto::RUN_VERSION;
 use std::fs::{self, File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -365,6 +366,32 @@ fn run_sandbox(
                     }
                     None => caller.reply::<Status>(&Err(Error::AgentMissing)),
                 },
+                Request::Run(run) => match vm.agent() {
+                    Some(_) if vm.agent_version() < Some(RUN_VERSION) => {
+                        caller.reply::<Status>(&Err(Error::OldAgent));
+                    }
+                    Some(agent) => {
+                        session
+                            .log
+                            .line(&format!("running a program ({} words)", run.argv.len()));
+                        let cancel = cancel_copies.clone();
+                        workers.push(thread::spawn(move || {
+                            let mut caller = caller;
+                            let answer = serve_run(agent.as_ref(), &run, &mut caller, &cancel);
+                            caller.reply(&answer);
+                        }));
+                    }
+                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                },
+                Request::ProcStats { pid } => match vm.agent() {
+                    Some(_) if vm.agent_version() < Some(RUN_VERSION) => {
+                        caller.reply::<Status>(&Err(Error::OldAgent));
+                    }
+                    Some(agent) => workers.push(thread::spawn(move || {
+                        caller.reply(&agent.proc_stats(pid));
+                    })),
+                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                },
             }
         }
         workers.retain(|worker| !worker.is_finished());
@@ -436,6 +463,36 @@ fn serve_copy(
     })
 }
 
+/// How often a running program's caller hears that it still runs.
+const RUN_TICK_EVERY: Duration = Duration::from_secs(5);
+
+/// Runs a program and streams what it does to the caller. A caller that
+/// hangs up, or a stop, ends the program.
+fn serve_run(
+    agent: &dyn AgentHandle,
+    run: &RunRequest,
+    caller: &mut Caller,
+    cancel: &AtomicBool,
+) -> Result<RunReport> {
+    let mut last_line = Instant::now();
+    agent.run(run, &mut |event| {
+        let sent = match event {
+            RunEvent::Started { pid } => caller.line(&serde_json::json!({"started": {"pid": pid}})),
+            RunEvent::Output { err, text } => {
+                caller.line(&serde_json::json!({"out": {"err": err, "text": text}}))
+            }
+            RunEvent::Tick if last_line.elapsed() >= RUN_TICK_EVERY => {
+                caller.line(&serde_json::json!({"tick": {}}))
+            }
+            RunEvent::Tick => true,
+        };
+        if sent {
+            last_line = Instant::now();
+        }
+        sent && !cancel.load(Ordering::SeqCst)
+    })
+}
+
 /// Shuts the machine down on another thread and keeps answering requests
 /// meanwhile, so `petri list` still shows a sandbox whose guest is slow to stop.
 fn shut_down(
@@ -458,7 +515,11 @@ fn shut_down(
                     caller.reply(&Ok(session.current()));
                 }
                 Request::Status | Request::Stop { .. } => caller.reply(&Ok(session.current())),
-                Request::Screenshot { .. } | Request::Stats | Request::CopyIn { .. } => {
+                Request::Screenshot { .. }
+                | Request::Stats
+                | Request::CopyIn { .. }
+                | Request::Run(_)
+                | Request::ProcStats { .. } => {
                     caller.reply::<Status>(&Err(Error::Engine("the sandbox is closing".into())));
                 }
             }
