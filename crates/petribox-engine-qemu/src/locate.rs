@@ -1,12 +1,13 @@
 //! Finds a QEMU that is new enough, checks that it can use the Windows
 //! hypervisor, and installs the pinned version when there is none.
 
-use petribox_core::fetch::{Digest, download_verified};
+use petribox_core::fetch::{Digest, download_verified_until};
 use petribox_core::paths::DataPaths;
 use petribox_core::{Error, Result, os};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -217,11 +218,25 @@ pub fn install_pinned(
     paths: &DataPaths,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<QemuInstall> {
+    install_pinned_until(paths, progress, &AtomicBool::new(false))
+}
+
+/// [`install_pinned`] that ends with `Error::Cancelled` soon after `cancel`
+/// is set during the download, leaving no partial file.
+pub fn install_pinned_until(
+    paths: &DataPaths,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+    cancel: &AtomicBool,
+) -> Result<QemuInstall> {
     let engines = paths.engines();
     let installer = engines.join(INSTALLER_NAME);
     let dir = engines.join(format!("{ENGINE_FOLDER_PREFIX}{}", pin::VERSION));
     let digest = Digest::Sha512(pin::SHA512.to_string());
-    download_verified(pin::URL, &digest, &installer, progress)?;
+    download_verified_until(pin::URL, &digest, &installer, progress, cancel)?;
+    if cancel.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(&installer);
+        return Err(Error::Cancelled);
+    }
     let code = os::run_as_invoker(&installer, &installer_arguments(&dir))?;
     let _ = fs::remove_file(&installer);
     match version_of(&dir.join(SYSTEM_PROGRAM)) {

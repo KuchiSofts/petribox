@@ -158,8 +158,7 @@ fn open_viewer(app: &Path, id: &str, json: bool) {
         && !json
     {
         output::say(&format!(
-            "The window could not open ({}). The sandbox runs without one.
-",
+            "The window could not open ({}). The sandbox runs without one.\n",
             e.kind()
         ));
     }
@@ -171,10 +170,7 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
     if let Some(note) = &window.note
         && !args.json
     {
-        output::say(&format!(
-            "{note}
-"
-        ));
+        output::say(&format!("{note}\n"));
     }
     let overrides = Overrides {
         cpus: args.cpus,

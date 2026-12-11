@@ -257,6 +257,50 @@ pub fn load_sandbox_info(dir: &Path) -> Result<Option<SandboxInfo>> {
     read_json(&dir.join(SANDBOX_FILE))
 }
 
+/// A kept sandbox stored under `<data>/sandboxes/<name>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptSandbox {
+    pub name: String,
+    pub os: Option<GuestOs>,
+}
+
+/// Every kept sandbox in `<data>/sandboxes/`, sorted by name.
+pub fn list_kept_sandboxes(paths: &DataPaths) -> Result<Vec<KeptSandbox>> {
+    let entries = match fs::read_dir(paths.sandboxes()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io("reading the sandboxes folder", e)),
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if crate::config::check_sandbox_name(&name).is_err() {
+            continue;
+        }
+        let os = load_sandbox_info(&entry.path())
+            .ok()
+            .flatten()
+            .map(|i| i.os);
+        found.push(KeptSandbox { name, os });
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+/// Deletes a kept sandbox after verifying its name and taking its lock.
+pub fn reset_sandbox(paths: &DataPaths, name: &str) -> Result<()> {
+    crate::config::check_sandbox_name(name)?;
+    let dir = paths.sandbox_dir(name);
+    if !dir.is_dir() {
+        return Err(Error::NoSuchSandbox(name.to_string()));
+    }
+    drop(lock_sandbox(&dir, name)?);
+    fs::remove_dir_all(&dir).map_err(|e| Error::io("deleting the sandbox", e))
+}
+
 pub fn save_sandbox_info(dir: &Path, info: &SandboxInfo) -> Result<()> {
     write_json(&dir.join(SANDBOX_FILE), info)
 }
@@ -624,5 +668,59 @@ mod tests {
         assert_eq!(at(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(at(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(at(4_102_444_799), "2099-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn list_and_reset_kept_sandboxes() {
+        let (_d, paths) = home();
+        assert!(list_kept_sandboxes(&paths).unwrap().is_empty());
+
+        let beta = paths.sandbox_dir("beta");
+        let alpha = paths.sandbox_dir("alpha");
+        let ignored = paths.sandboxes().join("..bad");
+        fs::create_dir_all(&beta).unwrap();
+        fs::create_dir_all(&alpha).unwrap();
+        fs::create_dir_all(&ignored).unwrap();
+        save_sandbox_info(
+            &alpha,
+            &SandboxInfo {
+                os: GuestOs::Ubuntu,
+            },
+        )
+        .unwrap();
+
+        let kept = list_kept_sandboxes(&paths).unwrap();
+        assert_eq!(
+            kept,
+            vec![
+                KeptSandbox {
+                    name: "alpha".into(),
+                    os: Some(GuestOs::Ubuntu),
+                },
+                KeptSandbox {
+                    name: "beta".into(),
+                    os: None,
+                },
+            ]
+        );
+
+        // Busy sandbox cannot be reset while locked.
+        let lock = crate::supervisor::lock_sandbox(&alpha, "alpha").unwrap();
+        assert!(matches!(
+            reset_sandbox(&paths, "alpha"),
+            Err(Error::Busy(_))
+        ));
+        drop(lock);
+
+        reset_sandbox(&paths, "alpha").unwrap();
+        assert!(!alpha.exists());
+        assert!(matches!(
+            reset_sandbox(&paths, "alpha"),
+            Err(Error::NoSuchSandbox(_))
+        ));
+        assert!(matches!(
+            reset_sandbox(&paths, "../escape"),
+            Err(Error::Config { .. })
+        ));
     }
 }

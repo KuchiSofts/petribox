@@ -162,7 +162,12 @@ pub fn build_args(
     );
     add(
         "-display",
-        if spec.headless { "none" } else { "sdl" }.into(),
+        if spec.headless || files.vnc_sock.is_some() {
+            "none"
+        } else {
+            "sdl"
+        }
+        .into(),
     );
     if let Some(vnc) = files.vnc_sock {
         add("-vnc", format!("unix:{}", escape_path(vnc)));
@@ -391,6 +396,10 @@ mod tests {
             assert!(
                 has(&a, "-vnc", "unix:C:/data/run/ab12cd34/vnc.sock"),
                 "{a:?}"
+            );
+            assert!(
+                has(&a, "-display", "none"),
+                "a VNC sandbox opens no second SDL window: {a:?}"
             );
         }
         let without = build_args(&q(), &spec(), &files(), &tuning(), "t");
