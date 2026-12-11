@@ -43,6 +43,8 @@ pub enum ErrorCode {
     Checksum,
     Io,
     Protocol,
+    /// A program to run does not exist. Since agent version 2.
+    NotFound,
 }
 
 /// What the agent sends.
