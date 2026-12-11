@@ -1,37 +1,74 @@
-//! The home page: pick a system, set it up when it is not, and start it.
-//! Drawing returns what the user asked for; the window does the work.
+//! The home page: pick a system, tune its hardware and network, set it up
+//! when needed, manage running and saved sandboxes, and start it. Drawing
+//! returns what the user asked for; the window does the work.
 
+use crate::settings::{Settings, Theme};
 use crate::setup::{JobKind, elapsed_text};
 use crate::systems::{CardState, SystemCard};
-use eframe::egui::{self, RichText};
-use petribox_core::control::Status;
+use crate::theme::{self, Palette};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
+use petribox_core::config::MAX_CPU_NAME;
+use petribox_core::control::{State, Status};
+use petribox_core::images::KeptSandbox;
+use petribox_core::spec::NetworkMode;
 use petribox_engine_qemu::host_check::QEMU_DOWNLOAD_MB;
 
-const CARD_WIDTH: f32 = 210.0;
-const CARD_HEIGHT: f32 = 120.0;
+const CARD_WIDTH: f32 = 216.0;
+const CARD_HEIGHT: f32 = 128.0;
 /// The inner margin and the border around a card's content.
-const CARD_FRAME: f32 = 2.0 * (12.0 + 2.0);
+const CARD_FRAME: f32 = 2.0 * (14.0 + 2.0);
 const CARD_GAP: f32 = 12.0;
+/// A long installer line is cut to this many characters on a card.
+const DETAIL_CHARS: usize = 60;
+
+const MEMORY_OPTIONS: [&str; 5] = ["1G", "2G", "4G", "8G", "16G"];
+const DISPLAY_OPTIONS: [&str; 4] = ["1280x720", "1600x900", "1920x1080", "2560x1440"];
+const CPU_PRESETS: [(&str, Option<&str>); 3] = [
+    ("Host CPU", None),
+    (
+        "Intel Core i5-8250U",
+        Some("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"),
+    ),
+    (
+        "Intel Core i7-10700",
+        Some("Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz"),
+    ),
+];
 
 /// How many cards fit side by side in `width`; at least one.
 fn cards_per_row(width: f32) -> usize {
     let card = CARD_WIDTH + CARD_FRAME;
     (((width + CARD_GAP) / (card + CARD_GAP)).floor() as usize).max(1)
 }
-/// A long installer line is cut to this many characters on a card.
-const DETAIL_CHARS: usize = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Start a sandbox of the system with this key.
+    /// Start a throwaway sandbox of the system with this key.
     Start(String),
+    /// Start a saved sandbox of `os` keeping its disk under `name`.
+    StartKept { os: String, name: String },
+    /// Open a `.toml` config file to launch a custom or persistent sandbox.
+    OpenConfig,
     /// Open a window on the running sandbox with this id.
     OpenWindow(String),
+    /// Stop the running sandbox with this id.
+    StopSandbox { id: String, force: bool },
+    /// Run a setup, build, rebuild, remove, or reset job.
     Setup(JobKind),
+    /// Cancel the running setup job.
     Cancel,
+    /// Load and show the full build log for a system.
+    ViewBuildLog(String),
+    /// Open a GitHub issue in the browser.
     OpenIssue(u32),
     /// A release page from the update notice.
     OpenRelease(String),
+    /// Theme changed in Settings; apply immediately and save.
+    ApplyTheme(Theme),
+    /// Settings or per-system hardware/network choice changed; save now.
+    SaveSettings,
+    /// Manually check GitHub for a newer release.
+    CheckUpdateNow,
 }
 
 /// What the PC still needs before a sandbox can start.
@@ -46,17 +83,39 @@ pub enum Host {
     Problem(String),
 }
 
+/// Confirmation dialog for destructive actions in the picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Confirm {
+    RemoveImage { key: String, title: String },
+    RebuildImage { key: String, title: String },
+    ResetSandbox { name: String },
+}
+
 pub struct Picker {
     pub cards: Vec<SystemCard>,
     pub selected: usize,
     pub running: Vec<Status>,
+    pub kept: Vec<KeptSandbox>,
     pub host: Host,
+    pub host_cpus: u32,
     /// A setup job is running, so no other may start.
     pub busy: bool,
-    /// A line about QEMU's or the hypervisor's setup, while or after it runs.
+    /// A line about QEMU's, the hypervisor's, or a sandbox action's status.
     pub notice: Option<String>,
     /// A newer release than this build.
     pub update: Option<crate::update::Release>,
+    /// Redacted data folder path shown in Settings.
+    pub data_folder: String,
+    /// Whether the Settings modal is open.
+    pub show_settings: bool,
+    /// Full build log modal: (system title, log text).
+    pub build_log: Option<(String, String)>,
+    show_hardware: bool,
+    show_network: bool,
+    show_storage: bool,
+    keep_files: bool,
+    keep_name: String,
+    confirm: Option<Confirm>,
 }
 
 impl Picker {
@@ -69,10 +128,21 @@ impl Picker {
             cards,
             selected,
             running: Vec::new(),
+            kept: Vec::new(),
             host: Host::Checking,
+            host_cpus: petribox_core::os::host_cpus(),
             busy: false,
             notice: None,
             update: None,
+            data_folder: String::new(),
+            show_settings: false,
+            build_log: None,
+            show_hardware: false,
+            show_network: false,
+            show_storage: false,
+            keep_files: false,
+            keep_name: String::new(),
+            confirm: None,
         }
     }
 
@@ -80,53 +150,150 @@ impl Picker {
         self.cards[self.selected].key
     }
 
+    fn valid_keep_name(&self) -> Option<&str> {
+        let trimmed = self.keep_name.trim();
+        (self.keep_files && petribox_core::config::check_sandbox_name(trimmed).is_ok())
+            .then_some(trimmed)
+    }
+
     fn can_start(&self) -> bool {
         self.host == Host::Ready
             && matches!(self.cards[self.selected].state, CardState::Ready { .. })
+            && (!self.keep_files || self.valid_keep_name().is_some())
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+    fn is_image_ready(&self, key: &str) -> bool {
+        self.cards
+            .iter()
+            .any(|c| c.key == key && matches!(c.state, CardState::Ready { .. }))
+    }
+
+    fn start_action_for(&self, key: &str) -> Action {
+        match self.valid_keep_name() {
+            Some(name) => Action::StartKept {
+                os: key.to_string(),
+                name: name.to_string(),
+            },
+            None => Action::Start(key.to_string()),
+        }
+    }
+
+    fn modal_open(&self) -> bool {
+        self.show_settings || self.build_log.is_some() || self.confirm.is_some()
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings) -> Option<Action> {
+        let p = Palette::of(ui);
         let mut action = None;
-        ui.heading("Pick a system");
-        ui.add_space(8.0);
-        if let Some(release) = &self.update {
-            ui.horizontal(|ui| {
-                ui.label(format!("Petribox {} is out.", release.tag));
-                if ui.link("See what changed").clicked() {
-                    action = Some(Action::OpenRelease(release.url.clone()));
-                }
+
+        // Keyboard navigation when no modal or text input is active.
+        let editing_text = ui.ctx().egui_wants_keyboard_input();
+        if !self.modal_open() && !editing_text {
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) && !self.cards.is_empty() {
+                self.selected = (self.selected + 1) % self.cards.len();
+            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && !self.cards.is_empty() {
+                self.selected = (self.selected + self.cards.len() - 1) % self.cards.len();
+            }
+        }
+        if self.modal_open() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_settings = false;
+            self.build_log = None;
+            self.confirm = None;
+        }
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(Margin::symmetric(24, 18))
+                    .show(ui, |ui| {
+                        self.update_banner(ui, p, &mut action);
+                        self.host_banner(ui, p, &mut action);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Pick a system").size(20.0).strong());
+                            if self.host == Host::Checking {
+                                ui.add_space(8.0);
+                                theme::pill(
+                                    ui,
+                                    "Checking PC...",
+                                    p.text_muted,
+                                    p.pill_bg,
+                                    Some(p.amber),
+                                );
+                            }
+                        });
+                        ui.add_space(12.0);
+
+                        // Responsive card grid.
+                        let per_row = cards_per_row(ui.available_width());
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(CARD_GAP, CARD_GAP);
+                            for row in (0..self.cards.len()).collect::<Vec<_>>().chunks(per_row) {
+                                ui.horizontal(|ui| {
+                                    for &index in row {
+                                        self.card(ui, index, p, &mut action);
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.add_space(16.0);
+                        self.config_panel(ui, settings, p, &mut action);
+
+                        ui.add_space(16.0);
+                        self.action_footer(ui, p, editing_text, &mut action);
+
+                        self.running_list(ui, p, &mut action);
+                        self.kept_list(ui, p, &mut action);
+                    });
             });
-            ui.add_space(8.0);
-        }
-        self.host_banner(ui, &mut action);
-        // As many cards in a row as the window has room for. egui's own
-        // wrapping cannot see a card's width before placing it.
-        let per_row = cards_per_row(ui.available_width());
-        ui.spacing_mut().item_spacing = egui::vec2(CARD_GAP, CARD_GAP);
-        for row in (0..self.cards.len()).collect::<Vec<_>>().chunks(per_row) {
-            ui.horizontal(|ui| {
-                for &index in row {
-                    self.card(ui, index, &mut action);
-                }
-            });
-        }
-        ui.add_space(16.0);
-        let card = &self.cards[self.selected];
-        let start = egui::Button::new(RichText::new(format!("Start {}", card.title)).strong())
-            .min_size(egui::vec2(180.0, 36.0));
-        let clicked = ui.add_enabled(self.can_start(), start).clicked();
-        let enter = self.can_start() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if clicked || enter {
-            action = Some(Action::Start(card.key.to_string()));
-        }
-        self.running_list(ui, &mut action);
+
+        self.settings_modal(ui.ctx(), settings, p, &mut action);
+        self.confirm_modal(ui.ctx(), p, &mut action);
+        self.build_log_modal(ui.ctx(), p);
+
         action
     }
 
-    fn host_banner(&self, ui: &mut egui::Ui, action: &mut Option<Action>) {
-        let (text, offer) = match &self.host {
-            Host::Checking | Host::Ready => (None, None),
+    fn update_banner(&mut self, ui: &mut egui::Ui, p: Palette, action: &mut Option<Action>) {
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        egui::Frame::NONE
+            .fill(p.accent_bg)
+            .stroke(Stroke::new(1.0, p.accent))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Petribox {} is out.", release.tag))
+                            .strong()
+                            .color(p.text),
+                    );
+                    if ui.link("See what changed").clicked() {
+                        *action = Some(Action::OpenRelease(release.url.clone()));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if dismiss {
+            self.update = None;
+        }
+        ui.add_space(10.0);
+    }
+
+    fn host_banner(&mut self, ui: &mut egui::Ui, p: Palette, action: &mut Option<Action>) {
+        let (title, text, offer, is_warning) = match &self.host {
+            Host::Checking | Host::Ready => (None, None, None, false),
             Host::NoQemu => (
+                Some("Engine required"),
                 Some(
                     "Petribox runs each sandbox in QEMU, a free machine emulator. \
                      It is not on this PC yet."
@@ -136,8 +303,10 @@ impl Picker {
                     format!("Download and install QEMU ({QEMU_DOWNLOAD_MB} MB)"),
                     JobKind::Qemu,
                 )),
+                true,
             ),
             Host::HypervisorOff => (
+                Some("Hypervisor required"),
                 Some(
                     "Sandboxes need the Windows Hypervisor Platform, a Windows feature that \
                      is turned off. Windows asks for permission, then needs a restart."
@@ -147,92 +316,996 @@ impl Picker {
                     "Turn on Windows Hypervisor Platform".to_string(),
                     JobKind::Whp,
                 )),
+                true,
             ),
             Host::RestartNeeded => (
+                Some("Restart required"),
                 Some(
                     "Restart Windows to finish turning on the Windows Hypervisor Platform."
                         .to_string(),
                 ),
                 None,
+                true,
             ),
             Host::Problem(said) => (
+                Some("Hypervisor problem"),
                 Some(format!("QEMU cannot use the Windows hypervisor: {said}")),
                 None,
+                true,
             ),
         };
         if text.is_none() && self.notice.is_none() {
             return;
         }
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            if let Some(text) = text {
-                ui.label(text);
-            }
-            if let Some((label, kind)) = offer
-                && ui
-                    .add_enabled(!self.busy, egui::Button::new(label))
-                    .clicked()
-            {
-                *action = Some(Action::Setup(kind));
-            }
-            if let Some(notice) = &self.notice {
-                ui.label(RichText::new(notice).weak());
-            }
-        });
-        ui.add_space(8.0);
+        let (fill, stroke) = if is_warning {
+            (p.amber_bg, Stroke::new(1.0, p.amber))
+        } else {
+            (p.surface, Stroke::new(1.0, p.border))
+        };
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some(title) = title {
+                    ui.label(RichText::new(title).strong().color(p.amber));
+                }
+                if let Some(text) = text {
+                    ui.label(text);
+                }
+                if let Some((label, kind)) = offer {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                theme::primary_button(label, egui::vec2(0.0, 30.0), p),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(Action::Setup(kind));
+                        }
+                        if self.busy && ui.button("Cancel").clicked() {
+                            *action = Some(Action::Cancel);
+                        }
+                    });
+                }
+                if let Some(notice) = self.notice.clone() {
+                    let mut clear = false;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&notice).color(p.text_muted));
+                        if !self.busy {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        clear = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
+                    if clear {
+                        self.notice = None;
+                    }
+                }
+            });
+        ui.add_space(12.0);
     }
 
-    fn card(&mut self, ui: &mut egui::Ui, index: usize, action: &mut Option<Action>) {
+    fn card(&mut self, ui: &mut egui::Ui, index: usize, p: Palette, action: &mut Option<Action>) {
         let selected = index == self.selected;
-        let stroke = if selected {
-            egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
+        let coming_soon = matches!(self.cards[index].state, CardState::ComingSoon);
+        let approx_rect = egui::Rect::from_min_size(
+            ui.cursor().min,
+            egui::vec2(CARD_WIDTH + CARD_FRAME, CARD_HEIGHT + CARD_FRAME),
+        );
+        let hovered = !selected
+            && !coming_soon
+            && !self.modal_open()
+            && ui.rect_contains_pointer(approx_rect);
+        let fill = if selected {
+            p.surface
+        } else if coming_soon {
+            p.surface_alt
         } else {
-            ui.visuals().widgets.noninteractive.bg_stroke
+            p.surface
+        };
+        let stroke = if selected {
+            Stroke::new(2.0, p.accent)
+        } else if hovered {
+            Stroke::new(1.5, p.text_muted)
+        } else {
+            Stroke::new(1.0, p.border)
         };
         let (busy, host_ready) = (self.busy, self.host == Host::Ready);
         let card = &self.cards[index];
         let mut picked = false;
-        egui::Frame::group(ui.style())
+        let mut confirm = None;
+
+        let frame_resp = egui::Frame::NONE
+            .fill(fill)
             .stroke(stroke)
-            .inner_margin(12.0)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_width(CARD_WIDTH);
                 ui.set_min_height(CARD_HEIGHT);
                 ui.vertical(|ui| {
-                    let title = RichText::new(card.title).strong().size(16.0);
-                    picked = ui.selectable_label(selected, title).clicked();
+                    ui.horizontal(|ui| {
+                        let title = RichText::new(card.title)
+                            .strong()
+                            .size(15.5)
+                            .color(if coming_soon { p.text_muted } else { p.text });
+                        if ui.selectable_label(selected, title).clicked() {
+                            picked = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if matches!(card.state, CardState::Ready { .. }) {
+                                ui.menu_button(RichText::new("...").strong(), |ui| {
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Rebuild image"))
+                                        .clicked()
+                                    {
+                                        confirm = Some(Confirm::RebuildImage {
+                                            key: card.key.to_string(),
+                                            title: card.title.to_string(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("View build log").clicked() {
+                                        *action = Some(Action::ViewBuildLog(card.key.to_string()));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(
+                                                RichText::new("Remove image").color(p.danger),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        confirm = Some(Confirm::RemoveImage {
+                                            key: card.key.to_string(),
+                                            title: card.title.to_string(),
+                                        });
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                    });
                     if let Some(note) = card.note {
-                        ui.label(RichText::new(note).weak());
+                        ui.label(RichText::new(note).size(12.0).color(p.text_muted));
                     }
-                    ui.add_space(4.0);
-                    card_body(ui, card, busy, host_ready, action);
+                    ui.add_space(6.0);
+                    card_body(ui, card, busy, host_ready, p, action);
                 });
-            });
+            })
+            .response;
+
+        // Clicking empty space on the card selects it without stealing clicks from
+        // buttons, links, or menus inside the card. Double-clicking a ready card starts it.
+        if !picked
+            && confirm.is_none()
+            && action.is_none()
+            && !self.modal_open()
+            && frame_resp.contains_pointer()
+        {
+            if ui.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+            }) && host_ready
+                && matches!(self.cards[index].state, CardState::Ready { .. })
+                && (!self.keep_files || self.valid_keep_name().is_some())
+            {
+                picked = true;
+                *action = Some(self.start_action_for(self.cards[index].key));
+            } else if ui.input(|i| i.pointer.primary_clicked()) {
+                picked = true;
+            }
+        }
+        if let Some(c) = confirm {
+            self.confirm = Some(c);
+        }
         if picked
-            || action.is_some()
-                && !selected
-                && matches!(action, Some(Action::Setup(JobKind::Image(_))))
+            || (!selected
+                && matches!(
+                    action,
+                    Some(Action::Setup(JobKind::Image(_) | JobKind::RebuildImage(_)))
+                ))
         {
             self.selected = index;
         }
     }
 
-    fn running_list(&self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+    fn config_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        p: Palette,
+        action: &mut Option<Action>,
+    ) {
+        let key = self.cards[self.selected].key;
+        if matches!(self.cards[self.selected].state, CardState::ComingSoon) {
+            return;
+        }
+        let mut choice = settings.per_system.get(key).cloned().unwrap_or_default();
+        let mut changed = false;
+
+        let default_cpus = 4u32.min(self.host_cpus.max(1));
+        let cpus = choice
+            .cpus
+            .unwrap_or(default_cpus)
+            .clamp(1, self.host_cpus.max(1));
+        let memory = choice.memory.as_deref().unwrap_or("4G").to_string();
+        let display = choice.display.as_deref().unwrap_or("1920x1080").to_string();
+        let cpu_summary = match choice.cpu_name.as_deref().filter(|s| !s.is_empty()) {
+            Some(name) => name.to_string(),
+            None => "Host CPU".to_string(),
+        };
+        let net_mode = match choice.network.as_deref() {
+            Some("none") => NetworkMode::None,
+            Some("host") => NetworkMode::Host,
+            _ => NetworkMode::Internet,
+        };
+
+        egui::Frame::NONE
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                // Hardware summary row
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Hardware").strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "{cpus} CPUs  ·  {memory}  ·  {display}  ·  {cpu_summary}"
+                        ))
+                        .color(p.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.show_hardware {
+                            "Hide"
+                        } else {
+                            "Customize"
+                        };
+                        if ui.small_button(label).clicked() {
+                            self.show_hardware = !self.show_hardware;
+                            if self.show_hardware {
+                                self.show_network = false;
+                                self.show_storage = false;
+                            }
+                        }
+                    });
+                });
+
+                if self.show_hardware {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Smart presets
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Presets:").color(p.text_muted).size(12.5));
+                        if ui.small_button("Default (4c / 4G)").clicked() {
+                            choice.cpus = Some(4u32.min(self.host_cpus.max(1)));
+                            choice.memory = Some("4G".into());
+                            choice.display = Some("1920x1080".into());
+                            choice.cpu_name = None;
+                            changed = true;
+                        }
+                        if ui.small_button("Light laptop (2c / 2G)").clicked() {
+                            choice.cpus = Some(2u32.min(self.host_cpus.max(1)));
+                            choice.memory = Some("2G".into());
+                            choice.display = Some("1280x720".into());
+                            choice.cpu_name =
+                                Some("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz".into());
+                            changed = true;
+                        }
+                        if ui.small_button("Workstation (6c / 8G)").clicked() {
+                            choice.cpus = Some(6u32.min(self.host_cpus.max(1)));
+                            choice.memory = Some("8G".into());
+                            choice.display = Some("1920x1080".into());
+                            choice.cpu_name = None;
+                            changed = true;
+                        }
+                        let customized = choice.cpus.is_some()
+                            || choice.memory.is_some()
+                            || choice.display.is_some()
+                            || choice.cpu_name.is_some();
+                        if customized && ui.small_button("Reset to defaults").clicked() {
+                            choice.cpus = None;
+                            choice.memory = None;
+                            choice.display = None;
+                            choice.cpu_name = None;
+                            changed = true;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    egui::Grid::new("hardware_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 8.0])
+                        .show(ui, |ui| {
+                            // CPUs
+                            ui.label(RichText::new("CPUs").color(p.text_muted));
+                            ui.horizontal(|ui| {
+                                let max_cpus = self.host_cpus.max(1);
+                                let mut opts: Vec<u32> = [1, 2, 4, 6, 8, 12, 16]
+                                    .into_iter()
+                                    .filter(|&n| n <= max_cpus)
+                                    .collect();
+                                if !opts.contains(&max_cpus) && max_cpus <= 32 {
+                                    opts.push(max_cpus);
+                                }
+                                for n in opts {
+                                    if ui.selectable_label(cpus == n, format!("{n}")).clicked() {
+                                        choice.cpus = Some(n);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            // Memory
+                            ui.label(RichText::new("Memory").color(p.text_muted));
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    for opt in MEMORY_OPTIONS {
+                                        if ui.selectable_label(memory == opt, opt).clicked() {
+                                            choice.memory = Some(opt.to_string());
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                if memory == "16G" {
+                                    ui.label(
+                                        RichText::new(
+                                            "High memory - make sure this PC has enough free RAM.",
+                                        )
+                                        .size(11.5)
+                                        .color(p.amber),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+
+                            // Display
+                            ui.label(RichText::new("Screen").color(p.text_muted));
+                            ui.horizontal(|ui| {
+                                for opt in DISPLAY_OPTIONS {
+                                    if ui.selectable_label(display == opt, opt).clicked() {
+                                        choice.display = Some(opt.to_string());
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            // CPU Name
+                            ui.label(RichText::new("CPU name").color(p.text_muted));
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, value) in CPU_PRESETS {
+                                        let active = choice.cpu_name.as_deref() == value;
+                                        if ui.selectable_label(active, label).clicked() {
+                                            choice.cpu_name = value.map(str::to_string);
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                let mut custom = choice.cpu_name.clone().unwrap_or_default();
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut custom)
+                                        .hint_text("Leave blank to use this PC's CPU name")
+                                        .desired_width(320.0)
+                                        .char_limit(MAX_CPU_NAME),
+                                );
+                                if resp.changed() {
+                                    let cleaned: String = custom
+                                        .chars()
+                                        .filter(|c| (' '..='~').contains(c))
+                                        .take(MAX_CPU_NAME)
+                                        .collect();
+                                    choice.cpu_name = (!cleaned.is_empty()).then_some(cleaned);
+                                    changed = true;
+                                }
+                            });
+                            ui.end_row();
+                        });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Network summary row
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Network").strong());
+                    match net_mode {
+                        NetworkMode::Internet => {
+                            theme::pill(
+                                ui,
+                                "Internet only",
+                                p.accent,
+                                p.accent_bg,
+                                Some(p.accent),
+                            );
+                        }
+                        NetworkMode::None => {
+                            theme::pill(ui, "No network", p.text_muted, p.pill_bg, None);
+                        }
+                        NetworkMode::Host => {
+                            theme::pill(
+                                ui,
+                                "Host & LAN (can reach this PC)",
+                                p.amber,
+                                p.amber_bg,
+                                Some(p.amber),
+                            );
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.show_network { "Hide" } else { "Change" };
+                        if ui.small_button(label).clicked() {
+                            self.show_network = !self.show_network;
+                            if self.show_network {
+                                self.show_hardware = false;
+                                self.show_storage = false;
+                            }
+                        }
+                    });
+                });
+
+                if self.show_network {
+                    ui.add_space(8.0);
+                    let options = [
+                        (
+                            NetworkMode::Internet,
+                            "Internet only (recommended)",
+                            "Public internet addresses only. Blocks this PC, localhost, and your local network.",
+                            false,
+                        ),
+                        (
+                            NetworkMode::None,
+                            "No network",
+                            "The guest has no network card and cannot connect anywhere.",
+                            false,
+                        ),
+                        (
+                            NetworkMode::Host,
+                            "Host & LAN",
+                            "Reaches the internet, this PC (including localhost) and your local network. Use only for trusted software.",
+                            true,
+                        ),
+                    ];
+                    for (mode, title, desc, warn) in options {
+                        let active = net_mode == mode;
+                        let (fill, stroke) = if active && warn {
+                            (p.amber_bg, Stroke::new(1.5, p.amber))
+                        } else if active {
+                            (p.accent_bg, Stroke::new(1.5, p.accent))
+                        } else {
+                            (p.surface_alt, Stroke::new(1.0, p.border_subtle))
+                        };
+                        let mut radio_clicked = false;
+                        let resp = egui::Frame::NONE
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical(|ui| {
+                                    let title_color = if warn && active { p.amber } else { p.text };
+                                    if ui
+                                        .radio(
+                                            active,
+                                            RichText::new(title).strong().color(title_color),
+                                        )
+                                        .clicked()
+                                    {
+                                        radio_clicked = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(desc).size(12.0).color(p.text_muted),
+                                    );
+                                });
+                            })
+                            .response;
+                        let card_clicked = radio_clicked
+                            || (!self.modal_open()
+                                && resp.contains_pointer()
+                                && ui.input(|i| i.pointer.primary_clicked()));
+                        if card_clicked && !active {
+                            choice.network = Some(mode.as_str().to_string());
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Storage summary row
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Storage").strong());
+                    if !self.keep_files {
+                        theme::pill(ui, "Throwaway", p.text_muted, p.pill_bg, None);
+                    } else if let Some(name) = self.valid_keep_name() {
+                        theme::pill(
+                            ui,
+                            &format!("Keep: {name}"),
+                            p.accent,
+                            p.accent_bg,
+                            Some(p.accent),
+                        );
+                    } else {
+                        theme::pill(
+                            ui,
+                            "Keep: enter a name",
+                            p.amber,
+                            p.amber_bg,
+                            Some(p.amber),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.show_storage {
+                            "Hide"
+                        } else {
+                            "Configure"
+                        };
+                        if ui.small_button(label).clicked() {
+                            self.show_storage = !self.show_storage;
+                            if self.show_storage {
+                                self.show_hardware = false;
+                                self.show_network = false;
+                            }
+                        }
+                    });
+                });
+
+                if self.show_storage {
+                    ui.add_space(8.0);
+                    if ui
+                        .radio(
+                            !self.keep_files,
+                            "Throwaway (everything is erased when you close the sandbox)",
+                        )
+                        .clicked()
+                    {
+                        self.keep_files = false;
+                    }
+                    if ui
+                        .radio(self.keep_files, "Keep my files as a saved sandbox")
+                        .clicked()
+                    {
+                        self.keep_files = true;
+                    }
+                    if self.keep_files {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Name").color(p.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.keep_name)
+                                    .hint_text("e.g. dev-box or work")
+                                    .desired_width(220.0)
+                                    .char_limit(64),
+                            );
+                        });
+                        let trimmed = self.keep_name.trim();
+                        if !trimmed.is_empty()
+                            && let Err(e) = petribox_core::config::check_sandbox_name(trimmed)
+                        {
+                            ui.label(RichText::new(e.to_string()).size(11.5).color(p.danger));
+                        } else if trimmed.is_empty() {
+                            ui.label(
+                                RichText::new("Use letters, numbers, hyphens, or underscores.")
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+                        }
+                    }
+                }
+            });
+
+        if changed {
+            settings.per_system.insert(key.to_string(), choice);
+            *action = Some(Action::SaveSettings);
+        }
+    }
+
+    fn action_footer(
+        &self,
+        ui: &mut egui::Ui,
+        p: Palette,
+        editing_text: bool,
+        action: &mut Option<Action>,
+    ) {
+        let card = &self.cards[self.selected];
+        let start_label = match self.valid_keep_name() {
+            Some(name) => format!("Start {} ({name})", card.title),
+            None => format!("Start {}", card.title),
+        };
+        ui.horizontal(|ui| {
+            let start = theme::primary_button(start_label, egui::vec2(200.0, 38.0), p);
+            let clicked = ui.add_enabled(self.can_start(), start).clicked();
+            let enter = self.can_start()
+                && !self.modal_open()
+                && !editing_text
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if clicked || enter {
+                *action = Some(self.start_action_for(card.key));
+            }
+            ui.add_space(8.0);
+            if ui
+                .add_enabled(
+                    self.host == Host::Ready,
+                    egui::Button::new("Open config...").min_size(egui::vec2(0.0, 38.0)),
+                )
+                .on_hover_text(
+                    "Start a sandbox from a .toml config file (including kept sandboxes)",
+                )
+                .clicked()
+            {
+                *action = Some(Action::OpenConfig);
+            }
+        });
+    }
+
+    fn running_list(&self, ui: &mut egui::Ui, p: Palette, action: &mut Option<Action>) {
         if self.running.is_empty() {
             return;
         }
+        ui.add_space(20.0);
+        ui.label(RichText::new("Running").strong().size(15.0));
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (idx, status) in self.running.iter().enumerate() {
+                    if idx > 0 {
+                        ui.separator();
+                    }
+                    ui.push_id(&status.id, |ui| {
+                        ui.horizontal(|ui| {
+                            let name = status.persist.as_deref().unwrap_or(&status.id);
+                            ui.label(RichText::new(format!("{} {name}", status.os)).strong());
+                            let (dot, fg, bg) = match status.state {
+                                State::Ready => (p.accent, p.accent, p.accent_bg),
+                                State::Starting => (p.amber, p.amber, p.amber_bg),
+                                State::Unresponsive | State::Closing => {
+                                    (p.text_muted, p.text_muted, p.pill_bg)
+                                }
+                            };
+                            theme::pill(ui, status.state.as_str(), fg, bg, Some(dot));
+                            if status.network == NetworkMode::Host {
+                                theme::pill(ui, "host", p.amber, p.amber_bg, Some(p.amber));
+                            }
+                            ui.label(
+                                RichText::new(format!("up {}", elapsed_text(status.uptime_s)))
+                                    .color(p.text_muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button(RichText::new("Stop").color(p.danger)).clicked() {
+                                        *action = Some(Action::StopSandbox {
+                                            id: status.id.clone(),
+                                            force: status.persist.is_none(),
+                                        });
+                                    }
+                                    if ui.button("Open window").clicked() {
+                                        *action = Some(Action::OpenWindow(status.id.clone()));
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
+            });
+    }
+
+    fn kept_list(&mut self, ui: &mut egui::Ui, p: Palette, action: &mut Option<Action>) {
+        if self.kept.is_empty() {
+            return;
+        }
         ui.add_space(16.0);
-        ui.label(RichText::new("Running").strong());
-        for status in &self.running {
-            ui.push_id(&status.id, |ui| {
-                ui.horizontal(|ui| {
-                    let name = status.persist.as_deref().unwrap_or(&status.id);
-                    ui.label(format!("{} {name}", status.os));
-                    ui.label(RichText::new(format!("up {}", elapsed_text(status.uptime_s))).weak());
-                    if ui.button("Open window").clicked() {
-                        *action = Some(Action::OpenWindow(status.id.clone()));
+        ui.label(RichText::new("Saved sandboxes").strong().size(15.0));
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let mut reset_name = None;
+                let host_ready = self.host == Host::Ready;
+                for (idx, kept) in self.kept.iter().enumerate() {
+                    if idx > 0 {
+                        ui.separator();
+                    }
+                    ui.push_id(&kept.name, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&kept.name).strong());
+                            if let Some(os) = kept.os {
+                                theme::pill(ui, os.as_str(), p.text_muted, p.pill_bg, None);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new(
+                                                RichText::new("Reset").color(p.danger),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        reset_name = Some(kept.name.clone());
+                                    }
+                                    if let Some(os) = kept.os {
+                                        let can_run = host_ready
+                                            && !self.busy
+                                            && self.is_image_ready(os.as_str());
+                                        if ui
+                                            .add_enabled(can_run, egui::Button::new("Start"))
+                                            .clicked()
+                                        {
+                                            *action = Some(Action::StartKept {
+                                                os: os.as_str().to_string(),
+                                                name: kept.name.clone(),
+                                            });
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
+                if let Some(name) = reset_name {
+                    self.confirm = Some(Confirm::ResetSandbox { name });
+                }
+            });
+    }
+
+    fn settings_modal(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut Settings,
+        p: Palette,
+        action: &mut Option<Action>,
+    ) {
+        if !self.show_settings {
+            return;
+        }
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique("petribox settings")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Settings").size(18.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
                     }
                 });
             });
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            // Theme
+            ui.label(RichText::new("Appearance").strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for (theme, label) in [
+                    (Theme::System, "Follow Windows"),
+                    (Theme::Light, "Light"),
+                    (Theme::Dark, "Dark"),
+                ] {
+                    if ui
+                        .selectable_label(settings.theme == theme, label)
+                        .clicked()
+                    {
+                        settings.theme = theme;
+                        *action = Some(Action::ApplyTheme(theme));
+                    }
+                }
+            });
+
+            ui.add_space(14.0);
+            ui.label(RichText::new("Startup").strong());
+            ui.add_space(4.0);
+            if ui
+                .checkbox(
+                    &mut settings.open_last_right_away,
+                    "Open my last system right away",
+                )
+                .changed()
+            {
+                *action = Some(Action::SaveSettings);
+            }
+
+            ui.add_space(14.0);
+            ui.label(RichText::new("Updates").strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut settings.check_updates, "Check for updates once a day")
+                    .changed()
+                {
+                    *action = Some(Action::SaveSettings);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Check now").clicked() {
+                        *action = Some(Action::CheckUpdateNow);
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "Asks GitHub for the latest release tag only. Nothing is downloaded.",
+                )
+                .size(11.5)
+                .color(p.text_muted),
+            );
+
+            if !self.data_folder.is_empty() {
+                ui.add_space(14.0);
+                ui.label(RichText::new("Data folder").strong());
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(&self.data_folder)
+                        .monospace()
+                        .color(p.text_muted),
+                );
+            }
+        });
+        if close {
+            self.show_settings = false;
+        }
+    }
+
+    fn confirm_modal(&mut self, ctx: &egui::Context, p: Palette, action: &mut Option<Action>) {
+        let Some(confirm) = self.confirm.clone() else {
+            return;
+        };
+        let mut done = false;
+        egui::Modal::new(egui::Id::unique("picker confirm")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            match &confirm {
+                Confirm::RemoveImage { key, title } => {
+                    ui.label(RichText::new(format!("Remove {title}?")).strong().size(15.0));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Deletes the built image and its cached download. You can set it up again anytime.")
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::danger_button("Remove", p)).clicked() {
+                            *action = Some(Action::Setup(JobKind::RemoveImage(key.clone())));
+                            done = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                }
+                Confirm::RebuildImage { key, title } => {
+                    ui.label(
+                        RichText::new(format!("Rebuild {title}?"))
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Removes the current image and builds a fresh one from the official source.")
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(theme::primary_button("Rebuild", egui::vec2(0.0, 30.0), p))
+                            .clicked()
+                        {
+                            *action = Some(Action::Setup(JobKind::RebuildImage(key.clone())));
+                            done = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                }
+                Confirm::ResetSandbox { name } => {
+                    ui.label(
+                        RichText::new(format!("Delete saved sandbox '{name}'?"))
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Deletes its saved disk permanently.")
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::danger_button("Delete", p)).clicked() {
+                            *action = Some(Action::Setup(JobKind::ResetSandbox(name.clone())));
+                            done = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                }
+            }
+        });
+        if done {
+            self.confirm = None;
+        }
+    }
+
+    fn build_log_modal(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some((title, log)) = self.build_log.as_ref() else {
+            return;
+        };
+        let title = title.clone();
+        let log = log.clone();
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique("build log")).show(ctx, |ui| {
+            ui.set_width(680.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{title} build log"))
+                        .size(16.0)
+                        .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            egui::Frame::NONE
+                .fill(p.surface_alt)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(380.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let shown = if log.trim().is_empty() {
+                                "No build log is on disk yet."
+                            } else {
+                                log.as_str()
+                            };
+                            ui.label(RichText::new(shown).monospace().size(11.5));
+                        });
+                });
+        });
+        if close {
+            self.build_log = None;
         }
     }
 }
@@ -242,18 +1315,26 @@ fn card_body(
     card: &SystemCard,
     busy: bool,
     host_ready: bool,
+    p: Palette,
     action: &mut Option<Action>,
 ) {
     let setup = || Action::Setup(JobKind::Image(card.key.to_string()));
     match &card.state {
         CardState::Ready { disk_gb, idle_mb } => {
-            ui.label("Ready");
-            ui.label(RichText::new(format!("{disk_gb:.1} GB, {idle_mb} MB when idle")).weak());
+            theme::pill(ui, "Ready", p.accent, p.accent_bg, Some(p.accent));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("{disk_gb:.1} GB, {idle_mb} MB when idle"))
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
         }
         CardState::NotSetUp {
             download_mb,
             minutes,
         } => {
+            theme::pill(ui, "Not set up", p.text_muted, p.pill_bg, None);
+            ui.add_space(6.0);
             let text = format!("Download and set up ({download_mb} MB, about {minutes} minutes)");
             let button = egui::Button::new(text).wrap();
             if ui.add_enabled(!busy && host_ready, button).clicked() {
@@ -261,34 +1342,67 @@ fn card_body(
             }
         }
         CardState::SettingUp(progress) => {
-            ui.label(&progress.stage);
+            ui.label(RichText::new(&progress.stage).strong().size(12.5));
             if let Some(fraction) = progress.fraction {
                 ui.add(egui::ProgressBar::new(fraction).show_percentage());
             }
             if !progress.detail.is_empty() {
                 let detail: String = progress.detail.chars().take(DETAIL_CHARS).collect();
-                ui.add(egui::Label::new(RichText::new(detail).weak()).truncate());
+                ui.add(
+                    egui::Label::new(RichText::new(detail).size(11.5).color(p.text_muted))
+                        .truncate(),
+                );
             }
-            ui.label(elapsed_text(progress.started.elapsed().as_secs()));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(elapsed_text(progress.started.elapsed().as_secs()))
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                if let Some((fast, slow)) = progress.expected {
+                    ui.label(
+                        RichText::new(format!("· usually {}-{} min", fast / 60, slow / 60))
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                }
+            });
+            ui.add_space(4.0);
             if ui.button("Cancel").clicked() {
                 *action = Some(Action::Cancel);
             }
         }
         CardState::Failed { message, log_tail } => {
-            ui.colored_label(ui.visuals().error_fg_color, "Setup failed");
-            ui.label(message);
+            theme::pill(ui, "Setup failed", p.danger, p.danger_bg, Some(p.danger));
+            ui.add_space(4.0);
+            ui.label(RichText::new(message).size(12.0));
             for line in log_tail {
-                ui.add(egui::Label::new(RichText::new(line).monospace().small()).truncate());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(line)
+                            .monospace()
+                            .size(11.0)
+                            .color(p.text_muted),
+                    )
+                    .truncate(),
+                );
             }
-            if ui
-                .add_enabled(!busy && host_ready, egui::Button::new("Try again"))
-                .clicked()
-            {
-                *action = Some(setup());
-            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy && host_ready, egui::Button::new("Try again"))
+                    .clicked()
+                {
+                    *action = Some(setup());
+                }
+                if ui.small_button("Log").clicked() {
+                    *action = Some(Action::ViewBuildLog(card.key.to_string()));
+                }
+            });
         }
         CardState::ComingSoon => {
-            ui.label(RichText::new("Coming soon").weak());
+            theme::pill(ui, "Coming soon", p.text_muted, p.pill_bg, None);
+            ui.add_space(6.0);
             if let Some(issue) = card.issue
                 && ui.link(format!("Issue #{issue}")).clicked()
             {
@@ -307,19 +1421,22 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
     use std::time::{Duration, Instant};
 
-    type State = (Picker, Option<Action>);
+    type TestState = (Picker, Settings, Option<Action>);
 
-    fn harness(picker: Picker) -> Harness<'static, State> {
+    fn harness(picker: Picker) -> Harness<'static, TestState> {
         let mut harness = Harness::builder()
-            .with_size([1024.0, 700.0])
-            .with_context_setup(crate::theme::install_fonts)
+            .with_size([1024.0, 760.0])
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx);
+                crate::theme::apply(ctx, Theme::Dark);
+            })
             .build_ui_state(
-                |ui, state: &mut State| {
-                    if let Some(action) = state.0.ui(ui) {
-                        state.1 = Some(action);
+                |ui, state: &mut TestState| {
+                    if let Some(action) = state.0.ui(ui, &mut state.1) {
+                        state.2 = Some(action);
                     }
                 },
-                (picker, None),
+                (picker, Settings::default(), None),
             );
         harness.run();
         harness
@@ -337,14 +1454,15 @@ mod tests {
     fn picker(cards: Vec<SystemCard>) -> Picker {
         let mut picker = Picker::new(cards, Some("ubuntu"));
         picker.host = Host::Ready;
+        picker.host_cpus = 8;
         picker
     }
 
     #[test]
     fn cards_wrap_to_the_window_width() {
-        assert_eq!(cards_per_row(1000.0), 4);
+        assert_eq!(cards_per_row(1000.0), 3);
         assert_eq!(cards_per_row(1100.0), 4);
-        assert_eq!(cards_per_row(1250.0), 5);
+        assert_eq!(cards_per_row(1350.0), 5);
         assert_eq!(cards_per_row(100.0), 1, "a narrow window still shows one");
     }
 
@@ -369,7 +1487,7 @@ mod tests {
             .click();
         h.run();
         assert_eq!(
-            h.state().1,
+            h.state().2,
             Some(Action::Setup(JobKind::Image("ubuntu".into())))
         );
     }
@@ -381,6 +1499,7 @@ mod tests {
             stage: "Downloading Ubuntu".into(),
             detail: "420 MB".into(),
             fraction: Some(0.5),
+            expected: None,
             started: Instant::now().checked_sub(Duration::from_secs(75)).unwrap(),
         });
         let mut h = harness(picker(cards));
@@ -391,7 +1510,7 @@ mod tests {
         assert_eq!(bar.accesskit_node().numeric_value(), Some(50.0));
         h.get_by_label("Cancel").click();
         h.run();
-        assert_eq!(h.state().1, Some(Action::Cancel));
+        assert_eq!(h.state().2, Some(Action::Cancel));
     }
 
     #[test]
@@ -408,7 +1527,7 @@ mod tests {
         h.get_by_label("Try again").click();
         h.run();
         assert_eq!(
-            h.state().1,
+            h.state().2,
             Some(Action::Setup(JobKind::Image("ubuntu".into())))
         );
     }
@@ -430,7 +1549,7 @@ mod tests {
         h.get_by_label("Petribox v0.2.0 is out.");
         h.get_by_label("See what changed").click();
         h.run();
-        assert_eq!(h.state().1, Some(Action::OpenRelease(url.into())));
+        assert_eq!(h.state().2, Some(Action::OpenRelease(url.into())));
     }
 
     #[test]
@@ -440,7 +1559,7 @@ mod tests {
         h.get_by_label("Your own media");
         h.get_by_label("Issue #4").click();
         h.run();
-        assert_eq!(h.state().1, Some(Action::OpenIssue(4)));
+        assert_eq!(h.state().2, Some(Action::OpenIssue(4)));
     }
 
     #[test]
@@ -448,13 +1567,13 @@ mod tests {
         let mut h = harness(picker(ready_ubuntu()));
         h.key_press(egui::Key::Enter);
         h.run();
-        assert_eq!(h.state().1, Some(Action::Start("ubuntu".into())));
+        assert_eq!(h.state().2, Some(Action::Start("ubuntu".into())));
 
         // A system that is not ready does not start.
         let mut h = harness(picker(catalog(&[])));
         h.key_press(egui::Key::Enter);
         h.run();
-        assert_eq!(h.state().1, None);
+        assert_eq!(h.state().2, None);
     }
 
     #[test]
@@ -462,7 +1581,7 @@ mod tests {
         let mut p = picker(ready_ubuntu());
         p.host = Host::NoQemu;
         let mut h = harness(p);
-        assert_eq!(h.state().1, None, "nothing is downloaded without a click");
+        assert_eq!(h.state().2, None, "nothing is downloaded without a click");
         h.get_by_label_contains("It is not on this PC yet");
         let start = h.get_by_label("Start Ubuntu 26.04");
         assert!(
@@ -471,7 +1590,7 @@ mod tests {
         );
         h.get_by_label("Download and install QEMU (197 MB)").click();
         h.run();
-        assert_eq!(h.state().1, Some(Action::Setup(JobKind::Qemu)));
+        assert_eq!(h.state().2, Some(Action::Setup(JobKind::Qemu)));
     }
 
     #[test]
@@ -482,7 +1601,7 @@ mod tests {
         h.get_by_label("Turn on Windows Hypervisor Platform")
             .click();
         h.run();
-        assert_eq!(h.state().1, Some(Action::Setup(JobKind::Whp)));
+        assert_eq!(h.state().2, Some(Action::Setup(JobKind::Whp)));
         let mut p = picker(ready_ubuntu());
         p.host = Host::RestartNeeded;
         let h = harness(p);
@@ -490,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn running_sandboxes_are_listed_with_open_window() {
+    fn running_sandboxes_are_listed_with_open_window_and_stop() {
         let mut p = picker(ready_ubuntu());
         p.running = vec![
             serde_json::from_value(serde_json::json!({
@@ -512,6 +1631,182 @@ mod tests {
         h.get_by_label("up 3 min 0 s");
         h.get_by_label("Open window").click();
         h.run();
-        assert_eq!(h.state().1, Some(Action::OpenWindow("ab12cd34".into())));
+        assert_eq!(h.state().2, Some(Action::OpenWindow("ab12cd34".into())));
+        h.get_by_label("Stop").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::StopSandbox {
+                id: "ab12cd34".into(),
+                force: true
+            })
+        );
+    }
+
+    #[test]
+    fn hardware_presets_and_network_choice_update_settings() {
+        let mut h = harness(picker(ready_ubuntu()));
+        h.get_by_label("Customize").click();
+        h.run();
+        h.get_by_label("Light laptop (2c / 2G)").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::SaveSettings));
+        let choice = &h.state().1.per_system["ubuntu"];
+        assert_eq!(choice.cpus, Some(2));
+        assert_eq!(choice.memory.as_deref(), Some("2G"));
+        assert_eq!(choice.display.as_deref(), Some("1280x720"));
+        assert!(choice.cpu_name.as_deref().unwrap().contains("i5-8250U"));
+
+        h.get_by_label("Change").click();
+        h.run();
+        h.get_by_label("No network").click();
+        h.run();
+        assert_eq!(
+            h.state().1.per_system["ubuntu"].network.as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn settings_modal_switches_theme_and_toggles_startup() {
+        let mut p = picker(ready_ubuntu());
+        p.show_settings = true;
+        let mut h = harness(p);
+        h.get_by_label("Light").click();
+        h.run();
+        assert_eq!(h.state().1.theme, Theme::Light);
+        assert_eq!(h.state().2, Some(Action::ApplyTheme(Theme::Light)));
+        h.get_by_label("Open my last system right away").click();
+        h.run();
+        assert!(h.state().1.open_last_right_away);
+        assert_eq!(h.state().2, Some(Action::SaveSettings));
+    }
+
+    #[test]
+    fn saved_sandboxes_can_be_reset_with_confirmation() {
+        let mut p = picker(ready_ubuntu());
+        p.kept = vec![KeptSandbox {
+            name: "dev-box".into(),
+            os: Some(petribox_core::spec::GuestOs::Ubuntu),
+        }];
+        let mut h = harness(p);
+        h.get_by_label("dev-box");
+        h.get_by_label("Reset").click();
+        h.run();
+        h.get_by_label("Delete saved sandbox 'dev-box'?");
+        h.get_by_label("Delete").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::Setup(JobKind::ResetSandbox("dev-box".into())))
+        );
+    }
+
+    #[test]
+    fn keyboard_arrows_card_menu_build_log_and_open_config() {
+        let mut h = harness(picker(ready_ubuntu()));
+        assert_eq!(h.state().0.selected_key(), "ubuntu");
+
+        // Arrow keys cycle across system cards.
+        h.key_press(egui::Key::ArrowRight);
+        h.run();
+        assert_ne!(h.state().0.selected_key(), "ubuntu");
+        h.key_press(egui::Key::ArrowLeft);
+        h.run();
+        assert_eq!(h.state().0.selected_key(), "ubuntu");
+
+        // Open config button emits Action::OpenConfig.
+        h.get_by_label("Open config...").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::OpenConfig));
+
+        // Ready card "..." menu offers View build log and Remove image (with confirmation).
+        h.get_by_label("...").click();
+        h.run();
+        h.get_by_label("View build log").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::ViewBuildLog("ubuntu".into())));
+
+        // Showing a build log opens the viewer modal, and Close dismisses it.
+        h.state_mut().0.build_log = Some(("Ubuntu 26.04".into(), "line 1\nline 2".into()));
+        h.run();
+        h.get_by_label("Ubuntu 26.04 build log");
+        h.get_by_label("Close").click();
+        h.run();
+        assert!(h.state().0.build_log.is_none());
+
+        // Remove image asks for confirmation first.
+        h.get_by_label("...").click();
+        h.run();
+        h.get_by_label("Remove image").click();
+        h.run();
+        h.get_by_label("Remove Ubuntu 26.04?");
+        h.get_by_label("Remove").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::Setup(JobKind::RemoveImage("ubuntu".into())))
+        );
+    }
+
+    #[test]
+    fn saved_sandbox_start_storage_keep_and_hardware_reset() {
+        let mut p = picker(ready_ubuntu());
+        p.kept = vec![KeptSandbox {
+            name: "dev-box".into(),
+            os: Some(petribox_core::spec::GuestOs::Ubuntu),
+        }];
+        let mut h = harness(p);
+
+        // One-click Start on a saved sandbox emits StartKept.
+        h.get_by_label("Start").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::StartKept {
+                os: "ubuntu".into(),
+                name: "dev-box".into(),
+            })
+        );
+
+        // Hardware preset + Reset to defaults clears overrides.
+        h.get_by_label("Customize").click();
+        h.run();
+        h.get_by_label("Workstation (6c / 8G)").click();
+        h.run();
+        assert_eq!(
+            h.state().1.per_system["ubuntu"].memory.as_deref(),
+            Some("8G")
+        );
+        h.get_by_label("Reset to defaults").click();
+        h.run();
+        assert_eq!(h.state().1.per_system["ubuntu"].cpus, None);
+        assert_eq!(h.state().1.per_system["ubuntu"].memory, None);
+        h.get_by_label("Hide").click();
+        h.run();
+
+        // Storage panel lets user start a new named saved sandbox.
+        h.get_by_label("Configure").click();
+        h.run();
+        h.get_by_label("Keep my files as a saved sandbox").click();
+        h.run();
+        // Empty name disables Start.
+        assert!(
+            h.get_by_label("Start Ubuntu 26.04")
+                .accesskit_node()
+                .is_disabled()
+        );
+        // Valid name enables Start with the sandbox name in the button label.
+        h.state_mut().0.keep_name = "work-env".into();
+        h.run();
+        h.get_by_label("Start Ubuntu 26.04 (work-env)").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::StartKept {
+                os: "ubuntu".into(),
+                name: "work-env".into(),
+            })
+        );
     }
 }

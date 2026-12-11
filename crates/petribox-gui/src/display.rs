@@ -31,7 +31,8 @@ struct Frame {
     rgba: Vec<u8>,
 }
 
-type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+type Writer = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+type Closer = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
 
 pub struct Display {
     frames: Receiver<Frame>,
@@ -39,9 +40,11 @@ pub struct Display {
     /// Set once the handshake is over; input sent before it is dropped.
     ready: Arc<AtomicBool>,
     ext_keys: Arc<AtomicBool>,
+    /// Set on drop so a background connect loop stops right away.
+    stop: Arc<AtomicBool>,
     /// Why the connection ended, once it has.
     ended: Arc<Mutex<Option<String>>>,
-    shutdown: Box<dyn Fn() + Send>,
+    shutdown: Closer,
     texture: Option<TextureHandle>,
     size: Option<(u16, u16)>,
     buttons: u8,
@@ -49,19 +52,87 @@ pub struct Display {
 }
 
 impl Display {
-    /// Connects to QEMU's VNC socket at `path`.
-    pub fn connect(path: &std::path::Path, ctx: egui::Context) -> std::io::Result<Display> {
-        let stream = petribox_core::os::connect_retry(path, std::time::Duration::from_secs(5))
-            .map_err(std::io::Error::other)?;
-        let writer = stream.try_clone()?;
-        let closer = stream.try_clone()?;
-        Ok(Display::start(stream, Box::new(writer), ctx, move || {
-            let _ = closer.shutdown(std::net::Shutdown::Both);
-        }))
+    /// Connects to QEMU's VNC socket at `path` on a background thread, so
+    /// opening a sandbox window never stalls the UI.
+    pub fn connect(path: &std::path::Path, ctx: egui::Context) -> Display {
+        let (tx, frames) = sync_channel(QUEUE);
+        let writer: Writer = Arc::new(Mutex::new(None));
+        let shutdown: Closer = Arc::new(Mutex::new(None));
+        let ready = Arc::new(AtomicBool::new(false));
+        let ext_keys = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(Mutex::new(None));
+        let path = path.to_path_buf();
+        let thread = Reader {
+            tx,
+            writer: writer.clone(),
+            ready: ready.clone(),
+            ext_keys: ext_keys.clone(),
+            ctx: ctx.clone(),
+        };
+        let (why, closer, cancel) = (ended.clone(), shutdown.clone(), stop.clone());
+        let _ = std::thread::Builder::new()
+            .name("petribox-vnc".into())
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+                let stream = loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match petribox_core::os::UnixStream::connect(&path) {
+                        Ok(stream) => break stream,
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        Err(e) => {
+                            *why.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("The screen could not be opened: {e}"));
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                };
+                let (out, shut) = match (stream.try_clone(), stream.try_clone()) {
+                    (Ok(out), Ok(shut)) => (out, shut),
+                    (Err(e), _) | (_, Err(e)) => {
+                        *why.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("The screen could not be opened: {e}"));
+                        ctx.request_repaint();
+                        return;
+                    }
+                };
+                *thread.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(out));
+                *closer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+                    let _ = shut.shutdown(std::net::Shutdown::Both);
+                }));
+                if cancel.load(Ordering::SeqCst) {
+                    if let Some(f) = closer.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        f();
+                    }
+                    return;
+                }
+                let error = thread.run(stream);
+                *why.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
+                ctx.request_repaint();
+            });
+        Display {
+            frames,
+            writer,
+            ready,
+            ext_keys,
+            stop,
+            ended,
+            shutdown,
+            texture: None,
+            size: None,
+            buttons: 0,
+            pointer: None,
+        }
     }
 
     /// Starts the reader thread on `stream`; `writer` is the same socket.
     /// `shutdown` ends a read that is waiting, so the thread stops.
+    #[cfg(test)]
     pub fn start<S: Read + Write + Send + 'static>(
         stream: S,
         writer: Box<dyn Write + Send>,
@@ -69,9 +140,11 @@ impl Display {
         shutdown: impl Fn() + Send + 'static,
     ) -> Display {
         let (tx, frames) = sync_channel(QUEUE);
-        let writer: Writer = Arc::new(Mutex::new(writer));
+        let writer: Writer = Arc::new(Mutex::new(Some(writer)));
+        let shutdown: Closer = Arc::new(Mutex::new(Some(Box::new(shutdown))));
         let ready = Arc::new(AtomicBool::new(false));
         let ext_keys = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(Mutex::new(None));
         let thread = Reader {
             tx,
@@ -92,8 +165,9 @@ impl Display {
             writer,
             ready,
             ext_keys,
+            stop,
             ended,
-            shutdown: Box::new(shutdown),
+            shutdown,
             texture: None,
             size: None,
             buttons: 0,
@@ -185,15 +259,25 @@ impl Display {
         if bytes.is_empty() || !self.ready.load(Ordering::Acquire) {
             return;
         }
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        // A failed write shows up as the reader's error.
-        let _ = writer.write_all(bytes).and_then(|()| writer.flush());
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(writer) = guard.as_mut() {
+            // A failed write shows up as the reader's error.
+            let _ = writer.write_all(bytes).and_then(|()| writer.flush());
+        }
     }
 }
 
 impl Drop for Display {
     fn drop(&mut self) {
-        (self.shutdown)();
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(f) = self
+            .shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            f();
+        }
     }
 }
 
@@ -257,7 +341,10 @@ impl Reader {
     }
 
     fn write(&self, bytes: &[u8]) -> vnc::Result<()> {
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(writer) = guard.as_mut() else {
+            return Err(vnc::Error::Io(std::io::ErrorKind::NotConnected.into()));
+        };
         writer.write_all(bytes)?;
         writer.flush()?;
         Ok(())
@@ -486,6 +573,22 @@ pub mod tests {
         assert!(display.ended().unwrap().contains("screen connection"));
     }
 
+    #[test]
+    fn connect_returns_immediately_and_stops_cleanly_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-vnc.sock");
+        let ctx = egui::Context::default();
+        let began = Instant::now();
+        let display = Display::connect(&missing, ctx);
+        assert!(
+            began.elapsed() < Duration::from_millis(500),
+            "connect must not block the UI thread"
+        );
+        assert!(display.texture().is_none());
+        assert!(display.ended().is_none());
+        drop(display);
+    }
+
     /// Frames a second that reach the window while the guest's screen moves.
     /// Start a sandbox, run `yes` in its terminal, then
     /// `cargo test --release -p petribox-gui real_screen_rate -- --ignored --nocapture`.
@@ -498,7 +601,7 @@ pub mod tests {
         let running = petribox_core::control::running(&paths, Duration::from_secs(2)).unwrap();
         let socket = running[0].display.clone().expect("a screen");
         let ctx = egui::Context::default();
-        let mut display = Display::connect(&socket, ctx.clone()).unwrap();
+        let mut display = Display::connect(&socket, ctx.clone());
         wait_for_screen(&mut display, &ctx);
         let (mut frames, began) = (0u32, Instant::now());
         while began.elapsed() < Duration::from_secs(5) {

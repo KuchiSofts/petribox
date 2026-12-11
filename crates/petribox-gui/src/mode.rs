@@ -37,6 +37,9 @@ pub struct RunArgs {
     /// internet (the default), none or host
     #[arg(long, value_parser = ["internet", "none", "host"])]
     pub net: Option<String>,
+    /// Keep this sandbox's disk under this name
+    #[arg(long)]
+    pub keep: Option<String>,
 }
 
 #[derive(Parser)]
@@ -98,6 +101,8 @@ mod tests {
             "1280x720",
             "--net",
             "host",
+            "--keep",
+            "dev-box",
         ]);
         assert_eq!(
             mode,
@@ -109,6 +114,7 @@ mod tests {
                 display: Some("1280x720".into()),
                 no_net: false,
                 net: Some("host".into()),
+                keep: Some("dev-box".into()),
             }))
         );
         assert!(parse_of(&["run", "ubuntu", "--no-net", "--net", "host"]).is_err());

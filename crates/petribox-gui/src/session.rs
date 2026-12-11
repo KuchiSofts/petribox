@@ -60,6 +60,18 @@ pub fn run_command(key: &str, choice: Option<&RunChoice>) -> Vec<String> {
         if let Some(memory) = &choice.memory {
             args.extend(["--memory".into(), memory.clone()]);
         }
+        if let Some(display) = &choice.display
+            && config::parse_display(display).is_ok()
+        {
+            args.extend(["--display".into(), display.clone()]);
+        }
+        if let Some(cpu_name) = &choice.cpu_name
+            && !cpu_name.is_empty()
+            && cpu_name.len() <= config::MAX_CPU_NAME
+            && cpu_name.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            args.extend(["--cpu-name".into(), cpu_name.clone()]);
+        }
         if let Some(net) = choice
             .network
             .as_deref()
@@ -71,9 +83,23 @@ pub fn run_command(key: &str, choice: Option<&RunChoice>) -> Vec<String> {
     args
 }
 
+/// The app's command line for starting a kept sandbox named `name` with `key`'s saved choices.
+pub fn run_kept_command(key: &str, name: &str, choice: Option<&RunChoice>) -> Vec<String> {
+    let mut args = run_command(key, choice);
+    if config::check_sandbox_name(name).is_ok() {
+        args.extend(["--keep".into(), name.to_string()]);
+    }
+    args
+}
+
 /// The app's command line for a window on a running sandbox.
 pub fn view_command(id: &str) -> Vec<String> {
     vec!["view".to_string(), id.to_string()]
+}
+
+/// The app's command line for starting a `.toml` config file.
+pub fn config_command(path: &Path) -> Vec<String> {
+    vec!["run".to_string(), path.to_string_lossy().into_owned()]
 }
 
 /// Starts this program again with `args`, as a window of its own.
@@ -134,6 +160,10 @@ fn start_owned(
     ctx: &egui::Context,
 ) -> Result<Status> {
     let mut spec = config::resolve(&args.target, &overrides(args), os::host_cpus())?;
+    if let Some(name) = &args.keep {
+        config::check_sandbox_name(name)?;
+        spec.persist = Some(name.clone());
+    }
     spec.owner_pid = Some(std::process::id());
     let engine = petribox_engine_qemu::host_check::engine(paths, &|k| std::env::var(k).ok())?;
     if spec.hardware.cpu_name.is_some() && !engine.capabilities().cpu_name {
@@ -224,10 +254,30 @@ pub fn stop_then_close(run_dir: PathBuf, force: bool, ctx: egui::Context) {
         });
 }
 
+/// Asks the sandbox to close, without closing this window (for the picker).
+pub fn stop_sandbox(
+    run_dir: PathBuf,
+    force: bool,
+    ctx: egui::Context,
+) -> Receiver<std::result::Result<(), String>> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new()
+        .name("petribox-stop".into())
+        .spawn(move || {
+            let result = control::request(&run_dir, &Request::Stop { force }, REQUEST_TIMEOUT)
+                .map(|_| ())
+                .map_err(|e| scrub(&e.to_string()));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    rx
+}
+
 /// Saves the guest's screen as a PNG at `path`.
 pub fn screenshot(
     run_dir: PathBuf,
     path: PathBuf,
+    ctx: egui::Context,
 ) -> Receiver<std::result::Result<PathBuf, String>> {
     let (tx, rx) = channel();
     let _ = std::thread::Builder::new()
@@ -241,6 +291,7 @@ pub fn screenshot(
             .map(|_| path)
             .map_err(|e| scrub(&e.to_string()));
             let _ = tx.send(result);
+            ctx.request_repaint();
         });
     rx
 }
@@ -258,6 +309,7 @@ mod tests {
             display: Some("1600x900".into()),
             no_net: false,
             net: net.map(str::to_string),
+            keep: None,
         }
     }
 
@@ -278,12 +330,25 @@ mod tests {
         let choice = RunChoice {
             cpus: Some(2),
             memory: Some("3G".into()),
+            display: Some("1280x720".into()),
+            cpu_name: Some("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz".into()),
             network: Some("none".into()),
         };
         assert_eq!(
             run_command("ubuntu", Some(&choice)),
             [
-                "run", "ubuntu", "--cpus", "2", "--memory", "3G", "--net", "none"
+                "run",
+                "ubuntu",
+                "--cpus",
+                "2",
+                "--memory",
+                "3G",
+                "--display",
+                "1280x720",
+                "--cpu-name",
+                "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz",
+                "--net",
+                "none"
             ]
         );
         let odd = RunChoice {
@@ -296,6 +361,15 @@ mod tests {
             "only known networks"
         );
         assert_eq!(view_command("d2f610d8"), ["view", "d2f610d8"]);
+        assert_eq!(
+            run_kept_command("ubuntu", "dev-box", None),
+            ["run", "ubuntu", "--keep", "dev-box"]
+        );
+        assert_eq!(
+            run_kept_command("ubuntu", "../bad", None),
+            ["run", "ubuntu"],
+            "invalid sandbox names are never passed to --keep"
+        );
     }
 
     #[test]

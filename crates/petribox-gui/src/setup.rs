@@ -23,6 +23,22 @@ pub enum JobKind {
     Whp,
     /// Builds the image of the system with this key.
     Image(String),
+    /// Removes and rebuilds the image of the system with this key.
+    RebuildImage(String),
+    /// Removes the image of the system with this key.
+    RemoveImage(String),
+    /// Deletes a kept sandbox's disk.
+    ResetSandbox(String),
+}
+
+impl JobKind {
+    /// The system card key affected by an image build/rebuild/remove job.
+    pub fn image_key(&self) -> Option<&str> {
+        match self {
+            JobKind::Image(k) | JobKind::RebuildImage(k) | JobKind::RemoveImage(k) => Some(k),
+            _ => None,
+        }
+    }
 }
 
 /// How far a job has got.
@@ -33,6 +49,8 @@ pub struct Progress {
     pub detail: String,
     /// From 0 to 1, when the job can tell.
     pub fraction: Option<f32>,
+    /// Usual duration of this stage in seconds, as (fast, slow).
+    pub expected: Option<(u64, u64)>,
     pub started: Instant,
 }
 
@@ -42,6 +60,7 @@ impl Progress {
             stage: stage.into(),
             detail: String::new(),
             fraction: None,
+            expected: None,
             started: Instant::now(),
         }
     }
@@ -60,6 +79,7 @@ enum Message {
         stage: String,
         detail: String,
         fraction: Option<f32>,
+        expected: Option<(u64, u64)>,
     },
     Finished(Outcome),
 }
@@ -74,6 +94,16 @@ pub struct Reporter {
 
 impl Reporter {
     pub fn report(&mut self, stage: &str, detail: &str, fraction: Option<f32>) {
+        self.report_with(stage, detail, fraction, None);
+    }
+
+    pub fn report_with(
+        &mut self,
+        stage: &str,
+        detail: &str,
+        fraction: Option<f32>,
+        expected: Option<(u64, u64)>,
+    ) {
         let due = match &self.last {
             Some((at, last_stage)) => last_stage != stage || at.elapsed() >= REPORT_EVERY,
             None => true,
@@ -86,6 +116,7 @@ impl Reporter {
             stage: stage.into(),
             detail: detail.into(),
             fraction,
+            expected,
         };
         if self.tx.send(message).is_ok() {
             self.ctx.request_repaint();
@@ -99,6 +130,7 @@ pub struct Job {
     pub outcome: Option<Outcome>,
     rx: Receiver<Message>,
     cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Job {
@@ -138,9 +170,11 @@ impl Job {
             outcome: None,
             rx,
             cancel,
+            handle: None,
         };
-        if let Err(e) = spawned {
-            job.outcome = Some(Outcome::Failed(format!("Could not start: {e}")));
+        match spawned {
+            Ok(handle) => job.handle = Some(handle),
+            Err(e) => job.outcome = Some(Outcome::Failed(format!("Could not start: {e}"))),
         }
         job
     }
@@ -153,10 +187,12 @@ impl Job {
                     stage,
                     detail,
                     fraction,
+                    expected,
                 } => {
                     self.progress.stage = stage;
                     self.progress.detail = detail;
                     self.progress.fraction = fraction;
+                    self.progress.expected = expected;
                 }
                 Message::Finished(outcome) => self.outcome = Some(outcome),
             }
@@ -167,13 +203,84 @@ impl Job {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
+
+    /// True once the worker thread has exited (or never started).
+    pub fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_finished())
+    }
+
+    /// Joins the worker thread once it has finished, releasing its handle.
+    pub fn join_finished(&mut self) {
+        if self.is_finished()
+            && let Some(handle) = self.handle.take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    /// Cancels the job and waits up to `timeout` for the worker thread to clean
+    /// up and exit. Returns true if the thread exited before the deadline.
+    pub fn cancel_and_wait(&mut self, timeout: Duration) -> bool {
+        self.cancel();
+        let deadline = Instant::now() + timeout;
+        while !self.is_finished() && Instant::now() < deadline {
+            self.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.poll();
+        if self.is_finished() {
+            self.join_finished();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Removes temporary files left by a killed or crashed image setup, under the
+/// image's build lock so an active build is never disturbed. Keeps cached
+/// downloads and committed images intact.
+pub fn clean_setup_leftovers(paths: &DataPaths) {
+    use petribox_core::images::load_manifest;
+    use petribox_core::spec::GuestOs;
+    use petribox_core::supervisor::lock_sandbox;
+
+    const TEMP_FILES: [&str; 4] = [
+        "disk.partial.qcow2",
+        "seed.img",
+        "disk.sealed.qcow2",
+        "export.img",
+    ];
+    const UNCOMMITTED_FILES: [&str; 2] = ["vmlinuz", "initrd.img"];
+
+    for os in [GuestOs::Ubuntu] {
+        let dir = paths.image_dir(os);
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(_lock) = lock_sandbox(&dir, "cleaning setup leftovers") else {
+            continue;
+        };
+        let committed =
+            paths.golden_disk(os).is_file() && load_manifest(paths, os).ok().flatten().is_some();
+        for name in TEMP_FILES {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        if !committed {
+            for name in UNCOMMITTED_FILES {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
+    }
 }
 
 fn first_stage(kind: &JobKind) -> &'static str {
     match kind {
         JobKind::Qemu => "Downloading QEMU",
         JobKind::Whp => "Waiting for Windows' permission",
-        JobKind::Image(_) => "Getting ready",
+        JobKind::Image(_) | JobKind::RebuildImage(_) => "Getting ready",
+        JobKind::RemoveImage(_) => "Removing image",
+        JobKind::ResetSandbox(_) => "Deleting saved sandbox",
     }
 }
 
@@ -189,8 +296,9 @@ fn work(kind: &JobKind, paths: &DataPaths, report: &mut Reporter, cancel: &Atomi
                 let fraction = total.filter(|t| *t > 0).map(|t| done as f32 / t as f32);
                 report.report("Downloading QEMU", "", fraction);
             };
-            match locate::install_pinned(paths, &mut progress) {
+            match locate::install_pinned_until(paths, &mut progress, cancel) {
                 Ok(_) => Outcome::Done("QEMU is installed.".into()),
+                Err(Error::Cancelled) => Outcome::Cancelled,
                 Err(e) => failed(&e),
             }
         }
@@ -198,28 +306,55 @@ fn work(kind: &JobKind, paths: &DataPaths, report: &mut Reporter, cancel: &Atomi
             Ok(()) => Outcome::Done("Restart Windows to finish.".into()),
             Err(e) => failed(&e),
         },
-        JobKind::Image(key) if key == "ubuntu" => {
-            let engine = match host_check::engine(paths, &|k| std::env::var(k).ok()) {
-                Ok(engine) => engine,
-                Err(e) => return failed(&e),
+        JobKind::RemoveImage(key) => {
+            let Ok(os) = key.parse::<petribox_core::spec::GuestOs>() else {
+                return Outcome::Failed(format!("Unknown system {key}."));
             };
-            let mut progress = |stage: BuildStage| {
-                let (name, detail, fraction) = describe(&stage);
-                report.report(name, &detail, fraction);
-            };
-            match build_ubuntu(
-                &engine.install,
-                &engine.tuning,
-                paths,
-                &mut progress,
-                cancel,
-            ) {
-                Ok(_) => Outcome::Done("Ubuntu is ready.".into()),
-                Err(Error::Cancelled) => Outcome::Cancelled,
+            match petribox_core::images::remove_image(paths, os) {
+                Ok(()) => Outcome::Done(format!("Removed the {key} image.")),
                 Err(e) => failed(&e),
             }
         }
-        JobKind::Image(key) => Outcome::Failed(format!("{key} cannot be set up yet.")),
+        JobKind::ResetSandbox(name) => match petribox_core::images::reset_sandbox(paths, name) {
+            Ok(()) => Outcome::Done(format!("Deleted saved sandbox '{name}'.")),
+            Err(e) => failed(&e),
+        },
+        JobKind::RebuildImage(key) if key == "ubuntu" => {
+            report.report("Removing old image", "", None);
+            if let Err(e) =
+                petribox_core::images::remove_image(paths, petribox_core::spec::GuestOs::Ubuntu)
+                && !matches!(e, Error::MissingImage(_))
+            {
+                return failed(&e);
+            }
+            build_ubuntu_job(paths, report, cancel)
+        }
+        JobKind::Image(key) if key == "ubuntu" => build_ubuntu_job(paths, report, cancel),
+        JobKind::Image(key) | JobKind::RebuildImage(key) => {
+            Outcome::Failed(format!("{key} cannot be set up yet."))
+        }
+    }
+}
+
+fn build_ubuntu_job(paths: &DataPaths, report: &mut Reporter, cancel: &AtomicBool) -> Outcome {
+    let engine = match host_check::engine(paths, &|k| std::env::var(k).ok()) {
+        Ok(engine) => engine,
+        Err(e) => return failed(&e),
+    };
+    let mut progress = |stage: BuildStage| {
+        let (name, detail, fraction) = describe(&stage);
+        report.report_with(name, &detail, fraction, stage.expected());
+    };
+    match build_ubuntu(
+        &engine.install,
+        &engine.tuning,
+        paths,
+        &mut progress,
+        cancel,
+    ) {
+        Ok(_) => Outcome::Done("Ubuntu is ready.".into()),
+        Err(Error::Cancelled) => Outcome::Cancelled,
+        Err(e) => failed(&e),
     }
 }
 
@@ -228,11 +363,11 @@ pub fn describe(stage: &BuildStage) -> (&'static str, String, Option<f32>) {
     match stage {
         BuildStage::Download(done, total) => {
             let fraction = total.filter(|t| *t > 0).map(|t| *done as f32 / t as f32);
-            (
-                "Downloading Ubuntu",
-                format!("{} MB", done / 1_000_000),
-                fraction,
-            )
+            let detail = match total.filter(|t| *t > 0) {
+                Some(t) => format!("{} / {} MB", done / 1_000_000, t / 1_000_000),
+                None => format!("{} MB", done / 1_000_000),
+            };
+            ("Downloading Ubuntu", detail, fraction)
         }
         BuildStage::Install { last_line, .. } => ("Installing the system", last_line.clone(), None),
         BuildStage::Settle => ("Starting it once to measure it", String::new(), None),
@@ -312,12 +447,101 @@ mod tests {
 
     #[test]
     fn stages_read_plainly() {
-        assert_eq!(
-            describe(&BuildStage::Download(420_000_000, Some(845_000_000))).0,
-            "Downloading Ubuntu"
-        );
+        let (stage, detail, frac) = describe(&BuildStage::Download(420_000_000, Some(845_000_000)));
+        assert_eq!(stage, "Downloading Ubuntu");
+        assert_eq!(detail, "420 / 845 MB");
+        assert!(frac.unwrap() > 0.49 && frac.unwrap() < 0.50);
         assert_eq!(elapsed_text(45), "45 s");
         assert_eq!(elapsed_text(75), "1 min 15 s");
+    }
+
+    #[test]
+    fn cancel_and_wait_joins_the_thread_and_leaves_no_partial_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial_disk = dir.path().join("disk.partial.qcow2");
+        let work_dir = dir.path().to_path_buf();
+        let disk_path = partial_disk.clone();
+        let (created_tx, created_rx) = channel();
+
+        let mut job = Job::run(
+            JobKind::Image("ubuntu".into()),
+            egui::Context::default(),
+            move |_, cancel| {
+                let mut guard = petribox_core::images::PartialImage::new(&work_dir);
+                std::fs::write(&disk_path, b"partial").unwrap();
+                guard.track(&disk_path);
+                let _ = created_tx.send(());
+                while !cancel.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Drop guard cleans up disk.partial.qcow2 before the thread exits.
+                Outcome::Cancelled
+            },
+        );
+        created_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(partial_disk.exists());
+        assert!(job.cancel_and_wait(Duration::from_secs(5)));
+        assert_eq!(job.outcome, Some(Outcome::Cancelled));
+        assert!(
+            !partial_disk.exists(),
+            "cancel_and_wait must wait until disk.partial.qcow2 is removed"
+        );
+    }
+
+    #[test]
+    fn clean_setup_leftovers_removes_orphaned_partials_under_lock() {
+        use petribox_core::images::{ImageManifest, PartialImage};
+        use petribox_core::spec::GuestOs;
+        use petribox_core::supervisor::lock_sandbox;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().display().to_string();
+        let paths = DataPaths::resolve(&|k| (k == "PETRIBOX_HOME").then(|| home.clone())).unwrap();
+        let img = paths.image_dir(GuestOs::Ubuntu);
+        let download = img.join("download");
+        std::fs::create_dir_all(&download).unwrap();
+        std::fs::write(download.join("cloud.img"), b"cached").unwrap();
+        std::fs::write(img.join("disk.partial.qcow2"), b"partial").unwrap();
+        std::fs::write(img.join("seed.img"), b"seed").unwrap();
+        std::fs::write(img.join("vmlinuz"), b"kernel").unwrap();
+
+        // While a build holds the lock, nothing is touched.
+        let lock = lock_sandbox(&img, "active build").unwrap();
+        clean_setup_leftovers(&paths);
+        assert!(img.join("disk.partial.qcow2").exists());
+        drop(lock);
+
+        // Once unlocked, uncommitted leftovers are deleted while cached downloads remain.
+        clean_setup_leftovers(&paths);
+        assert!(!img.join("disk.partial.qcow2").exists());
+        assert!(!img.join("seed.img").exists());
+        assert!(!img.join("vmlinuz").exists());
+        assert!(download.join("cloud.img").exists());
+
+        // For a committed image, kernel/initrd and disk stay intact while stray partials go.
+        std::fs::write(paths.golden_disk(GuestOs::Ubuntu), b"golden").unwrap();
+        std::fs::write(img.join("vmlinuz"), b"kernel").unwrap();
+        std::fs::write(img.join("disk.partial.qcow2"), b"stray").unwrap();
+        PartialImage::new(&img)
+            .commit(&ImageManifest {
+                os: GuestOs::Ubuntu,
+                release: "26.04".into(),
+                source_url: "https://example.com".into(),
+                source_sha256: "0".repeat(64),
+                built_utc: "2026-12-11T00:00:00Z".into(),
+                firmware: "uefi".into(),
+                disk_bytes: 6,
+                idle_used_kb: 500_000,
+                kernel: Some("vmlinuz".into()),
+                initrd: Some("initrd.img".into()),
+                root: Some("LABEL=cloudimg-rootfs".into()),
+                agent: Some(1),
+            })
+            .unwrap();
+        clean_setup_leftovers(&paths);
+        assert!(!img.join("disk.partial.qcow2").exists());
+        assert!(paths.golden_disk(GuestOs::Ubuntu).exists());
+        assert!(img.join("vmlinuz").exists());
     }
 
     /// What "Download and set up" does in the app, on the real data folder:

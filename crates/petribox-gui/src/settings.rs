@@ -28,6 +28,10 @@ pub struct RunChoice {
     pub cpus: Option<u32>,
     /// For example "4G".
     pub memory: Option<String>,
+    /// For example "1920x1080".
+    pub display: Option<String>,
+    /// Custom CPU brand string, up to 47 ASCII chars.
+    pub cpu_name: Option<String>,
     /// internet, none or host.
     pub network: Option<String>,
 }
@@ -130,6 +134,8 @@ mod tests {
             RunChoice {
                 cpus: Some(4),
                 memory: Some("4G".into()),
+                display: Some("1280x720".into()),
+                cpu_name: Some("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz".into()),
                 network: Some("none".into()),
             },
         );

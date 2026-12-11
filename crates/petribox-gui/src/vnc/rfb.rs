@@ -37,6 +37,7 @@ pub struct Client<S> {
     stream: BufReader<S>,
     pub width: u16,
     pub height: u16,
+    #[cfg(test)]
     pub name: String,
     /// The server takes QEMU's extended key events, with scan codes.
     ext_keys: bool,
@@ -78,7 +79,7 @@ impl<S: Read + Write> Client<S> {
         check_size(width, height)?;
         let mut server_format = [0u8; 16];
         stream.read_exact(&mut server_format)?;
-        let name = read_text(&mut stream)?;
+        let _name = read_text(&mut stream)?;
         let mut set_format = vec![0, 0, 0, 0];
         set_format.extend_from_slice(&PIXEL_FORMAT);
         stream.get_mut().write_all(&set_format)?;
@@ -86,7 +87,8 @@ impl<S: Read + Write> Client<S> {
             stream,
             width,
             height,
-            name,
+            #[cfg(test)]
+            name: _name,
             ext_keys: false,
         })
     }
@@ -100,6 +102,7 @@ impl<S: Read + Write> Client<S> {
         self.send(&m)
     }
 
+    #[cfg(test)]
     pub fn request_update(&mut self, incremental: bool) -> Result<()> {
         self.send(&update_request(incremental, self.width, self.height))
     }
@@ -109,6 +112,7 @@ impl<S: Read + Write> Client<S> {
         self.ext_keys
     }
 
+    #[cfg(test)]
     pub fn read_message(&mut self, fb: &mut Framebuffer) -> Result<Update> {
         self.read_message_with(fb, &mut || Ok(()))
     }
@@ -194,10 +198,12 @@ impl<S: Read + Write> Client<S> {
         })
     }
 
+    #[cfg(test)]
     pub fn key(&mut self, down: bool, keysym: u32, scancode: u32) -> Result<()> {
         self.send(&key_event(self.ext_keys, down, keysym, scancode))
     }
 
+    #[cfg(test)]
     pub fn pointer(&mut self, buttons: u8, x: u16, y: u16) -> Result<()> {
         self.send(&pointer_event(buttons, x, y))
     }

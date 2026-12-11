@@ -8,13 +8,14 @@ use crate::sandbox::{Out, Phase, Role, Sandbox};
 use crate::session::{self, News, Reading};
 use crate::settings::Settings;
 use crate::setup::{Job, JobKind, Outcome, Progress};
-use crate::systems::{CardState, catalog, issue_url};
-use crate::theme;
-use eframe::egui;
+use crate::systems::{CardState, catalog, issue_url, title_of};
+use crate::theme::{self, Palette};
+use eframe::egui::{self, Margin, RichText, Stroke, TextureHandle, TextureOptions};
 use petribox_core::control::{Status, running};
-use petribox_core::images::list_images;
-use petribox_core::paths::DataPaths;
+use petribox_core::images::{KeptSandbox, list_images, list_kept_sandboxes};
+use petribox_core::paths::{DataPaths, scrub};
 use petribox_core::spec::NetworkMode;
+use petribox_core::supervisor::DISPLAY_FILE;
 use petribox_engine_qemu::host_check::{self, HostCheck};
 use petribox_engine_qemu::locate::Whpx;
 use std::path::PathBuf;
@@ -25,6 +26,12 @@ use std::time::{Duration, Instant};
 const RUNNING_EVERY: Duration = Duration::from_secs(2);
 /// How long one sandbox may take to answer its status.
 const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long closing the window waits for an active setup job to clean up.
+const STOP_SETUP_WAIT: Duration = Duration::from_secs(10);
+/// Crisp 64x64 brand icon for the header bar.
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/brand/petribox-64.png");
+
+type RunningSnap = (Vec<Status>, Vec<KeptSandbox>);
 
 pub struct App {
     mode: Mode,
@@ -34,16 +41,21 @@ pub struct App {
     /// Why the app cannot work at all, shown instead of everything else.
     problem: Option<String>,
     picker: Picker,
+    logo: Option<TextureHandle>,
     job: Option<Job>,
+    /// Set while the user asked to close the app during an active setup job.
+    stopping_setup: Option<Instant>,
     host_check: Option<Receiver<HostCheck>>,
-    running_check: Option<Receiver<Vec<Status>>>,
+    running_check: Option<Receiver<RunningSnap>>,
     running_read: Option<Instant>,
+    stopping: Option<Receiver<Result<(), String>>>,
     /// The hypervisor feature was turned on while the app was open.
     whp_turned_on: bool,
     /// Started as `run` or `view`: the sandbox this window shows.
     window: Option<Window>,
     /// The update check started (after the first frame, never before).
     update_asked: bool,
+    update_manual: bool,
     update: Option<Receiver<Option<crate::update::Release>>>,
 }
 
@@ -67,6 +79,7 @@ impl App {
         let settings = Settings::load(&settings_path);
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, settings.theme);
+        let logo = load_logo(&cc.egui_ctx);
         let (mut mode, mut problem) = match mode {
             Ok(mode) => (mode, None),
             Err(message) => (Mode::Picker, Some(message)),
@@ -89,7 +102,11 @@ impl App {
             .as_ref()
             .and_then(|p| list_images(p).ok())
             .unwrap_or_default();
-        let picker = Picker::new(catalog(&images), settings.last_system.as_deref());
+        let mut picker = Picker::new(catalog(&images), settings.last_system.as_deref());
+        if let Some(p) = &paths {
+            picker.data_folder = scrub(&p.root.display().to_string());
+            picker.kept = list_kept_sandboxes(p).unwrap_or_default();
+        }
         let mut app = App {
             mode,
             paths,
@@ -97,13 +114,17 @@ impl App {
             settings_path,
             problem,
             picker,
+            logo,
             job: None,
+            stopping_setup: None,
             host_check: None,
             running_check: None,
             running_read: None,
+            stopping: None,
             whp_turned_on: false,
             window: None,
             update_asked: false,
+            update_manual: false,
             update: None,
         };
         let ctx = &cc.egui_ctx;
@@ -116,7 +137,13 @@ impl App {
                         .net
                         .unwrap_or(NetworkMode::Internet)
                 };
-                let sandbox = Sandbox::new(&args.target, Role::Owner { keep: false }, network);
+                let sandbox = Sandbox::new(
+                    &args.target,
+                    Role::Owner {
+                        keep: args.keep.is_some(),
+                    },
+                    network,
+                );
                 let starting = session::start(args, paths, ctx.clone());
                 app.window = Some(Window::new(sandbox, starting));
             }
@@ -126,9 +153,35 @@ impl App {
                 let found = session::find(id, paths, ctx.clone());
                 app.window = Some(Window::new(sandbox, found));
             }
-            _ => app.check_host(ctx),
+            _ => {
+                if let Some(paths) = app.paths.clone() {
+                    let _ = std::thread::Builder::new()
+                        .name("petribox-clean".into())
+                        .spawn(move || crate::setup::clean_setup_leftovers(&paths));
+                }
+                app.check_host(ctx);
+            }
         }
         app
+    }
+
+    fn save_settings(&self) {
+        if let Some(paths) = &self.paths {
+            let _ = paths.create_root();
+        }
+        let _ = self.settings.save(&self.settings_path);
+    }
+
+    fn refresh_cards(&mut self) {
+        let images = self
+            .paths
+            .as_ref()
+            .and_then(|p| list_images(p).ok())
+            .unwrap_or_default();
+        self.picker.cards = catalog(&images);
+        if let Some(paths) = &self.paths {
+            self.picker.kept = list_kept_sandboxes(paths).unwrap_or_default();
+        }
     }
 
     /// Looks at QEMU and the hypervisor on a thread of its own: starting
@@ -176,11 +229,21 @@ impl App {
         };
     }
 
-    /// Reads the running sandboxes every few seconds, on a thread.
+    /// Reads the running and saved sandboxes every few seconds, on a thread.
     fn poll_running(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.stopping
+            && let Ok(res) = rx.try_recv()
+        {
+            self.stopping = None;
+            self.running_read = None;
+            if let Err(why) = res {
+                self.picker.notice = Some(format!("Could not stop sandbox: {why}"));
+            }
+        }
         if let Some(rx) = &self.running_check {
-            if let Ok(list) = rx.try_recv() {
+            if let Ok((list, kept)) = rx.try_recv() {
                 self.picker.running = list;
+                self.picker.kept = kept;
                 self.running_check = None;
             }
             return;
@@ -200,7 +263,9 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("petribox-list".into())
             .spawn(move || {
-                let _ = tx.send(running(&paths, STATUS_TIMEOUT).unwrap_or_default());
+                let list = running(&paths, STATUS_TIMEOUT).unwrap_or_default();
+                let kept = list_kept_sandboxes(&paths).unwrap_or_default();
+                let _ = tx.send((list, kept));
                 repaint.request_repaint();
             });
         if spawned.is_ok() {
@@ -214,8 +279,8 @@ impl App {
             return;
         };
         let finished = job.poll();
-        if let JobKind::Image(key) = &job.kind {
-            if let Some(card) = self.picker.cards.iter_mut().find(|c| c.key == key.as_str()) {
+        if let Some(key) = job.kind.image_key() {
+            if let Some(card) = self.picker.cards.iter_mut().find(|c| c.key == key) {
                 card.state = CardState::SettingUp(job.progress.clone());
             }
         } else {
@@ -226,11 +291,16 @@ impl App {
             ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
-        let job = self.job.take().expect("checked above");
+        if !job.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        let mut job = self.job.take().expect("checked above");
+        job.join_finished();
         self.picker.busy = false;
         let outcome = job.outcome.unwrap_or(Outcome::Cancelled);
         match job.kind {
-            JobKind::Image(key) => {
+            JobKind::Image(key) | JobKind::RebuildImage(key) => {
                 let images = self
                     .paths
                     .as_ref()
@@ -249,13 +319,19 @@ impl App {
                     };
                 }
             }
+            JobKind::RemoveImage(_) | JobKind::ResetSandbox(_) => {
+                self.refresh_cards();
+                self.picker.notice = match outcome {
+                    Outcome::Done(text) | Outcome::Failed(text) => Some(text),
+                    Outcome::Cancelled => None,
+                };
+            }
             kind @ (JobKind::Qemu | JobKind::Whp) => {
                 if kind == JobKind::Whp && matches!(outcome, Outcome::Done(_)) {
                     self.whp_turned_on = true;
                 }
                 self.picker.notice = match outcome {
-                    Outcome::Done(text) => Some(text),
-                    Outcome::Failed(text) => Some(text),
+                    Outcome::Done(text) | Outcome::Failed(text) => Some(text),
                     Outcome::Cancelled => None,
                 };
                 self.check_host(ctx);
@@ -263,22 +339,27 @@ impl App {
         }
     }
 
-    /// The last lines of the build's log, for a failed card.
-    fn build_log_tail(&self, key: &str) -> Vec<String> {
+    fn read_build_log(&self, key: &str) -> String {
         let Some(paths) = &self.paths else {
-            return Vec::new();
+            return String::new();
         };
         let Ok(os) = key.parse::<petribox_core::spec::GuestOs>() else {
-            return Vec::new();
+            return String::new();
         };
         let log = paths
             .image_dir(os)
             .join(petribox_engine_qemu::image_ubuntu::LOG_FILE);
         let text = std::fs::read_to_string(log).unwrap_or_default();
+        scrub(&text)
+    }
+
+    /// The last lines of the build's log, for a failed card.
+    fn build_log_tail(&self, key: &str) -> Vec<String> {
+        let text = self.read_build_log(key);
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         lines[lines.len().saturating_sub(5)..]
             .iter()
-            .map(|line| petribox_core::paths::scrub(line))
+            .map(|line| (*line).to_string())
             .collect()
     }
 
@@ -297,14 +378,19 @@ impl App {
                 && let Ok(found) = rx.try_recv()
             {
                 self.update = None;
+                let manual = std::mem::take(&mut self.update_manual);
+                if found.is_none() && manual {
+                    self.picker.notice = Some(format!(
+                        "Petribox v{} is up to date.",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                }
                 self.picker.update = found;
             }
             return;
         }
         self.update_asked = true;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let now = unix_now();
         if crate::update::should_check(&self.settings, now) {
             self.settings.last_update_check = Some(now);
             self.update = Some(crate::update::start(ctx.clone()));
@@ -320,8 +406,8 @@ impl App {
                 if self.job.is_some() {
                     return;
                 }
-                if let JobKind::Image(key) = &kind
-                    && let Some(card) = self.picker.cards.iter_mut().find(|c| c.key == key.as_str())
+                if let Some(key) = kind.image_key()
+                    && let Some(card) = self.picker.cards.iter_mut().find(|c| c.key == key)
                 {
                     card.state = CardState::SettingUp(Progress::new("Starting"));
                 }
@@ -336,21 +422,76 @@ impl App {
             Action::Start(key) => {
                 let line = session::run_command(&key, self.settings.per_system.get(&key));
                 self.settings.last_system = Some(key);
+                self.save_settings();
                 // Each sandbox gets a window and a process of its own; the
                 // picker stays open.
                 self.picker.notice = session::open_window(&line)
                     .err()
                     .map(|e| format!("The sandbox window could not open: {e}"));
             }
+            Action::StartKept { os, name } => {
+                let line = session::run_kept_command(&os, &name, self.settings.per_system.get(&os));
+                self.settings.last_system = Some(os);
+                self.save_settings();
+                self.picker.notice = session::open_window(&line)
+                    .err()
+                    .map(|e| format!("The sandbox window could not open: {e}"));
+            }
+            Action::OpenConfig => {
+                if let Some(path) = open_config_dialog() {
+                    let line = session::config_command(&path);
+                    self.picker.notice = session::open_window(&line)
+                        .err()
+                        .map(|e| format!("The sandbox window could not open: {e}"));
+                }
+            }
             Action::OpenWindow(id) => {
                 self.picker.notice = session::open_window(&session::view_command(&id))
                     .err()
                     .map(|e| format!("The sandbox window could not open: {e}"));
             }
+            Action::StopSandbox { id, force } => {
+                if let Some(paths) = &self.paths
+                    && let Ok(run_dir) = session::run_dir_of(paths, &id)
+                {
+                    self.stopping = Some(session::stop_sandbox(run_dir, force, ctx.clone()));
+                }
+            }
+            Action::ViewBuildLog(key) => {
+                let log = self.read_build_log(&key);
+                self.picker.build_log = Some((title_of(&key), log));
+            }
             Action::OpenIssue(issue) => self.open_page(&issue_url(issue)),
             Action::OpenRelease(url) => self.open_page(&url),
+            Action::ApplyTheme(theme) => {
+                self.settings.theme = theme;
+                theme::apply(ctx, theme);
+                self.save_settings();
+            }
+            Action::SaveSettings => self.save_settings(),
+            Action::CheckUpdateNow => {
+                self.settings.last_update_check = Some(unix_now());
+                self.save_settings();
+                self.update_manual = true;
+                self.update = Some(crate::update::start(ctx.clone()));
+            }
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn load_logo(ctx: &egui::Context) -> Option<TextureHandle> {
+    let icon = eframe::icon_data::from_png_bytes(LOGO_PNG).ok()?;
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    Some(ctx.load_texture("petribox logo", image, TextureOptions::LINEAR))
 }
 
 /// One line about a QEMU or hypervisor job, for the notice under the cards.
@@ -387,10 +528,13 @@ impl Window {
                 Some(dir) => session::stop_then_close(dir.clone(), force, ctx),
                 None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             },
-            Some(Out::Screenshot) => self.screenshot(),
+            Some(Out::Screenshot) => self.screenshot(&ctx),
             Some(Out::PickCopy { folder }) => {
                 let paths = pick_to_copy(folder);
                 self.sandbox.copy_in(paths, &ctx);
+            }
+            Some(Out::Fullscreen(on)) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
             }
             None => {}
         }
@@ -399,13 +543,24 @@ impl Window {
     fn poll(&mut self, ctx: &egui::Context, paths: &DataPaths) {
         while let Some(news) = self.starting.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match news {
-                News::Id(id) => self.sandbox.id = Some(id),
+                News::Id(id) => {
+                    let run_dir = paths.run().join(&id);
+                    self.sandbox.id = Some(id);
+                    // Connect to the VNC socket right away on a worker thread
+                    // so the user can watch the guest boot without delay.
+                    if self.sandbox.display.is_none() {
+                        let sock = run_dir.join(DISPLAY_FILE);
+                        self.sandbox.display = Some(Display::connect(&sock, ctx.clone()));
+                    }
+                    self.run_dir = Some(run_dir);
+                }
                 News::Running(status) => {
                     self.starting = None;
                     self.running(status, ctx, paths);
                 }
                 News::Failed(why) => {
                     self.starting = None;
+                    self.sandbox.display = None;
                     self.sandbox.phase = Phase::Failed(why);
                 }
             }
@@ -431,10 +586,7 @@ impl Window {
         if let Some(result) = self.shot.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.shot = None;
             self.sandbox.notice(match result {
-                Ok(path) => format!(
-                    "Saved {}",
-                    petribox_core::paths::scrub(&path.display().to_string())
-                ),
+                Ok(path) => format!("Saved {}", scrub(&path.display().to_string())),
                 Err(why) => format!("The screenshot failed: {why}"),
             });
         }
@@ -451,15 +603,18 @@ impl Window {
         self.sandbox.id = Some(status.id.clone());
         self.sandbox.network = status.network;
         self.sandbox.phase = Phase::Running;
-        match &status.display {
-            Some(socket) => match Display::connect(socket, ctx.clone()) {
-                Ok(display) => self.sandbox.display = Some(display),
-                Err(e) => {
-                    self.sandbox.phase =
-                        Phase::Failed(format!("The screen could not be opened: {e}"))
+        if self
+            .sandbox
+            .display
+            .as_ref()
+            .is_none_or(|d| d.ended().is_some())
+        {
+            match &status.display {
+                Some(socket) => {
+                    self.sandbox.display = Some(Display::connect(socket, ctx.clone()));
                 }
-            },
-            None => self.sandbox.phase = Phase::Failed("This sandbox has no screen.".into()),
+                None => self.sandbox.phase = Phase::Failed("This sandbox has no screen.".into()),
+            }
         }
         // Only a sandbox with the guest agent can take files. One that is
         // still starting gets Copy in with its first guest numbers.
@@ -470,16 +625,13 @@ impl Window {
         self.run_dir = Some(run_dir);
     }
 
-    fn screenshot(&mut self) {
+    fn screenshot(&mut self, ctx: &egui::Context) {
         let (Some(dir), None) = (&self.run_dir, &self.shot) else {
             return;
         };
-        let name = format!(
-            "{} screenshot.png",
-            crate::systems::title_of(&self.sandbox.system)
-        );
+        let name = format!("{} screenshot.png", title_of(&self.sandbox.system));
         if let Some(path) = save_dialog(&name) {
-            self.shot = Some(session::screenshot(dir.clone(), path));
+            self.shot = Some(session::screenshot(dir.clone(), path, ctx.clone()));
         }
     }
 }
@@ -506,6 +658,20 @@ fn save_dialog(_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// A `.toml` sandbox config file to start.
+#[cfg(windows)]
+fn open_config_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Open sandbox config")
+        .add_filter("Sandbox config", &["toml"])
+        .pick_file()
+}
+
+#[cfg(not(windows))]
+fn open_config_dialog() -> Option<PathBuf> {
+    None
+}
+
 /// Files, or one folder, to copy in, asked with Windows' own open dialog.
 #[cfg(windows)]
 fn pick_to_copy(folder: bool) -> Vec<PathBuf> {
@@ -529,10 +695,67 @@ impl eframe::App for App {
             window.ui(ui, paths);
             return;
         }
+        let p = Palette::of(ui);
         egui::Panel::top("toolbar")
-            .exact_size(theme::TOOLBAR_HEIGHT)
+            .exact_size(theme::HEADER_HEIGHT)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .inner_margin(Margin::symmetric(20, 6)),
+            )
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| ui.strong("Petribox"));
+                ui.horizontal_centered(|ui| {
+                    if let Some(logo) = &self.logo {
+                        ui.add(
+                            egui::Image::new((logo.id(), egui::vec2(24.0, 24.0)))
+                                .corner_radius(egui::CornerRadius::same(5)),
+                        );
+                    }
+                    ui.label(RichText::new("Petribox").size(16.0).strong());
+                    theme::pill(
+                        ui,
+                        concat!("v", env!("CARGO_PKG_VERSION")),
+                        p.text_muted,
+                        p.pill_bg,
+                        None,
+                    );
+                    match &self.picker.host {
+                        Host::Ready => {
+                            theme::pill(ui, "Ready", p.accent, p.accent_bg, Some(p.accent));
+                        }
+                        Host::Checking => {
+                            theme::pill(
+                                ui,
+                                "Checking PC...",
+                                p.text_muted,
+                                p.pill_bg,
+                                Some(p.amber),
+                            );
+                        }
+                        Host::NoQemu
+                        | Host::HypervisorOff
+                        | Host::RestartNeeded
+                        | Host::Problem(_) => {
+                            theme::pill(ui, "Setup needed", p.amber, p.amber_bg, Some(p.amber));
+                        }
+                    }
+                    let running_count = self.picker.running.len();
+                    if running_count > 0 {
+                        theme::pill(
+                            ui,
+                            &format!("{running_count} running"),
+                            p.accent,
+                            p.accent_bg,
+                            Some(p.accent),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Settings").clicked() {
+                            self.picker.show_settings = true;
+                        }
+                    });
+                });
             });
         // The first frame is drawn before anything goes to the network.
         if ctx.cumulative_frame_nr() > 0 {
@@ -541,8 +764,21 @@ impl eframe::App for App {
         if let Some(problem) = &self.problem {
             egui::Frame::central_panel(ui.style()).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                ui.colored_label(ui.visuals().error_fg_color, problem);
+                ui.colored_label(p.danger, problem);
             });
+            return;
+        }
+        if self.stopping_setup.is_some() {
+            self.handle_close_during_setup(ui, &ctx, p);
+            return;
+        }
+        if ui.input(|i| i.viewport().close_requested()) && self.job.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if let Some(job) = &self.job {
+                job.cancel();
+            }
+            self.stopping_setup = Some(Instant::now());
+            self.handle_close_during_setup(ui, &ctx, p);
             return;
         }
         self.poll_host_check();
@@ -550,11 +786,9 @@ impl eframe::App for App {
         if matches!(self.mode, Mode::Picker) {
             self.poll_running(&ctx);
         }
-        let action = egui::Frame::central_panel(ui.style())
-            .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                self.picker.ui(ui)
-            })
+        let action = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(p.canvas))
+            .show(ui, |ui| self.picker.ui(ui, &mut self.settings))
             .inner;
         if let Some(action) = action {
             self.act(action, &ctx);
@@ -566,12 +800,49 @@ impl eframe::App for App {
             // A sandbox window changes no settings.
             return;
         }
-        if let Some(job) = &self.job {
-            job.cancel();
+        if let Some(mut job) = self.job.take() {
+            job.cancel_and_wait(STOP_SETUP_WAIT);
         }
         self.settings.last_system = Some(self.picker.selected_key().to_string());
         // A settings file that cannot be written loses this run's choices only.
-        let _ = self.settings.save(&self.settings_path);
+        self.save_settings();
+    }
+}
+
+impl App {
+    fn handle_close_during_setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: Palette) {
+        let Some(since) = self.stopping_setup else {
+            return;
+        };
+        let done = self.job.as_mut().is_none_or(|job| {
+            job.poll();
+            job.is_finished()
+        });
+        if done || since.elapsed() >= STOP_SETUP_WAIT {
+            if let Some(mut job) = self.job.take() {
+                job.join_finished();
+            }
+            self.stopping_setup = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(p.canvas))
+            .show(ui, |ui| {
+                let _ = self.picker.ui(ui, &mut self.settings);
+            });
+        egui::Modal::new(egui::Id::unique("stopping setup")).show(ctx, |ui| {
+            ui.set_max_width(360.0);
+            ui.label(RichText::new("Stopping setup...").strong().size(15.5));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Cleaning up temporary files so nothing is left behind before closing.",
+                )
+                .color(p.text_muted),
+            );
+        });
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
 

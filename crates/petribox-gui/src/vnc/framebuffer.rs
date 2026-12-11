@@ -44,6 +44,7 @@ impl Framebuffer {
 
     /// Copies a row-by-row block of BGRX pixels (as the server sends them)
     /// into `rect`, as RGBA.
+    #[cfg(test)]
     pub fn put_bgrx(&mut self, rect: Rect, bgrx: &[u8]) -> Result<()> {
         self.check(rect)?;
         let row_bytes = usize::from(rect.w) * 4;
@@ -111,6 +112,7 @@ impl Framebuffer {
     }
 
     /// The part changed since the last `take_dirty`.
+    #[cfg(test)]
     pub fn dirty(&self) -> Option<Rect> {
         self.dirty
     }

@@ -4,9 +4,9 @@
 use crate::copy::{self, Copier, CopyJob, CopyState, NEEDS_REBUILD};
 use crate::display::{self, Display};
 use crate::screen::{self, Keyboard, combo};
-use crate::theme;
+use crate::theme::{self, Palette};
 use crate::toolbar::{Bar, Tool};
-use eframe::egui::{self, Align2, Color32, RichText, Sense};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use petribox_core::spec::NetworkMode;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -53,6 +53,8 @@ pub enum Out {
     PickCopy {
         folder: bool,
     },
+    /// Toggle OS window fullscreen.
+    Fullscreen(bool),
 }
 
 pub struct Sandbox {
@@ -65,6 +67,7 @@ pub struct Sandbox {
     pub display: Option<Display>,
     keyboard: Keyboard,
     actual_size: bool,
+    fullscreen: bool,
     asking: Option<Ask>,
     /// The window is closing; let the close through.
     closing: bool,
@@ -98,6 +101,7 @@ impl Sandbox {
             display: None,
             keyboard: Keyboard::default(),
             actual_size: false,
+            fullscreen: false,
             asking: None,
             closing: false,
             notice: None,
@@ -169,6 +173,7 @@ impl Sandbox {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<Out> {
+        let p = Palette::of(ui);
         let mut out = None;
         let ctx = ui.ctx().clone();
         let dropped: Vec<PathBuf> = ui.input(|i| {
@@ -183,18 +188,30 @@ impl Sandbox {
         if ui.input(|i| i.viewport().close_requested()) && !self.closing {
             out = self.close_requested(ui.ctx());
         }
-        let screen_up = self.display.as_mut().is_some_and(|d| {
+        let resolution = self.display.as_mut().and_then(|d| {
             d.update(ui.ctx());
-            d.texture().is_some()
+            d.texture().map(|t| {
+                let [w, h] = t.resolution();
+                (w as u16, h as u16)
+            })
         });
+        let screen_up = resolution.is_some();
         egui::Panel::top("sandbox toolbar")
             .exact_size(theme::TOOLBAR_HEIGHT)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .inner_margin(Margin::symmetric(10, 4)),
+            )
             .show(ui, |ui| {
                 let bar = Bar {
                     usage: self.usage,
                     network: self.network,
                     actual_size: &mut self.actual_size,
+                    fullscreen: self.fullscreen,
                     screen: screen_up,
+                    resolution,
                     can_copy: self.copier.is_some() && self.phase == Phase::Running,
                     copy: self.copy.as_ref().map(|job| &job.state),
                 };
@@ -211,19 +228,23 @@ impl Sandbox {
                             d.keys(&combo(&keys));
                         }
                     }
+                    Some(Tool::ToggleFullscreen) => {
+                        self.fullscreen = !self.fullscreen;
+                        out = Some(Out::Fullscreen(self.fullscreen));
+                    }
                     None => {}
                 }
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(0x09, 0x0b, 0x0f)))
             .show(ui, |ui| {
                 self.screen(ui);
-                self.overlay(ui);
-                self.show_notice(ui);
-                self.drop_overlay(ui);
-                self.skipped_list(ui);
+                self.overlay(ui, p);
+                self.show_notice(ui, p);
+                self.drop_overlay(ui, p);
+                self.skipped_list(ui, p);
             });
-        if let Some(answer) = self.question(ui.ctx()) {
+        if let Some(answer) = self.question(ui.ctx(), p) {
             out = Some(answer);
         }
         // The sandbox ended (Ctrl+C in petri, `petri stop`): the window goes
@@ -264,38 +285,54 @@ impl Sandbox {
         now
     }
 
-    fn question(&mut self, ctx: &egui::Context) -> Option<Out> {
+    fn question(&mut self, ctx: &egui::Context, p: Palette) -> Option<Out> {
         let ask = self.asking?;
         let mut answer = None;
-        let mut cancel = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Modal::new(egui::Id::unique("close question")).show(ctx, |ui| {
-            ui.set_max_width(380.0);
+            ui.set_max_width(400.0);
             match ask {
                 Ask::DeleteEverything => {
                     ui.label(
-                        RichText::new("Close and delete everything in this sandbox?").strong(),
+                        RichText::new("Close and delete everything in this sandbox?")
+                            .strong()
+                            .size(15.0),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Its temporary disk will be discarded immediately.")
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Delete").clicked() {
+                        if ui.add(theme::danger_button("Delete", p)).clicked() {
                             answer = Some(Out::StopAndClose { force: true });
                         }
-                        cancel = ui.button("Cancel").clicked();
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
                     });
                 }
                 Ask::WindowOrSandbox => {
                     ui.label(
-                        RichText::new("Close the window only, or close the sandbox too?").strong(),
+                        RichText::new("Close the window only, or close the sandbox too?")
+                            .strong()
+                            .size(15.0),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         if ui.button("Close the window").clicked() {
                             answer = Some(Out::Close);
                         }
-                        if ui.button("Close the sandbox").clicked() {
+                        if ui
+                            .add(theme::danger_button("Close the sandbox", p))
+                            .clicked()
+                        {
                             answer = Some(Out::StopAndClose { force: false });
                         }
-                        cancel = ui.button("Cancel").clicked();
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
                     });
                 }
             }
@@ -308,19 +345,47 @@ impl Sandbox {
 
     /// The guest's screen, and the keys and pointer that go to it.
     fn screen(&mut self, ui: &mut egui::Ui) {
-        let Some(display) = &mut self.display else {
-            return;
-        };
-        let (Some(texture), Some(size)) = (display.texture().map(|t| t.id()), display.size())
+        let Some((texture, size)) = self
+            .display
+            .as_ref()
+            .and_then(|d| Some((d.texture()?.id(), d.size()?)))
         else {
             return;
         };
-        let space = ui.available_rect_before_wrap();
         let ppp = ui.ctx().pixels_per_point();
-        let view = screen::fit(space, size, ppp, self.actual_size);
-        let id = ui.scope_id().with("guest screen");
-        let response = ui.interact(space, id, Sense::click_and_drag());
-        ui.painter_at(space).image(
+        let actual = self.actual_size;
+        let guest_points = egui::vec2(f32::from(size.0) / ppp, f32::from(size.1) / ppp);
+        let available = ui.available_size();
+        if actual && (guest_points.x > available.x || guest_points.y > available.y) {
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(guest_points, Sense::click_and_drag());
+                    self.paint_and_handle_screen(ui, texture, size, rect, rect, response);
+                });
+        } else {
+            let space = ui.available_rect_before_wrap();
+            let view = screen::fit(space, size, ppp, actual);
+            let id = ui.scope_id().with("guest screen");
+            let response = ui.interact(space, id, Sense::click_and_drag());
+            self.paint_and_handle_screen(ui, texture, size, space, view, response);
+        }
+    }
+
+    fn paint_and_handle_screen(
+        &mut self,
+        ui: &mut egui::Ui,
+        texture: egui::TextureId,
+        size: (u16, u16),
+        clip: egui::Rect,
+        view: egui::Rect,
+        response: egui::Response,
+    ) {
+        let Some(display) = &mut self.display else {
+            return;
+        };
+        ui.painter_at(clip).image(
             texture,
             view,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
@@ -334,7 +399,7 @@ impl Sandbox {
             // Tab, the arrows and Escape belong to the guest.
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
-                    id,
+                    response.id,
                     egui::EventFilter {
                         tab: true,
                         horizontal_arrows: true,
@@ -378,7 +443,7 @@ impl Sandbox {
         }
     }
 
-    fn show_notice(&mut self, ui: &mut egui::Ui) {
+    fn show_notice(&mut self, ui: &mut egui::Ui, p: Palette) {
         const SHOWN: Duration = Duration::from_secs(5);
         let Some((text, since)) = &self.notice else {
             return;
@@ -390,22 +455,41 @@ impl Sandbox {
         }
         ui.ctx().request_repaint_after(left);
         egui::Area::new(egui::Id::unique("sandbox notice"))
-            .fixed_pos(ui.max_rect().center_bottom() - egui::vec2(0.0, 16.0))
+            .fixed_pos(ui.max_rect().center_bottom() - egui::vec2(0.0, 18.0))
             .pivot(Align2::CENTER_BOTTOM)
             .interactable(false)
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text.as_str()));
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| ui.label(text.as_str()));
             });
     }
 
     /// While files are dragged over the window.
-    fn drop_overlay(&self, ui: &mut egui::Ui) {
+    fn drop_overlay(&self, ui: &mut egui::Ui, p: Palette) {
         if !ui.input(|i| !i.raw.hovered_files.is_empty()) {
             return;
         }
         let rect = ui.max_rect();
         ui.painter()
-            .rect_filled(rect, 0.0, Color32::from_black_alpha(160));
+            .rect_filled(rect, 0.0, Color32::from_black_alpha(175));
+        let inset = rect.shrink(20.0);
+        if inset.is_positive() {
+            let border = if self.copier.is_some() {
+                theme::ACCENT
+            } else {
+                p.amber
+            };
+            ui.painter().rect_stroke(
+                inset,
+                CornerRadius::same(12),
+                Stroke::new(2.0, border),
+                egui::StrokeKind::Inside,
+            );
+        }
         let text = if self.copier.is_some() {
             "Drop to copy into the sandbox"
         } else {
@@ -416,12 +500,27 @@ impl Sandbox {
             .pivot(Align2::CENTER_CENTER)
             .interactable(false)
             .show(ui.ctx(), |ui| {
-                ui.label(RichText::new(text).size(22.0).color(Color32::WHITE));
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(text)
+                            .size(22.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    if self.copier.is_some() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Copied one-way onto the guest's Desktop")
+                                .size(13.0)
+                                .color(Color32::from_gray(200)),
+                        );
+                    }
+                });
             });
     }
 
     /// What the last copy left out, with a button to put the list away.
-    fn skipped_list(&mut self, ui: &mut egui::Ui) {
+    fn skipped_list(&mut self, ui: &mut egui::Ui, p: Palette) {
         if self.skipped.is_empty() {
             return;
         }
@@ -430,46 +529,86 @@ impl Sandbox {
             .fixed_pos(ui.max_rect().right_bottom() - egui::vec2(16.0, 16.0))
             .pivot(Align2::RIGHT_BOTTOM)
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_max_width(360.0);
-                    ui.label(RichText::new("Not copied").strong());
-                    egui::ScrollArea::vertical()
-                        .max_height(160.0)
-                        .show(ui, |ui| {
-                            for line in &self.skipped {
-                                ui.label(line.as_str());
-                            }
-                        });
-                    close = ui.button("Close").clicked();
-                });
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_max_width(360.0);
+                        ui.label(RichText::new("Not copied").strong());
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(160.0)
+                            .show(ui, |ui| {
+                                for line in &self.skipped {
+                                    ui.label(RichText::new(line.as_str()).color(p.text_muted));
+                                }
+                            });
+                        ui.add_space(6.0);
+                        close = ui.button("Close").clicked();
+                    });
             });
         if close {
             self.skipped.clear();
         }
     }
 
-    fn overlay(&self, ui: &mut egui::Ui) {
-        let text = match &self.phase {
-            Phase::Starting { since } => format!("Starting, {} s", since.elapsed().as_secs()),
-            Phase::Failed(why) => why.clone(),
-            Phase::Ended => "The sandbox has closed.".to_string(),
+    fn overlay(&self, ui: &mut egui::Ui, p: Palette) {
+        let has_frame = self.display.as_ref().is_some_and(|d| d.texture().is_some());
+        let (text, is_error, floating) = match &self.phase {
+            Phase::Starting { since } => (
+                format!("Starting, {} s", since.elapsed().as_secs()),
+                false,
+                has_frame,
+            ),
+            Phase::Failed(why) => (why.clone(), true, false),
+            Phase::Ended => ("The sandbox has closed.".to_string(), false, false),
             Phase::Running => match self.display.as_ref().and_then(Display::ended) {
-                Some(why) => why,
-                None if self.display.as_ref().is_some_and(|d| d.texture().is_some()) => return,
-                None => "Connecting to the screen".to_string(),
+                Some(why) => (why, false, false),
+                None if has_frame => return,
+                None => ("Connecting to the screen".to_string(), false, false),
             },
         };
-        let colour = match self.phase {
-            Phase::Failed(_) => ui.visuals().error_fg_color,
-            _ => Color32::from_gray(220),
+        let colour = if is_error {
+            p.danger
+        } else {
+            Color32::from_gray(235)
         };
         let rect = ui.max_rect();
+        let (pos, pivot) = if floating {
+            // While booting live, show a subtle top pill so the guest screen stays visible.
+            (
+                rect.center_top() + egui::vec2(0.0, 14.0),
+                Align2::CENTER_TOP,
+            )
+        } else {
+            (rect.center(), Align2::CENTER_CENTER)
+        };
         egui::Area::new(egui::Id::unique("sandbox overlay"))
-            .fixed_pos(rect.center())
-            .pivot(Align2::CENTER_CENTER)
+            .fixed_pos(pos)
+            .pivot(pivot)
             .interactable(false)
             .show(ui.ctx(), |ui| {
-                ui.label(RichText::new(text).size(18.0).color(colour));
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(0x11, 0x13, 0x18, 220))
+                    .stroke(Stroke::new(
+                        1.0,
+                        if is_error {
+                            p.danger
+                        } else {
+                            Color32::from_gray(55)
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(18, 10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(text)
+                                .size(if floating { 13.5 } else { 17.0 })
+                                .color(colour),
+                        );
+                    });
             });
     }
 }
@@ -488,7 +627,10 @@ mod tests {
     fn harness(sandbox: Sandbox) -> Harness<'static, State> {
         let mut h = Harness::builder()
             .with_size([1024.0, 700.0])
-            .with_context_setup(crate::theme::install_fonts)
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx);
+                crate::theme::apply(ctx, crate::settings::Theme::Dark);
+            })
             .build_ui_state(
                 |ui, state: &mut State| {
                     if let Some(out) = state.0.ui(ui) {
@@ -597,6 +739,17 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_toggle_emits_fullscreen_command() {
+        let mut h = harness(running(Role::Owner { keep: false }, NetworkMode::Internet));
+        h.get_by_label("Fullscreen").click();
+        h.run_steps(2);
+        assert_eq!(h.state().1, [Out::Fullscreen(true)]);
+        h.get_by_label("Exit fullscreen").click();
+        h.run_steps(2);
+        assert_eq!(h.state().1, [Out::Fullscreen(true), Out::Fullscreen(false)]);
+    }
+
+    #[test]
     fn no_repaint_without_a_screen_change() {
         let ctx = egui::Context::default();
         let (mut display, _more, _) = still_screen(&ctx);
@@ -652,7 +805,6 @@ mod tests {
 
         /// A copier the test drives: it reports what the test sends, and
         /// stops when the window says to.
-        /// Progress, or the end of the copy with its report.
         type Script = Sender<Result<(u64, u64), CopyReport>>;
 
         fn fake() -> (Copier, Script, Arc<Mutex<Vec<PathBuf>>>) {
@@ -786,5 +938,22 @@ mod tests {
             h.run_steps(2);
             h.get_by_label("Drop to copy into the sandbox");
         }
+    }
+
+    #[test]
+    fn actual_size_toggle_and_starting_with_live_frame_render_cleanly() {
+        let mut s = Sandbox::new("ubuntu", Role::Owner { keep: false }, NetworkMode::Internet);
+        let ctx = egui::Context::default();
+        let (mut display, _keep, _) = still_screen(&ctx);
+        wait_for_screen(&mut display, &ctx);
+        s.display = Some(display);
+        s.phase = Phase::Starting {
+            since: Instant::now() - Duration::from_secs(3),
+        };
+        let mut h = harness(s);
+        h.get_by_label("Starting, 3 s");
+        h.get_by_label("Actual size").click();
+        h.run_steps(2);
+        assert!(h.state().0.actual_size);
     }
 }
