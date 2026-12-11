@@ -52,7 +52,9 @@ pub fn due(last: Option<u64>, now: u64) -> bool {
     }
 }
 
-/// The tag and page of GitHub's answer, or `None` for anything unexpected.
+/// The tag and release page of GitHub's answer, or `None` for anything
+/// unexpected. The URL is always built from the validated `tag_name` rather
+/// than trusting `html_url` from the network response.
 pub fn parse_latest(json: &str) -> Option<(String, String)> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let flag = |key: &str| value.get(key).and_then(serde_json::Value::as_bool);
@@ -60,14 +62,10 @@ pub fn parse_latest(json: &str) -> Option<(String, String)> {
         return None;
     }
     let tag = value.get("tag_name")?.as_str()?;
-    let url = value.get("html_url")?.as_str()?;
-    // The tag is shown as text: a short version string, nothing more.
+    // The tag is shown as text and used in the URL: plain `v?x.y.z`, nothing more.
     version(tag)?;
-    let rest = url.strip_prefix(RELEASES)?;
-    let plain = petribox_core::os::is_web_page(url)
-        && !rest.is_empty()
-        && !rest.split('/').any(|part| part == ".." || part == ".");
-    plain.then(|| (tag.to_string(), url.to_string()))
+    let url = format!("{RELEASES}tag/{tag}");
+    Some((tag.to_string(), url))
 }
 
 /// The settings allow a check and one is due.
@@ -131,21 +129,26 @@ mod tests {
     }
 
     #[test]
-    fn a_release_url_outside_the_repo_is_ignored() {
-        let good = "https://github.com/KuchiSofts/petribox/releases/tag/v0.2.0";
-        assert_eq!(
-            parse_latest(&reply("v0.2.0", good)),
-            Some(("v0.2.0".into(), good.into()))
-        );
-        for bad in [
+    fn release_url_is_always_built_from_the_tag() {
+        let expected = "https://github.com/KuchiSofts/petribox/releases/tag/v0.2.0";
+        for supplied in [
+            expected,
             "https://github.com/someone/petribox/releases/tag/v0.2.0",
-            "http://github.com/KuchiSofts/petribox/releases/tag/v0.2.0",
+            "http://evil.example/petribox",
             "https://github.com/KuchiSofts/petribox/releases/../../../evil",
             "https://github.com/KuchiSofts/petribox/releases/tag/v0.2.0 calc.exe",
-            "https://github.com/KuchiSofts/petribox/releasesX",
         ] {
-            assert_eq!(parse_latest(&reply("v0.2.0", bad)), None, "{bad}");
+            assert_eq!(
+                parse_latest(&reply("v0.2.0", supplied)),
+                Some(("v0.2.0".into(), expected.into())),
+                "must ignore supplied html_url {supplied}"
+            );
         }
+        // Missing html_url still works because only the validated tag is trusted.
+        assert_eq!(
+            parse_latest(r#"{"tag_name":"v0.2.0","draft":false,"prerelease":false}"#),
+            Some(("v0.2.0".into(), expected.into()))
+        );
     }
 
     #[test]
