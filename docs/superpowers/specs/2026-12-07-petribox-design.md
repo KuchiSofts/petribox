@@ -251,7 +251,7 @@ A small Rust program inside the guest, talking to the supervisor over the virtio
 ### Images and setup
 
 - Data lives in a per-user data folder, overridable with `PETRIBOX_HOME`: `engines/`, `images/`, `sandboxes/` for persistent disks, and `run/`.
-- `petri setup` finds an installed QEMU or downloads a pinned build and checks its SHA-256.
+- `petri setup` finds an installed QEMU or downloads a pinned build and checks its SHA-512 against a sum built into Petribox.
 - Every image is stripped down. The rule is the same for each OS: keep the kernel, the real desktop shell, a terminal and a file manager, and remove or switch off everything else. Each build measures the image's size on disk and its idle memory use, stores both in the image's manifest, and warns when a budget is exceeded.
 - `petri image build ubuntu` downloads the official Ubuntu cloud image for the current LTS, verifies its checksum, and boots it once with a cloud-init seed. The seed installs the Ubuntu desktop session without recommended packages, the agent and the `tester` autologin user. It removes snapd, the updater, crash reporting, printing, Bluetooth and the boot splash, masks timers and wait-online units, and turns desktop animations off. A second boot lets first-login setup finish, then the image is compacted and sealed as the golden image. Budgets: 5 GB on disk, 1 GB of memory in use when idle.
 - Windows 11 (step 3): no bundled store apps, OneDrive, widgets, search indexing or telemetry, and Windows Update and Defender scanning are off. Windows XP (step 3): installed without optional components. Android (step 4): the plain AOSP system image without Google apps.
