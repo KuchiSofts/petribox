@@ -41,8 +41,15 @@ pub fn summary(landed: &Landed, dest: &str) -> String {
     } else {
         ""
     };
+    let renamed = match landed.renamed {
+        0 => String::new(),
+        n => format!(
+            "{} that Windows Explorer would open by itself (links, shortcuts, desktop.ini) got .txt added to the name.\n",
+            plural(n, "file")
+        ),
+    };
     format!(
-        "Copied {}{folders} ({mb:.1} MB) to {dest}\n{mark}",
+        "Copied {}{folders} ({mb:.1} MB) to {dest}\n{renamed}{mark}",
         plural(landed.files, "file")
     )
 }
@@ -54,7 +61,11 @@ pub fn run(args: &Args) -> Result<bool> {
     let dest =
         std::path::absolute(&args.dest).map_err(|e| Error::io("reading a folder name", e))?;
     let request = CopyOutRequest {
-        path: args.guest_path.trim_start_matches("~/").to_string(),
+        path: args
+            .guest_path
+            .strip_prefix("~/")
+            .unwrap_or(&args.guest_path)
+            .to_string(),
         dest: dest.clone(),
         max_bytes: args.max,
     };
@@ -76,6 +87,7 @@ pub fn run(args: &Args) -> Result<bool> {
             "files": landed.files,
             "dirs": landed.dirs,
             "bytes": landed.bytes,
+            "renamed": landed.renamed,
         }));
     } else {
         output::say(&summary(&landed, &shown));
@@ -93,6 +105,7 @@ mod tests {
             files: 3,
             dirs: 1,
             bytes: 3 * 1_048_576 / 2,
+            renamed: 0,
         };
         let mark = if cfg!(windows) {
             "Windows marks them as downloaded from the internet, so it warns before opening them.\n"
@@ -107,7 +120,10 @@ mod tests {
             files: 1,
             dirs: 0,
             bytes: 10,
+            renamed: 1,
         };
-        assert!(summary(&one, "x").starts_with("Copied 1 file (0.0 MB) to x\n"));
+        assert!(summary(&one, "x").starts_with(
+            "Copied 1 file (0.0 MB) to x\n1 file that Windows Explorer would open by itself"
+        ));
     }
 }

@@ -185,8 +185,6 @@ pub fn redact_text(text: &str, home: &Path) -> String {
     out
 }
 
-/// `redact_text` with this user's home folder. Everything that is logged or
-/// sent to another process goes through this.
 /// A name Windows treats as a device in any folder, such as `con`, `NUL`
 /// or `com1.txt`: the part before the first dot, without trailing spaces,
 /// in any case.
@@ -218,6 +216,8 @@ pub fn fits_windows(name: &str) -> bool {
             .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
 }
 
+/// `redact_text` with this user's home folder. Everything that is logged or
+/// sent to another process goes through this.
 pub fn scrub(text: &str) -> String {
     match home_dir() {
         Some(home) => redact_text(text, &home),
