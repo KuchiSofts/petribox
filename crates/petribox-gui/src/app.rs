@@ -137,13 +137,14 @@ impl App {
                         .net
                         .unwrap_or(NetworkMode::Internet)
                 };
-                let sandbox = Sandbox::new(
+                let mut sandbox = Sandbox::new(
                     &args.target,
                     Role::Owner {
                         keep: args.keep.is_some(),
                     },
                     network,
                 );
+                sandbox.name = args.keep.clone();
                 let starting = session::start(args, paths, ctx.clone());
                 app.window = Some(Window::new(sandbox, starting));
             }
@@ -457,6 +458,28 @@ impl App {
                     self.stopping = Some(session::stop_sandbox(run_dir, force, ctx.clone()));
                 }
             }
+            Action::StopAllSandboxes => {
+                if let Some(paths) = &self.paths {
+                    let targets: Vec<_> = self
+                        .picker
+                        .running
+                        .iter()
+                        .filter_map(|status| {
+                            session::run_dir_of(paths, &status.id)
+                                .ok()
+                                .map(|dir| (dir, status.persist.is_none()))
+                        })
+                        .collect();
+                    if !targets.is_empty() {
+                        self.stopping = Some(session::stop_sandboxes(targets, ctx.clone()));
+                    }
+                }
+            }
+            Action::RecheckHost => {
+                if self.job.is_none() {
+                    self.check_host(ctx);
+                }
+            }
             Action::ViewBuildLog(key) => {
                 let log = self.read_build_log(&key);
                 self.picker.build_log = Some((title_of(&key), log));
@@ -601,6 +624,7 @@ impl Window {
         }
         self.sandbox.system = status.os.to_string();
         self.sandbox.id = Some(status.id.clone());
+        self.sandbox.name = status.persist.clone();
         self.sandbox.network = status.network;
         self.sandbox.phase = Phase::Running;
         if self

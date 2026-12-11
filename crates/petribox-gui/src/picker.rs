@@ -53,6 +53,10 @@ pub enum Action {
     OpenWindow(String),
     /// Stop the running sandbox with this id.
     StopSandbox { id: String, force: bool },
+    /// Stop every running sandbox.
+    StopAllSandboxes,
+    /// Re-run the host QEMU and hypervisor check.
+    RecheckHost,
     /// Run a setup, build, rebuild, remove, or reset job.
     Setup(JobKind),
     /// Cancel the running setup job.
@@ -89,6 +93,7 @@ enum Confirm {
     RemoveImage { key: String, title: String },
     RebuildImage { key: String, title: String },
     ResetSandbox { name: String },
+    StopAll { count: usize },
 }
 
 pub struct Picker {
@@ -210,19 +215,7 @@ impl Picker {
                         self.update_banner(ui, p, &mut action);
                         self.host_banner(ui, p, &mut action);
 
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Pick a system").size(20.0).strong());
-                            if self.host == Host::Checking {
-                                ui.add_space(8.0);
-                                theme::pill(
-                                    ui,
-                                    "Checking PC...",
-                                    p.text_muted,
-                                    p.pill_bg,
-                                    Some(p.amber),
-                                );
-                            }
-                        });
+                        ui.label(RichText::new("Pick a system").size(20.0).strong());
                         ui.add_space(12.0);
 
                         // Responsive card grid.
@@ -370,7 +363,15 @@ impl Picker {
                         if self.busy && ui.button("Cancel").clicked() {
                             *action = Some(Action::Cancel);
                         }
+                        if !self.busy && ui.button("Re-check").clicked() {
+                            *action = Some(Action::RecheckHost);
+                        }
                     });
+                } else if is_warning && !self.busy {
+                    ui.add_space(6.0);
+                    if ui.button("Re-check").clicked() {
+                        *action = Some(Action::RecheckHost);
+                    }
                 }
                 if let Some(notice) = self.notice.clone() {
                     let mut clear = false;
@@ -963,12 +964,26 @@ impl Picker {
         });
     }
 
-    fn running_list(&self, ui: &mut egui::Ui, p: Palette, action: &mut Option<Action>) {
+    fn running_list(&mut self, ui: &mut egui::Ui, p: Palette, action: &mut Option<Action>) {
         if self.running.is_empty() {
             return;
         }
         ui.add_space(20.0);
-        ui.label(RichText::new("Running").strong().size(15.0));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Running").strong().size(15.0));
+            if self.running.len() >= 2 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(RichText::new("Stop all").color(p.danger))
+                        .clicked()
+                    {
+                        self.confirm = Some(Confirm::StopAll {
+                            count: self.running.len(),
+                        });
+                    }
+                });
+            }
+        });
         ui.add_space(6.0);
         egui::Frame::NONE
             .fill(p.surface)
@@ -1041,26 +1056,42 @@ impl Picker {
                         ui.separator();
                     }
                     ui.push_id(&kept.name, |ui| {
+                        let running_id = self
+                            .running
+                            .iter()
+                            .find(|s| s.persist.as_deref() == Some(kept.name.as_str()))
+                            .map(|s| s.id.clone());
+                        let is_running = running_id.is_some();
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&kept.name).strong());
                             if let Some(os) = kept.os {
                                 theme::pill(ui, os.as_str(), p.text_muted, p.pill_bg, None);
                             }
+                            if is_running {
+                                theme::pill(ui, "Running", p.accent, p.accent_bg, Some(p.accent));
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            egui::Button::new(
-                                                RichText::new("Reset").color(p.danger),
-                                            ),
+                                    let reset = ui.add_enabled(
+                                        !self.busy && !is_running,
+                                        egui::Button::new(RichText::new("Reset").color(p.danger)),
+                                    );
+                                    let reset = if is_running {
+                                        reset.on_disabled_hover_text(
+                                            "Stop this sandbox before resetting it",
                                         )
-                                        .clicked()
-                                    {
+                                    } else {
+                                        reset
+                                    };
+                                    if reset.clicked() {
                                         reset_name = Some(kept.name.clone());
                                     }
-                                    if let Some(os) = kept.os {
+                                    if let Some(id) = running_id {
+                                        if ui.button("Open window").clicked() {
+                                            *action = Some(Action::OpenWindow(id));
+                                        }
+                                    } else if let Some(os) = kept.os {
                                         let can_run = host_ready
                                             && !self.busy
                                             && self.is_image_ready(os.as_str());
@@ -1166,8 +1197,34 @@ impl Picker {
                 .color(p.text_muted),
             );
 
+            ui.add_space(14.0);
+            ui.label(RichText::new("This PC").strong());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let host_text = match &self.host {
+                    Host::Ready => "Engine ready",
+                    Host::Checking => "Checking PC...",
+                    Host::NoQemu => "QEMU not installed",
+                    Host::HypervisorOff => "Hypervisor turned off",
+                    Host::RestartNeeded => "Restart required",
+                    Host::Problem(_) => "Hypervisor problem",
+                };
+                ui.label(
+                    RichText::new(format!("{} CPUs  ·  {host_text}", self.host_cpus))
+                        .color(p.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Re-check PC"))
+                        .clicked()
+                    {
+                        *action = Some(Action::RecheckHost);
+                    }
+                });
+            });
+
             if !self.data_folder.is_empty() {
-                ui.add_space(14.0);
+                ui.add_space(10.0);
                 ui.label(RichText::new("Data folder").strong());
                 ui.add_space(2.0);
                 ui.label(
@@ -1248,6 +1305,30 @@ impl Picker {
                     ui.horizontal(|ui| {
                         if ui.add(theme::danger_button("Delete", p)).clicked() {
                             *action = Some(Action::Setup(JobKind::ResetSandbox(name.clone())));
+                            done = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                }
+                Confirm::StopAll { count } => {
+                    ui.label(
+                        RichText::new(format!("Stop all {count} running sandboxes?"))
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Throwaway sandboxes lose unsaved files. Saved sandboxes shut down cleanly.",
+                        )
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::danger_button("Stop all", p)).clicked() {
+                            *action = Some(Action::StopAllSandboxes);
                             done = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -1808,5 +1889,74 @@ mod tests {
                 name: "work-env".into(),
             })
         );
+    }
+
+    #[test]
+    fn running_saved_sandbox_shows_open_window_and_disables_reset() {
+        let mut p = picker(ready_ubuntu());
+        p.kept = vec![KeptSandbox {
+            name: "dev-box".into(),
+            os: Some(petribox_core::spec::GuestOs::Ubuntu),
+        }];
+        p.running = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "aa11bb22",
+                "os": "ubuntu",
+                "state": "ready",
+                "persist": "dev-box",
+                "pid": 1,
+                "supervisor_pid": 2,
+                "headless": false,
+                "start_ms": 12000,
+                "facts": null,
+                "uptime_s": 60
+            }))
+            .unwrap(),
+        ];
+        let h = harness(p);
+        assert!(
+            h.get_by_label("Reset").accesskit_node().is_disabled(),
+            "a running saved sandbox cannot be reset"
+        );
+        // Saved row shows Open window instead of a duplicate Start button.
+        assert!(h.query_by_label("Start").is_none());
+        assert_eq!(h.query_all_by_label("Open window").count(), 2);
+    }
+
+    #[test]
+    fn stop_all_confirms_and_recheck_host_emits_action() {
+        let mut p = picker(ready_ubuntu());
+        p.host = Host::NoQemu;
+        let mut h = harness(p);
+        h.get_by_label("Re-check").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::RecheckHost));
+
+        let mut p = picker(ready_ubuntu());
+        p.running = ["aa11bb22", "cc33dd44"]
+            .into_iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "os": "ubuntu",
+                    "state": "ready",
+                    "persist": null,
+                    "pid": 1,
+                    "supervisor_pid": 2,
+                    "headless": false,
+                    "start_ms": 12000,
+                    "facts": null,
+                    "uptime_s": 30
+                }))
+                .unwrap()
+            })
+            .collect();
+        let mut h = harness(p);
+        h.get_by_label("Stop all").click();
+        h.run();
+        h.get_by_label("Stop all 2 running sandboxes?");
+        h.query_all_by_label("Stop all").last().unwrap().click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::StopAllSandboxes));
     }
 }

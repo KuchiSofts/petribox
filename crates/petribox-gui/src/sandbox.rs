@@ -60,6 +60,8 @@ pub enum Out {
 pub struct Sandbox {
     pub system: String,
     pub id: Option<String>,
+    /// Friendly name of a saved sandbox, when persistent.
+    pub name: Option<String>,
     pub role: Role,
     pub phase: Phase,
     pub network: NetworkMode,
@@ -92,6 +94,7 @@ impl Sandbox {
         Sandbox {
             system: system.to_string(),
             id: None,
+            name: None,
             role,
             phase: Phase::Starting {
                 since: Instant::now(),
@@ -163,11 +166,11 @@ impl Sandbox {
         self.notice = Some((text, Instant::now()));
     }
 
-    /// The window title: `Petribox - Ubuntu 26.04 (<id>)`.
+    /// The window title: `Petribox - Ubuntu 26.04 (<name or id>)`.
     pub fn title(&self) -> String {
         let system = crate::systems::title_of(&self.system);
-        match &self.id {
-            Some(id) => format!("Petribox - {system} ({id})"),
+        match self.name.as_deref().or(self.id.as_deref()) {
+            Some(label) => format!("Petribox - {system} ({label})"),
             None => format!("Petribox - {system}"),
         }
     }
@@ -212,6 +215,7 @@ impl Sandbox {
                     fullscreen: self.fullscreen,
                     screen: screen_up,
                     resolution,
+                    saved_name: self.name.as_deref(),
                     can_copy: self.copier.is_some() && self.phase == Phase::Running,
                     copy: self.copy.as_ref().map(|job| &job.state),
                 };
@@ -955,5 +959,16 @@ mod tests {
         h.get_by_label("Actual size").click();
         h.run_steps(2);
         assert!(h.state().0.actual_size);
+    }
+
+    #[test]
+    fn saved_sandbox_title_and_toolbar_show_its_name() {
+        let mut s = running(Role::Owner { keep: true }, NetworkMode::Internet);
+        s.id = Some("ab12cd34".into());
+        assert_eq!(s.title(), "Petribox - Ubuntu 26.04 (ab12cd34)");
+        s.name = Some("dev-box".into());
+        assert_eq!(s.title(), "Petribox - Ubuntu 26.04 (dev-box)");
+        let h = harness(s);
+        h.get_by_label("Saved: dev-box");
     }
 }

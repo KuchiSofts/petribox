@@ -39,6 +39,8 @@ pub struct Bar<'a> {
     pub screen: bool,
     /// Current guest screen resolution, when known.
     pub resolution: Option<(u16, u16)>,
+    /// Name of this saved sandbox, or `None` when throwaway.
+    pub saved_name: Option<&'a str>,
     /// The sandbox can take files.
     pub can_copy: bool,
     /// A copy under way or just finished.
@@ -171,6 +173,16 @@ impl Bar<'_> {
                         p.pill_bg,
                         None,
                     );
+                }
+                if let Some(name) = self.saved_name {
+                    theme::pill(
+                        ui,
+                        &format!("Saved: {name}"),
+                        p.accent,
+                        p.accent_bg,
+                        Some(p.accent),
+                    )
+                    .on_hover_text("Files in this sandbox are saved when you close it");
                 }
             });
         });

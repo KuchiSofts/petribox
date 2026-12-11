@@ -273,6 +273,34 @@ pub fn stop_sandbox(
     rx
 }
 
+/// Asks several sandboxes to close on a single worker thread.
+pub fn stop_sandboxes(
+    targets: Vec<(PathBuf, bool)>,
+    ctx: egui::Context,
+) -> Receiver<std::result::Result<(), String>> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new()
+        .name("petribox-stop-all".into())
+        .spawn(move || {
+            let mut failed = Vec::new();
+            for (run_dir, force) in targets {
+                if let Err(e) =
+                    control::request(&run_dir, &Request::Stop { force }, REQUEST_TIMEOUT)
+                {
+                    failed.push(scrub(&e.to_string()));
+                }
+            }
+            let result = if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(failed.join("; "))
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    rx
+}
+
 /// Saves the guest's screen as a PNG at `path`.
 pub fn screenshot(
     run_dir: PathBuf,
