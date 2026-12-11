@@ -2,16 +2,21 @@
 //! virtual machine.
 
 use petribox_core::config::resolve;
-use petribox_core::control::{Request, State, Status, copy_in, request, stats};
+use petribox_core::control::{
+    Request, State, Status, copy_in, proc_stats, request, run_program, stats,
+};
 use petribox_core::dropplan::{CopyReport, DropPlan};
-use petribox_core::engine::{AgentHandle, Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
+use petribox_core::engine::{
+    AgentHandle, Capabilities, Engine, GuestFacts, RunEvent, RunReport, RunRequest, ShutdownMode,
+    Vm,
+};
 use petribox_core::os::UnixStream;
 use petribox_core::paths::DataPaths;
 use petribox_core::rundir::{RunDir, list_ids};
 use petribox_core::spec::{GuestOs, VmSpec};
 use petribox_core::supervisor::{GRACEFUL_WAIT, Supervise, supervise};
 use petribox_core::{Error, Result};
-use petribox_proto::GuestStats;
+use petribox_proto::{GuestStats, ProcSample};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::ops::Deref;
@@ -224,6 +229,40 @@ impl AgentHandle for FakeAgent {
         thread::sleep(self.stats_take);
         self.stats_waiting.fetch_sub(1, Ordering::SeqCst);
         Ok(FAKE_STATS)
+    }
+
+    fn run(
+        &self,
+        request: &RunRequest,
+        on: &mut dyn FnMut(RunEvent<'_>) -> bool,
+    ) -> Result<RunReport> {
+        on(RunEvent::Started { pid: 77 });
+        for word in &request.argv {
+            on(RunEvent::Output {
+                err: false,
+                text: word,
+            });
+        }
+        on(RunEvent::Output {
+            err: true,
+            text: "\u{1b}]0;title\u{7}warn",
+        });
+        Ok(RunReport {
+            pid: 77,
+            code: Some(5),
+            signal: None,
+            timed_out: false,
+            output_cut: false,
+        })
+    }
+
+    fn proc_stats(&self, pid: u32) -> Result<ProcSample> {
+        Ok(ProcSample {
+            pid,
+            alive: true,
+            cpu_percent: 12.0,
+            rss_kb: 4096,
+        })
     }
 
     fn copy_in(
@@ -473,6 +512,66 @@ fn the_agent_version_reaches_the_status() {
     let old = FakeEngine::ready_then_exit(50, 300);
     let last = supervise(job(&paths, &old, spec()), &mut |_| {}).unwrap();
     assert_eq!(last.agent, None, "an image without the agent reports none");
+}
+
+#[test]
+fn a_program_run_streams_its_output_then_the_report() {
+    let paths = setup();
+    let eng = FakeEngine {
+        agent: Some(2),
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let run_dir = paths.run().join(&id);
+        let req = RunRequest {
+            argv: vec!["uname".into(), "-a".into()],
+            cwd: None,
+            timeout_s: 60,
+            max_output: 1024,
+        };
+        let (mut out, mut err, mut pid) = (String::new(), String::new(), 0);
+        let report = run_program(&run_dir, &req, &mut |event| {
+            match event {
+                RunEvent::Started { pid: p } => pid = p,
+                RunEvent::Output { err: false, text } => out.push_str(text),
+                RunEvent::Output { err: true, text } => err.push_str(text),
+                RunEvent::Tick => {}
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!((pid, out.as_str()), (77, "uname-a"));
+        assert_eq!(
+            err, "\u{1b}]0;title\u{7}warn",
+            "the client filters, not the channel"
+        );
+        assert_eq!(report.code, Some(5));
+        let sample = proc_stats(&run_dir, 77).unwrap();
+        assert_eq!((sample.pid, sample.rss_kb), (77, 4096));
+    });
+}
+
+#[test]
+fn an_image_with_an_old_agent_says_to_rebuild_it() {
+    let paths = setup();
+    let eng = FakeEngine {
+        agent: Some(1),
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let req = RunRequest {
+            argv: vec!["true".into()],
+            cwd: None,
+            timeout_s: 60,
+            max_output: 1024,
+        };
+        let said = run_program(&paths.run().join(&id), &req, &mut |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("petri image build ubuntu"), "{said}");
+    });
 }
 
 #[test]

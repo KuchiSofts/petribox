@@ -37,6 +37,11 @@ pub enum Error {
         "this sandbox's image has no guest agent. Rebuild the image to copy files in: `petri image remove ubuntu`, then `petri image build ubuntu`."
     )]
     AgentMissing,
+    #[error(
+        "This image was built before Petribox could run programs in it. Rebuild it with \
+         `petri image remove ubuntu` and `petri image build ubuntu`."
+    )]
+    OldAgent,
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -87,6 +92,7 @@ impl Error {
             Error::NoSpace(_) => "no_space",
             Error::Cancelled => "cancelled",
             Error::AgentMissing => "agent_missing",
+            Error::OldAgent => "old_agent",
             Error::Io { .. } => "io",
             Error::Remote { code, .. } => code,
         }

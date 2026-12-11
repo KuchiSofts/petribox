@@ -6,13 +6,13 @@
 //! `{"error": {"code": ..., "message": ...}}`.
 
 use crate::dropplan::CopyReport;
-use crate::engine::GuestFacts;
+use crate::engine::{GuestFacts, RunEvent, RunReport, RunRequest};
 use crate::os::{UnixListener, UnixStream};
 use crate::paths::{DataPaths, scrub};
 use crate::rundir::{LOCKLESS_GRACE, list_ids, sweep};
 use crate::spec::{GuestOs, NetworkMode};
 use crate::{Error, Result};
-use petribox_proto::GuestStats;
+use petribox_proto::{GuestStats, ProcSample};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -78,6 +78,13 @@ pub enum Request {
     CopyIn {
         paths: Vec<PathBuf>,
     },
+    /// Run a program in the guest. The answer is a stream of `started`,
+    /// `out` and `tick` lines, then a `RunReport`.
+    Run(RunRequest),
+    /// CPU and memory of one guest process.
+    ProcStats {
+        pid: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -113,9 +120,11 @@ fn timed_out(error: &io::Error) -> bool {
     )
 }
 
-fn read_line(stream: &mut UnixStream) -> io::Result<String> {
+/// The next line of an answer. One reader serves the whole connection, so
+/// bytes it read past one line are there for the next.
+fn read_line(stream: &mut BufReader<UnixStream>) -> io::Result<String> {
     let mut line = String::new();
-    BufReader::new(Read::by_ref(stream).take(MAX_LINE)).read_line(&mut line)?;
+    Read::by_ref(stream).take(MAX_LINE).read_line(&mut line)?;
     Ok(line)
 }
 
@@ -139,7 +148,7 @@ pub fn request(run_dir: &Path, req: &Request, timeout: Duration) -> Result<Statu
     let mut line = serde_json::to_string(req).expect("a request holds plain data");
     line.push('\n');
     stream.write_all(line.as_bytes()).map_err(failed)?;
-    let answer = read_line(&mut stream).map_err(failed)?;
+    let answer = read_line(&mut BufReader::new(stream)).map_err(failed)?;
     if answer.is_empty() {
         return Err(gone());
     }
@@ -181,7 +190,12 @@ impl Caller {
 
     /// Sends a progress line of a copy. `false` means the caller has gone.
     pub(crate) fn progress(&mut self, done: u64, total: u64) -> bool {
-        let mut line = json!({"progress": {"done": done, "total": total}}).to_string();
+        self.line(&json!({"progress": {"done": done, "total": total}}))
+    }
+
+    /// Sends one line of a stream. `false` means the caller has gone.
+    pub(crate) fn line(&mut self, value: &Value) -> bool {
+        let mut line = value.to_string();
         line.push('\n');
         self.0.write_all(line.as_bytes()).is_ok()
     }
@@ -231,6 +245,61 @@ pub fn copy_in(
     }
 }
 
+/// How long a program run may go without a line from the supervisor; it
+/// sends a tick every few seconds.
+const RUN_SILENCE: Duration = Duration::from_secs(30);
+
+/// Runs a program in the guest. `on` hears it start, its output as it comes
+/// (unfiltered: run it through `text::for_terminal` before printing) and
+/// ticks; it returns `false` to end the program, which gives `Cancelled`.
+pub fn run_program(
+    run_dir: &Path,
+    req: &RunRequest,
+    on: &mut dyn FnMut(RunEvent<'_>) -> bool,
+) -> Result<RunReport> {
+    let request = Request::Run(req.clone());
+    let (mut stream, failed) = connect(run_dir, &request, RUN_SILENCE)?;
+    let strange = || Error::Engine("the sandbox sent an answer that makes no sense".into());
+    loop {
+        let line = read_line(&mut stream).map_err(&failed)?;
+        if line.is_empty() {
+            return Err(gone(run_dir));
+        }
+        let value: Value = serde_json::from_str(&line).map_err(|_| strange())?;
+        let event = if let Some(started) = value.get("started") {
+            let pid = started["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+            RunEvent::Started {
+                pid: pid.ok_or_else(strange)?,
+            }
+        } else if let Some(out) = value.get("out") {
+            let text = out["text"].as_str().ok_or_else(strange)?;
+            let err = out["err"].as_bool().unwrap_or(false);
+            if !on(RunEvent::Output { err, text }) {
+                return Err(Error::Cancelled);
+            }
+            continue;
+        } else if value.get("tick").is_some() {
+            RunEvent::Tick
+        } else {
+            return decode_reply(&line);
+        };
+        if !on(event) {
+            return Err(Error::Cancelled);
+        }
+    }
+}
+
+/// CPU and memory of guest process `pid`.
+pub fn proc_stats(run_dir: &Path, pid: u32) -> Result<ProcSample> {
+    let request = Request::ProcStats { pid };
+    let (mut stream, failed) = connect(run_dir, &request, RUN_SILENCE)?;
+    let answer = read_line(&mut stream).map_err(&failed)?;
+    if answer.is_empty() {
+        return Err(gone(run_dir));
+    }
+    decode_reply(&answer)
+}
+
 fn gone(run_dir: &Path) -> Error {
     let id = run_dir.file_name().unwrap_or_default().to_string_lossy();
     Error::NoSuchSandbox(id.to_string())
@@ -241,7 +310,7 @@ fn connect(
     run_dir: &Path,
     req: &Request,
     timeout: Duration,
-) -> Result<(UnixStream, impl Fn(io::Error) -> Error)> {
+) -> Result<(BufReader<UnixStream>, impl Fn(io::Error) -> Error)> {
     let id = run_dir
         .file_name()
         .unwrap_or_default()
@@ -261,7 +330,7 @@ fn connect(
     let mut line = serde_json::to_string(req).expect("a request holds plain data");
     line.push('\n');
     stream.write_all(line.as_bytes()).map_err(&failed)?;
-    Ok((stream, failed))
+    Ok((BufReader::new(stream), failed))
 }
 
 /// One line, which must arrive whole by `deadline`: a client that sends a
