@@ -34,6 +34,11 @@ struct FakeEngine {
     /// How long each of the 20 steps of a fake copy takes.
     copy_step_ms: u64,
     copy_cancelled: Arc<AtomicBool>,
+    /// How long the fake agent takes to answer a stats request.
+    stats_take: Duration,
+    /// Stats calls that reached the fake agent and have not returned yet.
+    stats_waiting: Arc<AtomicUsize>,
+    stats_most_waiting: Arc<AtomicUsize>,
     fail_screenshot: bool,
     shutdown_takes: Duration,
     shutdowns: Arc<Mutex<Vec<ShutdownMode>>>,
@@ -152,6 +157,9 @@ impl Vm for FakeVm {
         Some(Arc::new(FakeAgent {
             step: Duration::from_millis(self.engine.copy_step_ms),
             cancelled: self.engine.copy_cancelled.clone(),
+            stats_take: self.engine.stats_take,
+            stats_waiting: self.engine.stats_waiting.clone(),
+            stats_most_waiting: self.engine.stats_most_waiting.clone(),
         }))
     }
 
@@ -195,10 +203,17 @@ const FAKE_STATS: GuestStats = GuestStats {
 struct FakeAgent {
     step: Duration,
     cancelled: Arc<AtomicBool>,
+    stats_take: Duration,
+    stats_waiting: Arc<AtomicUsize>,
+    stats_most_waiting: Arc<AtomicUsize>,
 }
 
 impl AgentHandle for FakeAgent {
     fn stats(&self) -> Result<GuestStats> {
+        let now = self.stats_waiting.fetch_add(1, Ordering::SeqCst) + 1;
+        self.stats_most_waiting.fetch_max(now, Ordering::SeqCst);
+        thread::sleep(self.stats_take);
+        self.stats_waiting.fetch_sub(1, Ordering::SeqCst);
         Ok(FAKE_STATS)
     }
 
@@ -550,6 +565,35 @@ fn stats_without_an_agent_is_unsupported() {
     while_running(&paths, &eng, spec(), || {
         let id = wait_for_state(&paths, State::Ready);
         assert_eq!(stats(&paths.run().join(&id), SECOND).unwrap(), FAKE_STATS);
+    });
+}
+
+#[test]
+fn a_stuck_agent_gets_one_stats_request_at_a_time() {
+    let paths = setup();
+    let eng = FakeEngine {
+        agent: Some(1),
+        stats_take: 2 * SECOND,
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let run = paths.run().join(&id);
+        // A window that gives up quickly and asks again, as the app does.
+        let asked: Vec<_> = (0..20)
+            .map(|_| {
+                let run = run.clone();
+                thread::spawn(move || stats(&run, Duration::from_millis(300)))
+            })
+            .collect();
+        let answers: Vec<_> = asked.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(
+            answers
+                .iter()
+                .any(|a| a.as_ref().is_err_and(|e| e.code() == "busy")),
+            "extra requests are answered busy right away: {answers:?}"
+        );
+        assert_eq!(eng.stats_most_waiting.load(Ordering::SeqCst), 1);
     });
 }
 

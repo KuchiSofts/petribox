@@ -232,6 +232,9 @@ fn run_sandbox(
     // Stats and copies run on their own threads so the loop stays quick.
     let cancel_copies = Arc::new(AtomicBool::new(false));
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    // One stats request reaches the guest at a time. A slow or silent agent
+    // must not make this process start a thread for every request.
+    let stats_busy = Arc::new(AtomicBool::new(false));
     let mut port_works = true;
     let ended_by_itself = loop {
         let tick = Instant::now();
@@ -264,6 +267,7 @@ fn run_sandbox(
         let mut wait = TICK.saturating_sub(tick.elapsed());
         while let Some((request, caller)) = listener.next(wait) {
             wait = Duration::ZERO;
+            workers.retain(|worker| !worker.is_finished());
             match request {
                 Request::Status => caller.reply(&Ok(session.current())),
                 Request::Stop { force: now } => {
@@ -280,8 +284,18 @@ fn run_sandbox(
                     caller.reply(&answer);
                 }
                 Request::Stats => match vm.agent() {
+                    Some(_) if stats_busy.swap(true, Ordering::SeqCst) => {
+                        caller.reply::<Status>(&Err(Error::Busy(
+                            "the sandbox's agent".into(),
+                        )))
+                    }
                     Some(agent) => {
-                        workers.push(thread::spawn(move || caller.reply(&agent.stats())))
+                        let busy = stats_busy.clone();
+                        workers.push(thread::spawn(move || {
+                            let answer = agent.stats();
+                            busy.store(false, Ordering::SeqCst);
+                            caller.reply(&answer);
+                        }))
                     }
                     None => caller.reply::<Status>(&Err(Error::AgentMissing)),
                 },

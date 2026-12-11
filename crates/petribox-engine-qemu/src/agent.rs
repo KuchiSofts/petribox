@@ -24,9 +24,12 @@ struct Link<S> {
     buffer: Vec<u8>,
 }
 
-/// The agent of one running sandbox. Calls take turns.
+/// The agent of one running sandbox. Calls take turns; while a copy holds
+/// the port, `stats` returns the last reading, or "busy" before the first
+/// one, instead of waiting for the copy.
 pub struct AgentLink<S> {
     link: Mutex<Link<S>>,
+    last_stats: Mutex<Option<GuestStats>>,
 }
 
 impl<S: Read + Write + Send> AgentLink<S> {
@@ -35,6 +38,7 @@ impl<S: Read + Write + Send> AgentLink<S> {
     pub fn new(stream: S, buffer: Vec<u8>) -> Self {
         AgentLink {
             link: Mutex::new(Link { stream, buffer }),
+            last_stats: Mutex::new(None),
         }
     }
 
@@ -198,10 +202,22 @@ fn is_plain_name(name: &str) -> bool {
 
 impl<S: Read + Write + Send> AgentHandle for AgentLink<S> {
     fn stats(&self) -> Result<GuestStats> {
-        let mut link = self.lock();
+        let mut link = match self.link.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // A copy holds the port. Never wait for it: that is how
+                // waiting threads would pile up.
+                let last = *self.last_stats.lock().unwrap_or_else(|e| e.into_inner());
+                return last.ok_or_else(|| Error::Busy("the sandbox's agent".into()));
+            }
+        };
         link.send(&HostMsg::StatsRequest)?;
         match link.recv(ANSWER_TIMEOUT)? {
-            GuestMsg::Stats(stats) => Ok(stats),
+            GuestMsg::Stats(stats) => {
+                *self.last_stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+                Ok(stats)
+            }
             other => Err(refusal(other)),
         }
     }
@@ -475,5 +491,39 @@ mod tests {
         let host = tempfile::tempdir().unwrap();
         let (link, _g) = fake_guest(host.path(), host.path(), 77);
         assert_eq!(link.stats().unwrap().disk_free_kb, 77);
+    }
+
+    #[test]
+    fn stats_during_a_copy_with_no_sample_yet_are_busy_at_once() {
+        let host = tempfile::tempdir().unwrap();
+        let guest = tempfile::tempdir().unwrap();
+        let (link, _g) = fake_guest(host.path(), guest.path(), 88);
+        let held = link.link.lock().unwrap();
+        let began = Instant::now();
+        let during = link.stats();
+        drop(held);
+        assert_eq!(during.unwrap_err().code(), "busy");
+        assert!(began.elapsed() < Duration::from_millis(200));
+        assert_eq!(
+            link.stats().unwrap().disk_free_kb,
+            88,
+            "free again afterwards"
+        );
+    }
+
+    #[test]
+    fn stats_during_a_copy_return_the_last_sample() {
+        let host = tempfile::tempdir().unwrap();
+        let guest = tempfile::tempdir().unwrap();
+        let (link, _g) = fake_guest(host.path(), guest.path(), 88);
+        assert_eq!(link.stats().unwrap().disk_free_kb, 88);
+        // While the link lock is held (as during a long copy), stats returns
+        // the cached sample right away instead of blocking.
+        let held = link.link.lock().unwrap();
+        let began = Instant::now();
+        let during = link.stats().unwrap();
+        drop(held);
+        assert_eq!(during.disk_free_kb, 88);
+        assert!(began.elapsed() < Duration::from_millis(200));
     }
 }
