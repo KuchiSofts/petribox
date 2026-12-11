@@ -1,6 +1,7 @@
 //! One module per `petri` command, and what the commands share.
 
 pub mod copy;
+pub mod copy_out;
 pub mod exec;
 pub mod image;
 pub mod list;

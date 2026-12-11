@@ -32,6 +32,9 @@ pub enum Error {
     /// The guest could not start a program it was asked to run.
     #[error("{0}")]
     CannotStart(String),
+    /// A copy out of the guest failed; nothing of it was kept.
+    #[error("{0}")]
+    CopyOut(String),
     #[error("not enough free space in the sandbox: {0}")]
     NoSpace(String),
     #[error("cancelled")]
@@ -41,7 +44,7 @@ pub enum Error {
     )]
     AgentMissing,
     #[error(
-        "This image was built before Petribox could run programs in it. Rebuild it with \
+        "This image was built by an older Petribox that cannot do this. Rebuild it with \
          `petri image remove ubuntu` and `petri image build ubuntu`."
     )]
     OldAgent,
@@ -59,7 +62,7 @@ pub enum Error {
 }
 
 /// Every value `Error::code` can give.
-const CODES: [&str; 17] = [
+const CODES: [&str; 18] = [
     "config",
     "unsupported",
     "missing_engine",
@@ -77,6 +80,7 @@ const CODES: [&str; 17] = [
     "agent_missing",
     "old_agent",
     "cannot_start",
+    "copy_out",
 ];
 
 impl Error {
@@ -99,6 +103,7 @@ impl Error {
             Error::AgentMissing => "agent_missing",
             Error::OldAgent => "old_agent",
             Error::CannotStart(_) => "cannot_start",
+            Error::CopyOut(_) => "copy_out",
             Error::Io { .. } => "io",
             Error::Remote { code, .. } => code,
         }
@@ -147,6 +152,7 @@ mod remote_tests {
             Error::AgentMissing,
             Error::NoSpace("needs 2 GB".into()),
             Error::CannotStart("no program named x".into()),
+            Error::CopyOut("nothing was kept".into()),
         ] {
             let back = Error::remote(error.code(), error.to_string());
             assert_eq!(

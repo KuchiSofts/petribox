@@ -81,7 +81,9 @@ impl Receiver {
             HostMsg::StatsRequest
             | HostMsg::Run { .. }
             | HostMsg::RunCancel
-            | HostMsg::ProcStats { .. } => {
+            | HostMsg::ProcStats { .. }
+            | HostMsg::FetchBegin { .. }
+            | HostMsg::FetchCancel => {
                 error(ErrorCode::Protocol, "this is answered by the agent loop")
             }
             HostMsg::CopyBegin { name } => {

@@ -187,6 +187,37 @@ pub fn redact_text(text: &str, home: &Path) -> String {
 
 /// `redact_text` with this user's home folder. Everything that is logged or
 /// sent to another process goes through this.
+/// A name Windows treats as a device in any folder, such as `con`, `NUL`
+/// or `com1.txt`: the part before the first dot, without trailing spaces,
+/// in any case.
+pub fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let stem = stem.to_ascii_lowercase();
+    match stem.as_str() {
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" => true,
+        _ => match (stem.get(..3), stem.get(3..)) {
+            (Some("com" | "lpt"), Some(n)) => {
+                matches!(
+                    n,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Whether Windows can hold a file or folder by this exact name: no device
+/// name, no `<>:"/\|?*` or control characters, no trailing dot or space.
+pub fn fits_windows(name: &str) -> bool {
+    !name.is_empty()
+        && !is_device_name(name)
+        && !name.ends_with(['.', ' '])
+        && !name
+            .chars()
+            .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+}
+
 pub fn scrub(text: &str) -> String {
     match home_dir() {
         Some(home) => redact_text(text, &home),
