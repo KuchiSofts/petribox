@@ -193,6 +193,10 @@ mod tests {
         let user_data = include_str!("../assets/ubuntu-user-data.yaml");
         write_seed(&p, user_data, "instance-id: x\n", &[]).unwrap();
         assert_eq!(read(&open(&p), "user-data"), user_data);
+        // The udev rule names group `tester`, so cloud-init must defer it until
+        // after user creation, and the desktop dismisses GNOME's startup overview.
+        assert!(user_data.contains("99-petribox.rules\n    defer: true"));
+        assert!(user_data.contains("org.gnome.Shell OverviewActive '<false>'"));
     }
 
     #[test]
