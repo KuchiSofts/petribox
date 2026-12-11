@@ -2,8 +2,8 @@
 
 use crate::cmd::data_paths;
 use crate::output;
-use petribox_core::Result;
 use petribox_core::images::reset_sandbox;
+use petribox_core::{Error, Result};
 use serde_json::json;
 
 #[derive(clap::Args)]
@@ -17,7 +17,15 @@ pub struct Args {
 
 pub fn run(args: &Args) -> Result<bool> {
     let name = &args.name;
-    reset_sandbox(&data_paths()?, name)?;
+    if let Err(err) = reset_sandbox(&data_paths()?, name) {
+        return Err(match err {
+            Error::NoSuchSandbox(missing) => Error::Remote {
+                code: "no_such_sandbox",
+                message: format!("no saved sandbox named '{missing}'."),
+            },
+            other => other,
+        });
+    }
     if args.json {
         output::print_json(&json!({ "reset": name }));
     } else {
