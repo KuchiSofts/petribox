@@ -158,9 +158,14 @@ impl<S: Read + Write> Link<S> {
                                 .read(&mut buf[..want])
                                 .map_err(|e| Error::io("reading a dropped file", e))?;
                             if n == 0 {
+                                // The file's name only: the folder would show
+                                // the user's account name.
+                                let name = item
+                                    .host
+                                    .file_name()
+                                    .map_or_else(|| "a file".into(), |n| n.to_string_lossy());
                                 return Err(Error::Engine(format!(
-                                    "{} got shorter while it was copied",
-                                    item.host.display()
+                                    "{name} got shorter while it was copied"
                                 )));
                             }
                             hasher.update(&buf[..n]);
@@ -380,6 +385,21 @@ mod tests {
         );
         // The link still works after a copy.
         assert_eq!(link.stats().unwrap().disk_free_kb, 1 << 30);
+    }
+
+    #[test]
+    fn a_file_that_shrinks_is_named_without_its_host_folder() {
+        let host = tempfile::tempdir().unwrap();
+        let guest = tempfile::tempdir().unwrap();
+        let file = host.path().join("report.txt");
+        fs::write(&file, "a longer text").unwrap();
+        let (link, _g) = fake_guest(host.path(), guest.path(), 1 << 30);
+        let p = plan(std::slice::from_ref(&file)).unwrap();
+        fs::write(&file, "x").unwrap();
+        let error = link.copy_in(&p, &mut |_| true).unwrap_err().to_string();
+        assert!(error.contains("report.txt"), "{error}");
+        let folder = host.path().display().to_string();
+        assert!(!error.contains(&folder), "the host folder leaked: {error}");
     }
 
     #[test]
