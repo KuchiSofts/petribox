@@ -84,6 +84,17 @@ Measured on 2026-12-07 with the app's copy job and the guest agent, into a runni
 | A folder named "תיקיית בדיקה" with one file, and a 1 GB file | both on the guest Desktop with the same names, nothing skipped | same names |
 | Speed of the 1 GB file | 70.6 MB/s (14.5 s) | at least 30 MB/s |
 
+## Screenshots
+
+Measured on 2026-12-11 with `petri screenshot` (debug build, so the time includes starting `petri` each time) on a running Ubuntu 26.04 sandbox. Issue #24 had seen some screenshots take 1 to 5 s; none did here.
+
+| When | Shots | Median | Slowest |
+|------|-------|--------|---------|
+| Idle desktop | 100 | 96 ms | 183 ms |
+| While the guest boots | 30 | 118 ms | 212 ms |
+| During a 300 MB copy into the guest | 30 | 100 ms | 115 ms |
+| With the sandbox window open on it | 60 | 96 ms | 121 ms |
+
 ## App budget over 30 minutes
 
 `cargo xtask budget --minutes 30` starts `Petribox run ubuntu`, measures the app's own process every 10 seconds, and copies a 50 MB folder into the sandbox every 2 minutes. The first 2 minutes after the desktop is ready are the idle period. Growth is the slope of a straight line through the private memory samples after the first 5 minutes. Measured on 2026-12-07 on the Ryzen 9 7950X desktop:
