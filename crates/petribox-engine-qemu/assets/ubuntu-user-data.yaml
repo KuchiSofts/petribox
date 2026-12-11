@@ -29,6 +29,7 @@ write_files:
   - path: /etc/skel/.config/gnome-initial-setup-done
     content: "yes\n"
   - path: /etc/udev/rules.d/99-petribox.rules
+    defer: true
     content: |
       SUBSYSTEM=="virtio-ports", ATTR{name}=="petribox.agent", MODE="0660", GROUP="tester"
   - path: /usr/local/bin/petribox-ready
@@ -39,6 +40,8 @@ write_files:
       # The session starts this script about a second before the desktop is
       # drawn. Wait until the picture of the desktop exists.
       sudo -n sh -c 'n=0; until grep -qs "allocated by = gnome-shell" /sys/kernel/debug/dri/*/framebuffer || [ $n -ge 200 ]; do sleep 0.05; n=$((n+1)); done'
+      # GNOME starts in the activities overview; dismiss it so the desktop opens clean.
+      gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.freedesktop.DBus.Properties.Set org.gnome.Shell OverviewActive '<false>' >/dev/null 2>&1 || true
       # While the image is built, report the desktop and its settled memory
       # with plain lines, then shut down for sealing.
       if [ -e /etc/petri/seal-pending ]; then
