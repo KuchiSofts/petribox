@@ -85,6 +85,11 @@ impl DataPaths {
     pub fn run(&self) -> PathBuf {
         self.root.join("run")
     }
+
+    /// The logs of recent slow or failed starts, one folder per sandbox id.
+    pub fn logs(&self) -> PathBuf {
+        self.root.join("logs")
+    }
 }
 
 #[cfg(windows)]

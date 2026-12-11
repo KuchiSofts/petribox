@@ -57,10 +57,64 @@ pub fn supervise(job: Supervise, on_change: &mut dyn FnMut(&Status)) -> Result<S
     let run = RunDir::create(job.paths)?;
     let outcome = run_sandbox(&job, &run, &image, on_change);
     // Everything that had a file open in the run folder is gone by now.
+    let start_ms = outcome.as_ref().ok().and_then(|status| status.start_ms);
+    if start_was_slow(start_ms, outcome.is_err()) {
+        keep_start_logs(job.paths, &run.path, &run.id);
+    }
     let removed = run.remove();
     let status = outcome?;
     removed?;
     Ok(status)
+}
+
+/// A start slower than this keeps its logs, to explain it later.
+const SLOW_START_MS: u64 = 30_000;
+/// How many of those log folders are kept; older ones are deleted.
+const KEPT_LOGS: usize = 5;
+/// The most of one log that is kept.
+const LOG_COPY_LIMIT: u64 = 4 * 1024 * 1024;
+/// The logs worth keeping from a run folder.
+const START_LOGS: [&str; 3] = [LOG_FILE, "serial.log", "qemu.log"];
+
+/// Whether a start was slow or never finished. A sandbox stopped before it
+/// was ready has nothing to explain.
+fn start_was_slow(start_ms: Option<u64>, failed: bool) -> bool {
+    match start_ms {
+        Some(ms) => ms > SLOW_START_MS,
+        None => failed,
+    }
+}
+
+/// Copies the logs of the run folder `run` to `logs/<id>`, and deletes the
+/// oldest kept folders beyond `KEPT_LOGS`. Best effort: a log that cannot
+/// be kept must not get in the way of cleaning up.
+fn keep_start_logs(paths: &DataPaths, run: &Path, id: &str) {
+    let dest = paths.logs().join(id);
+    if !paths.logs().is_dir() && os::create_private_dir(&paths.logs()).is_err() {
+        return;
+    }
+    if fs::create_dir_all(&dest).is_err() {
+        return;
+    }
+    for name in START_LOGS {
+        if let Ok(from) = File::open(run.join(name))
+            && let Ok(mut to) = File::create(dest.join(name))
+        {
+            let _ = std::io::copy(&mut std::io::Read::take(from, LOG_COPY_LIMIT), &mut to);
+        }
+    }
+    let Ok(entries) = fs::read_dir(paths.logs()) else {
+        return;
+    };
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    kept.sort();
+    let extra = kept.len().saturating_sub(KEPT_LOGS);
+    for (_, old) in kept.into_iter().take(extra) {
+        let _ = fs::remove_dir_all(old);
+    }
 }
 
 /// Takes the lock of a sandbox that keeps its data, so that one process at a
@@ -413,4 +467,57 @@ fn shut_down(
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_or_failed_start_keeps_its_logs() {
+        assert!(!start_was_slow(Some(12_000), false));
+        assert!(start_was_slow(Some(30_001), false));
+        assert!(start_was_slow(None, true), "a start that never finished");
+        assert!(!start_was_slow(None, false), "stopped before it was ready");
+    }
+
+    #[test]
+    fn kept_logs_are_copied_capped_and_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: dir.path().into(),
+        };
+        let run = dir.path().join("run").join("ab12cd34");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join(LOG_FILE), "  0.001 started\n").unwrap();
+        fs::write(
+            run.join("serial.log"),
+            vec![b'x'; (LOG_COPY_LIMIT + 10) as usize],
+        )
+        .unwrap();
+        fs::write(run.join("disk.qcow2"), "not a log").unwrap();
+        keep_start_logs(&paths, &run, "ab12cd34");
+        let kept = paths.logs().join("ab12cd34");
+        assert_eq!(
+            fs::read_to_string(kept.join(LOG_FILE)).unwrap(),
+            "  0.001 started\n"
+        );
+        assert_eq!(
+            fs::metadata(kept.join("serial.log")).unwrap().len(),
+            LOG_COPY_LIMIT
+        );
+        assert!(!kept.join("disk.qcow2").exists(), "only logs are kept");
+
+        for n in 0..KEPT_LOGS + 2 {
+            let id = format!("0000000{n}");
+            let other = dir.path().join("run").join(&id);
+            fs::create_dir_all(&other).unwrap();
+            fs::write(other.join(LOG_FILE), "x").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            keep_start_logs(&paths, &other, &id);
+        }
+        let left = fs::read_dir(paths.logs()).unwrap().count();
+        assert_eq!(left, KEPT_LOGS);
+        assert!(!kept.exists(), "the oldest went first");
+    }
 }
