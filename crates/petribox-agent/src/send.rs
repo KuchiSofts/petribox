@@ -43,6 +43,13 @@ fn open_plain(at: &Path) -> io::Result<File> {
         let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
         options.custom_flags(flags.bits() as i32);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link or junction is opened as
+        // itself, which is then not a plain file and is skipped.
+        options.custom_flags(0x0020_0000);
+    }
     options.open(at)
 }
 
@@ -306,6 +313,37 @@ mod tests {
                     code: ErrorCode::BadPath,
                     ..
                 }))
+            ),
+            "{got:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_never_followed() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"s").unwrap();
+        let top = home.path().join("d");
+        std::fs::create_dir(&top).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(top.join("j"))
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(top.join("j").join("secret").is_file());
+        let got = collect(home.path(), "d");
+        assert_eq!(got, vec![item("d", true, 0), Sent::Msg(GuestMsg::Ok)]);
+        let got = collect(home.path(), "d/j/secret");
+        assert!(
+            matches!(
+                got.as_slice(),
+                [Sent::Msg(GuestMsg::Error {
+                    code: ErrorCode::BadPath,
+                    ..
+                })]
             ),
             "{got:?}"
         );

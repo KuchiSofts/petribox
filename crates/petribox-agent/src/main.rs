@@ -1,7 +1,7 @@
 //! The Petribox guest agent. It runs as the desktop user, talks to the
 //! host over the virtio serial port, receives copies onto the Desktop,
-//! runs programs the host asks for and reports CPU and memory use. It
-//! never sends a guest file to the host, and never asks the host for
+//! runs programs the host asks for, sends files the host asks for and
+//! reports CPU and memory use. It only answers; it never asks the host for
 //! anything.
 #![forbid(unsafe_code)]
 
@@ -13,8 +13,119 @@ fn main() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn main() {
+    if let Err(error) = windows::run() {
+        eprintln!("petribox-agent: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn main() {}
+
+#[cfg(windows)]
+mod windows {
+    use petribox_agent::serve::{Guest, serve};
+    use petribox_agent::{stats, win};
+    use petribox_proto::{
+        AgentFacts, Frame, GuestMsg, GuestStats, MAGIC_LINE, ProcSample, VERSION, encode,
+        write_frame,
+    };
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// The virtio serial port named `petribox.agent`, as the vioserial
+    /// driver shows it.
+    const PORT: &str = r"\\.\Global\petribox.agent";
+
+    fn home() -> PathBuf {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\tester"))
+    }
+
+    fn desktop() -> PathBuf {
+        let desktop = home().join("Desktop");
+        let _ = std::fs::create_dir_all(&desktop);
+        desktop
+    }
+
+    fn sample(desktop: &Path) -> GuestStats {
+        let before = win::system_times();
+        std::thread::sleep(Duration::from_millis(200));
+        let cpu_percent = match (before, win::system_times()) {
+            (Some(a), Some(b)) => stats::windows_cpu_percent(a, b),
+            _ => 0.0,
+        };
+        let (mem_used_kb, mem_total_kb) = win::memory_kb();
+        GuestStats {
+            cpu_percent,
+            mem_used_kb,
+            mem_total_kb,
+            disk_free_kb: win::disk_free_kb(desktop),
+        }
+    }
+
+    /// One reading of process `pid`, over 200 ms.
+    fn proc_sample(pid: u32) -> ProcSample {
+        let began = Instant::now();
+        let before = win::process_use(pid);
+        std::thread::sleep(Duration::from_millis(200));
+        match (before, win::process_use(pid)) {
+            (Some((b, _)), Some((a, rss_kb))) => ProcSample {
+                pid,
+                alive: true,
+                cpu_percent: stats::windows_proc_cpu_percent(b, a, began.elapsed().as_secs_f32()),
+                rss_kb,
+            },
+            _ => ProcSample {
+                pid,
+                alive: false,
+                cpu_percent: 0.0,
+                rss_kb: 0,
+            },
+        }
+    }
+
+    fn open_port() -> io::Result<File> {
+        OpenOptions::new().read(true).write(true).open(PORT)
+    }
+
+    pub fn run() -> io::Result<()> {
+        // Synchronous I/O on one file object is done one call at a time, so
+        // a read that waits for the host would hold up every write. Reading
+        // and writing get a handle each.
+        let reader = open_port()?;
+        let mut port = open_port()?;
+        let desktop = desktop();
+        port.write_all(format!("{MAGIC_LINE}\n").as_bytes())?;
+        let (used_kb, mem_kb) = win::memory_kb();
+        let facts = AgentFacts {
+            cpus: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+            mem_kb,
+            used_kb,
+            // Petribox gives a Windows guest one network card.
+            nics: 1,
+            cpu_name: win::cpu_name(),
+        };
+        let hello = GuestMsg::Hello {
+            version: VERSION,
+            facts,
+        };
+        write_frame(&mut port, &Frame::Msg(encode(&hello)))?;
+        let for_stats = desktop.clone();
+        let guest = Guest {
+            home: home(),
+            desktop,
+            stats: Box::new(move || sample(&for_stats)),
+            proc_sample: Box::new(proc_sample),
+        };
+        serve(reader, port, guest)
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
