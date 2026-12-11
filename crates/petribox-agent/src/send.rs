@@ -27,10 +27,23 @@ enum Stop {
     Failed(ErrorCode, String),
 }
 
-impl From<io::Error> for Stop {
-    fn from(e: io::Error) -> Stop {
-        Stop::Failed(ErrorCode::Io, e.to_string())
+/// An I/O error, with the name of the entry it happened on.
+fn io_failed(name: &str) -> impl Fn(io::Error) -> Stop + '_ {
+    move |e| Stop::Failed(ErrorCode::Io, format!("{name}: {e}"))
+}
+
+/// Opens a file for reading without following a link, and without
+/// waiting on a pipe that took its place since it was listed.
+fn open_plain(at: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(flags.bits() as i32);
     }
+    options.open(at)
 }
 
 struct Sender<'a> {
@@ -58,16 +71,31 @@ impl Sender<'_> {
     /// special files are skipped.
     fn entry(&mut self, at: &Path, name: &str) -> Result<(), Stop> {
         self.check_cancel()?;
-        let kind = fs::symlink_metadata(at)?.file_type();
+        let kind = fs::symlink_metadata(at)
+            .map_err(io_failed(name))?
+            .file_type();
         if kind.is_dir() {
             self.put(Sent::Msg(GuestMsg::FetchItem {
                 path: name.into(),
                 dir: true,
                 size: 0,
             }))?;
-            let mut names: Vec<String> = fs::read_dir(at)?
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect();
+            let mut names = Vec::new();
+            for entry in fs::read_dir(at).map_err(io_failed(name))? {
+                let raw = entry.map_err(io_failed(name))?.file_name();
+                // A name that is not UTF-8 cannot be sent, and leaving it
+                // out would give a copy that looks whole but is not.
+                let child = raw.into_string().map_err(|raw| {
+                    Stop::Failed(
+                        ErrorCode::BadPath,
+                        format!(
+                            "{name} holds a name that is not UTF-8: {}",
+                            raw.to_string_lossy()
+                        ),
+                    )
+                })?;
+                names.push(child);
+            }
             names.sort();
             for child in names {
                 self.entry(&at.join(&child), &format!("{name}/{child}"))?;
@@ -81,8 +109,13 @@ impl Sender<'_> {
     }
 
     fn file(&mut self, at: &Path, name: &str) -> Result<(), Stop> {
-        let mut file = File::open(at)?;
-        let size = file.metadata()?.len();
+        let mut file = open_plain(at).map_err(io_failed(name))?;
+        let meta = file.metadata().map_err(io_failed(name))?;
+        if !meta.is_file() {
+            // It was swapped for something else since it was listed.
+            return Ok(());
+        }
+        let size = meta.len();
         self.put(Sent::Msg(GuestMsg::FetchItem {
             path: name.into(),
             dir: false,
@@ -99,6 +132,12 @@ impl Sender<'_> {
             hash.update(&chunk);
             left -= chunk.len() as u64;
             self.put(Sent::Chunk(chunk))?;
+        }
+        if file.read(&mut [0u8; 1]).map_err(io_failed(name))? != 0 {
+            return Err(Stop::Failed(
+                ErrorCode::Io,
+                format!("{name} changed while it was copied"),
+            ));
         }
         let sha256 = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         self.put(Sent::Msg(GuestMsg::FileEnd { sha256 }))
@@ -133,7 +172,7 @@ pub fn send(home: &Path, rel: &str, cancel: &AtomicBool, out: &mut dyn FnMut(Sen
                     ErrorCode::NotFound,
                     format!("{rel} does not exist"),
                 )),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(io_failed(rel)(e)),
                 Ok(_) => sender.entry(&at, parts[parts.len() - 1]),
             }
         }
@@ -246,6 +285,27 @@ mod tests {
                     code: ErrorCode::BadPath,
                     ..
                 })]
+            ),
+            "{got:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_fails_the_copy() {
+        use std::os::unix::ffi::OsStrExt;
+        let home = tempfile::tempdir().unwrap();
+        let top = home.path().join("d");
+        std::fs::create_dir(&top).unwrap();
+        std::fs::write(top.join(std::ffi::OsStr::from_bytes(b"bad\xff")), b"x").unwrap();
+        let got = collect(home.path(), "d");
+        assert!(
+            matches!(
+                got.last(),
+                Some(Sent::Msg(GuestMsg::Error {
+                    code: ErrorCode::BadPath,
+                    ..
+                }))
             ),
             "{got:?}"
         );
