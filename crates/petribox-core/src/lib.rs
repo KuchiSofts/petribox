@@ -14,5 +14,6 @@ pub mod paths;
 pub mod rundir;
 pub mod spec;
 pub mod supervisor;
+pub mod text;
 
 pub use error::{Error, Result};
