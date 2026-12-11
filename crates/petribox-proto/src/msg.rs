@@ -83,6 +83,18 @@ pub enum GuestMsg {
         timed_out: bool,
     },
     Proc(ProcSample),
+    /// One entry of a fetch: a folder, or a file whose `size` bytes follow
+    /// in `Chunk` frames and then `FileEnd`. `path` starts with the name of
+    /// what was asked for, and a folder comes before what is in it.
+    FetchItem {
+        path: String,
+        dir: bool,
+        size: u64,
+    },
+    /// The SHA-256 of the file just sent, as 64 hex digits.
+    FileEnd {
+        sha256: String,
+    },
 }
 
 /// What the host sends. No message asks the host for anything.
@@ -117,6 +129,13 @@ pub enum HostMsg {
     ProcStats {
         pid: u32,
     },
+    /// Send the file or folder at `path`, relative to the desktop user's
+    /// home, to the host. Since version 3.
+    FetchBegin {
+        path: String,
+    },
+    /// Stop sending; the agent answers `Error` or `Ok` and sends no more.
+    FetchCancel,
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
@@ -219,6 +238,32 @@ mod tests {
                 cpu_percent: 99.5,
                 rss_kb: 1024,
             }),
+        ];
+        for m in guest {
+            assert_eq!(decode::<GuestMsg>(&encode(&m)).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn copy_out_messages_round_trip() {
+        let host = [
+            HostMsg::FetchBegin {
+                path: "Desktop/report".into(),
+            },
+            HostMsg::FetchCancel,
+        ];
+        for m in host {
+            assert_eq!(decode::<HostMsg>(&encode(&m)).unwrap(), m);
+        }
+        let guest = [
+            GuestMsg::FetchItem {
+                path: "report/a.txt".into(),
+                dir: false,
+                size: 12,
+            },
+            GuestMsg::FileEnd {
+                sha256: "ab".repeat(32),
+            },
         ];
         for m in guest {
             assert_eq!(decode::<GuestMsg>(&encode(&m)).unwrap(), m);
