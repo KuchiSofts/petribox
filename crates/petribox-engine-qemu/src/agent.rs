@@ -424,11 +424,18 @@ impl<S: Read + Write + Send> AgentHandle for AgentLink<S> {
         })?;
         let pid = match link.recv(ANSWER_TIMEOUT)? {
             GuestMsg::RunStarted { pid } => pid,
-            GuestMsg::Error { detail, .. } => {
-                return Err(Error::Engine(format!(
-                    "the sandbox could not start the program: {}",
-                    plain(&detail)
-                )));
+            GuestMsg::Error { code, detail } => {
+                let program = request.argv.first().map(|p| plain(p)).unwrap_or_default();
+                return Err(Error::CannotStart(match code {
+                    ErrorCode::NotFound => format!(
+                        "The sandbox has no program named {program}. Check the name, or give its full path."
+                    ),
+                    ErrorCode::BadPath => format!(
+                        "--cwd must name a folder inside the guest user's home, such as Desktop ({}).",
+                        plain(&detail)
+                    ),
+                    _ => format!("The sandbox could not start {program}: {}.", plain(&detail)),
+                }));
             }
             _ => return Err(bad_answer("an answer out of turn")),
         };
@@ -650,6 +657,29 @@ mod tests {
         assert_eq!(report.code, Some(4));
         assert_eq!(started, Some(report.pid));
         assert!(!report.timed_out && !report.output_cut);
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_is_named_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = serving_guest(dir.path());
+        let missing = link.run(&request(vec!["no-such-program-x".into()]), &mut |_| true);
+        match missing {
+            Err(Error::CannotStart(text)) => assert!(
+                text.starts_with("The sandbox has no program named no-such-program-x"),
+                "{text}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        let mut outside = request(shell("echo hi"));
+        outside.cwd = Some("../../etc".into());
+        match link.run(&outside, &mut |_| true) {
+            Err(Error::CannotStart(text)) => assert!(
+                text.starts_with("--cwd must name a folder inside the guest user's home"),
+                "{text}"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

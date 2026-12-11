@@ -157,5 +157,11 @@ fn start(
             }
         }
     });
-    run::start(argv, &dir, timeout, tx).map_err(|e| error(ErrorCode::Io, e.to_string()))
+    run::start(argv, &dir, timeout, tx).map_err(|e| {
+        let code = match e.kind() {
+            std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+            _ => ErrorCode::Io,
+        };
+        error(code, e.to_string())
+    })
 }
