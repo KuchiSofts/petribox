@@ -110,6 +110,7 @@ impl Engine for FakeEngine {
             born: Instant::now(),
             reported: false,
             stopped: false,
+            cut_short: Arc::new(AtomicBool::new(false)),
         }))
     }
 }
@@ -119,6 +120,7 @@ struct FakeVm {
     born: Instant,
     reported: bool,
     stopped: bool,
+    cut_short: Arc<AtomicBool>,
 }
 
 fn facts() -> GuestFacts {
@@ -179,9 +181,16 @@ impl Vm for FakeVm {
         Ok(())
     }
 
+    fn cut_short(&self) -> Arc<AtomicBool> {
+        self.cut_short.clone()
+    }
+
     fn shutdown(&mut self, mode: ShutdownMode) -> Result<()> {
         self.engine.shutdowns.lock().unwrap().push(mode);
-        thread::sleep(self.engine.shutdown_takes);
+        let until = Instant::now() + self.engine.shutdown_takes;
+        while Instant::now() < until && !self.cut_short.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(20));
+        }
         self.stopped = true;
         Ok(())
     }
@@ -944,6 +953,28 @@ fn status_answers_while_a_kept_sandbox_closes() {
         [ShutdownMode::Graceful {
             wait: GRACEFUL_WAIT
         }]
+    );
+}
+
+#[test]
+fn a_forced_stop_cuts_a_clean_shutdown_short() {
+    let paths = setup();
+    let eng = FakeEngine {
+        shutdown_takes: Duration::from_secs(8),
+        ..FakeEngine::ready_forever(50)
+    };
+    let began = std::cell::Cell::new(None);
+    while_running(&paths, &eng, kept("box-1"), || {
+        let id = wait_for_state(&paths, State::Ready);
+        ask(&paths, &id, &Request::Stop { force: false }).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        ask(&paths, &id, &Request::Stop { force: true }).unwrap();
+        began.set(Some(Instant::now()));
+    });
+    let took = began.get().unwrap().elapsed();
+    assert!(
+        took < Duration::from_secs(3),
+        "the forced stop waited {took:?}"
     );
 }
 

@@ -9,6 +9,7 @@ use petribox_proto::GuestStats;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// What an engine can do, so a request for something it cannot do is
@@ -83,6 +84,10 @@ pub trait Vm: Send {
 
     /// Returns once the engine process is gone.
     fn shutdown(&mut self, mode: ShutdownMode) -> Result<()>;
+
+    /// A flag another thread sets to cut a graceful `shutdown` short: the
+    /// wait for the guest ends at once and the engine is ended.
+    fn cut_short(&self) -> Arc<AtomicBool>;
 }
 
 /// The guest agent of a running sandbox. Calls from several threads take

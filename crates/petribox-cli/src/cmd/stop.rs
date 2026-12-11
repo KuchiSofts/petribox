@@ -44,6 +44,15 @@ fn wait_until_gone(paths: &DataPaths, id: &str, limit: Duration) -> Result<()> {
     Ok(())
 }
 
+/// What `petri stop` prints while a kept sandbox's guest shuts down.
+fn closing_note(id: &str) -> String {
+    format!(
+        "Waiting for {id} to shut down and save its data (up to {} s). \
+         To end it now, run: petri stop {id} --force\n",
+        GRACEFUL_WAIT.as_secs()
+    )
+}
+
 pub fn run(args: &Args) -> Result<bool> {
     let paths = data_paths()?;
     sweep(&paths, LOCKLESS_GRACE)?;
@@ -71,6 +80,9 @@ pub fn run(args: &Args) -> Result<bool> {
     }
     for (id, waits_for_guest) in &closing {
         let limit = if *waits_for_guest {
+            if !args.json {
+                output::say(&closing_note(id));
+            }
             GRACEFUL_WAIT + CLOSE_LIMIT
         } else {
             CLOSE_LIMIT
@@ -89,4 +101,16 @@ pub fn run(args: &Args) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_closing_note_names_the_way_out() {
+        let note = closing_note("box-1");
+        assert!(note.contains("petri stop box-1 --force"), "{note}");
+        assert!(note.contains("90 s"), "{note}");
+    }
 }

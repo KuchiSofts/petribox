@@ -209,6 +209,7 @@ impl QemuEngine {
                 port,
                 agent: None,
                 _net: net,
+                cut_short: Arc::new(AtomicBool::new(false)),
             }),
             // QEMU can open its socket and then end, for example when the
             // accelerator is missing. Its own words say more than ours.
@@ -349,6 +350,7 @@ pub struct QemuVm {
     port: GuestPort<UnixStream>,
     agent: Option<Arc<AgentLink<UnixStream>>>,
     _net: Option<Network>,
+    cut_short: Arc<AtomicBool>,
 }
 
 impl QemuVm {
@@ -413,13 +415,20 @@ impl Vm for QemuVm {
         self.qmp.execute("screendump", Some(arguments)).map(|_| ())
     }
 
+    fn cut_short(&self) -> Arc<AtomicBool> {
+        self.cut_short.clone()
+    }
+
     fn shutdown(&mut self, mode: ShutdownMode) -> Result<()> {
         if let ShutdownMode::Graceful { wait } = mode {
             // Presses the guest's power button. A guest that ignores it is
             // ended below like any other.
             let _ = self.qmp.execute("system_powerdown", None);
-            if self.ended_within(wait)? {
-                return Ok(());
+            let deadline = Instant::now() + wait;
+            while !self.cut_short.load(Ordering::SeqCst) && Instant::now() < deadline {
+                if self.ended_within(POLL * 5)? {
+                    return Ok(());
+                }
             }
         }
         let _ = self.qmp.execute("quit", None);

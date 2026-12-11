@@ -390,6 +390,7 @@ fn shut_down(
     listener: &Listener,
     session: &mut Session,
 ) -> Result<()> {
+    let cut_short = vm.cut_short();
     thread::scope(|scope| {
         let closer = scope.spawn(move || vm.shutdown(mode));
         while !closer.is_finished() {
@@ -397,6 +398,11 @@ fn shut_down(
                 continue;
             };
             match request {
+                Request::Stop { force: true } => {
+                    session.log.line("asked to stop at once while closing");
+                    cut_short.store(true, Ordering::SeqCst);
+                    caller.reply(&Ok(session.current()));
+                }
                 Request::Status | Request::Stop { .. } => caller.reply(&Ok(session.current())),
                 Request::Screenshot { .. } | Request::Stats | Request::CopyIn { .. } => {
                     caller.reply::<Status>(&Err(Error::Engine("the sandbox is closing".into())));
