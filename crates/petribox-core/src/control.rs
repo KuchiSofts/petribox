@@ -397,6 +397,8 @@ fn default_network() -> NetworkMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::GuestFacts;
+    use crate::spec::GuestOs;
 
     #[test]
     fn a_request_sent_one_byte_at_a_time_is_cut_off() {
@@ -423,8 +425,6 @@ mod tests {
         );
         client.join().unwrap();
     }
-    use crate::engine::GuestFacts;
-    use crate::spec::GuestOs;
 
     fn status() -> Status {
         Status {

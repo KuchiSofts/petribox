@@ -426,7 +426,8 @@ impl Vm for QemuVm {
             let _ = self.qmp.execute("system_powerdown", None);
             let deadline = Instant::now() + wait;
             while !self.cut_short.load(Ordering::SeqCst) && Instant::now() < deadline {
-                if self.ended_within(POLL * 5)? {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if self.ended_within((POLL * 5).min(left))? {
                     return Ok(());
                 }
             }

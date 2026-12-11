@@ -175,8 +175,13 @@ pub fn check_sandbox_name(name: &str) -> Result<()> {
         && name.len() <= MAX_SANDBOX_NAME
         && name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !is_device_name(name);
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if valid && is_device_name(name) {
+        return Err(Error::config(
+            "name",
+            format!("{name} is reserved by Windows (like con, nul, com1); pick another name"),
+        ));
+    }
     if valid {
         return Ok(());
     }
@@ -526,6 +531,8 @@ mode = \"host\"",
         let devices = [
             "con", "aux", "prn", "nul", "com1", "com9", "lpt1", "lpt9", "com0", "lpt0",
         ];
+        let said = check_sandbox_name("com1").unwrap_err().to_string();
+        assert!(said.contains("reserved by Windows"), "{said}");
         for name in bad.into_iter().chain(devices) {
             let result = check_sandbox_name(name);
             assert!(
