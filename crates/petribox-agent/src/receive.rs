@@ -252,7 +252,15 @@ impl Drop for Receiver {
 }
 
 fn temp_name(name: &str) -> String {
-    format!(".{name}.petribox-part")
+    // A short fixed-length name, so a file at Linux's 255-byte limit can still
+    // be written under a temporary name in the same folder.
+    let hash = Sha256::digest(name.as_bytes());
+    let mut out = String::from(".petribox-part-");
+    for byte in &hash[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn is_plain_dir(path: &Path) -> bool {
@@ -544,7 +552,11 @@ mod tests {
             size: 3,
         }));
         r.handle(Frame::Chunk(b"abc".to_vec()));
-        assert_eq!(entries(dir.path()), [".f.txt.petribox-part"]);
+        let during = entries(dir.path());
+        assert!(
+            during.len() == 1 && during[0].starts_with(".petribox-part-"),
+            "{during:?}"
+        );
         assert_eq!(
             r.handle(msg(HostMsg::FileEnd {
                 sha256: sum(b"abc")
@@ -552,6 +564,28 @@ mod tests {
             Some(GuestMsg::Ok)
         );
         assert_eq!(entries(dir.path()), ["f.txt"]);
+    }
+
+    #[test]
+    fn a_name_of_the_longest_allowed_length_is_written() {
+        let (dir, mut r) = setup();
+        let name = "a".repeat(250);
+        r.handle(msg(HostMsg::CopyBegin { name: name.clone() }));
+        assert_eq!(
+            r.handle(msg(HostMsg::FileBegin {
+                path: name.clone(),
+                size: 3,
+            })),
+            Some(GuestMsg::Ok)
+        );
+        r.handle(Frame::Chunk(b"abc".to_vec()));
+        assert_eq!(
+            r.handle(msg(HostMsg::FileEnd {
+                sha256: sum(b"abc")
+            })),
+            Some(GuestMsg::Ok)
+        );
+        assert_eq!(entries(dir.path()), [name]);
     }
 
     #[test]

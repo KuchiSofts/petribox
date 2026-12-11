@@ -50,9 +50,10 @@ pub fn check_relative(path: &str) -> Result<Vec<&str>, PathError> {
 }
 
 /// `name`, or the first of "name (2)", "name (3)" ... that `taken` says is
-/// free. Files get the number before their last extension.
+/// free. Files get the number before their last extension. The result always
+/// fits within `MAX_NAME` UTF-8 bytes, cut on a character boundary.
 pub fn unique_name(name: &str, taken: impl Fn(&str) -> bool, is_dir: bool) -> String {
-    if !taken(name) {
+    if !taken(name) && name.len() <= MAX_NAME {
         return name.to_string();
     }
     // A leading dot starts a hidden name, not an extension.
@@ -61,9 +62,35 @@ pub fn unique_name(name: &str, taken: impl Fn(&str) -> bool, is_dir: bool) -> St
         _ => (name, ""),
     };
     (2u64..)
-        .map(|n| format!("{stem} ({n}){ext}"))
+        .map(|n| numbered_name(stem, ext, n))
         .find(|candidate| !taken(candidate))
         .expect("some number is free")
+}
+
+/// Builds `{stem} ({n}){ext}` cut cleanly to at most `MAX_NAME` bytes.
+fn numbered_name(stem: &str, ext: &str, n: u64) -> String {
+    let suffix = format!(" ({n})");
+    if stem.len() + suffix.len() + ext.len() <= MAX_NAME {
+        return format!("{stem}{suffix}{ext}");
+    }
+    if suffix.len() + ext.len() <= MAX_NAME {
+        let keep = cut_utf8(stem, MAX_NAME - suffix.len() - ext.len());
+        return format!("{keep}{suffix}{ext}");
+    }
+    let keep = cut_utf8(stem, MAX_NAME.saturating_sub(suffix.len()));
+    format!("{keep}{suffix}")
+}
+
+/// The longest prefix of `text` that fits in `max_bytes` on a UTF-8 boundary.
+fn cut_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 #[cfg(test)]
@@ -120,5 +147,35 @@ mod tests {
             "archive.tar (2).gz"
         );
         assert_eq!(unique_name("v1.2", |n| n == "v1.2", true), "v1.2 (2)");
+        // A second copy of a name at the limit stays within it, cut on a
+        // letter, never inside one.
+        let long = format!("{}.txt", "א".repeat(125));
+        assert_eq!(long.len(), 254);
+        let second = unique_name(&long, |n| n == long, false);
+        assert!(second.len() <= MAX_NAME, "{}", second.len());
+        assert!(second.ends_with(" (2).txt"), "{second}");
+        assert!(second.starts_with("אא"));
+        let folder = "b".repeat(255);
+        let second = unique_name(&folder, |n| n == folder, true);
+        assert_eq!(second.len(), MAX_NAME);
+        assert!(second.ends_with(" (2)"));
+    }
+
+    #[test]
+    fn unique_name_caps_long_extensions_and_four_byte_utf8() {
+        // Extension alone near the limit still produces a valid <= 255 byte name.
+        let long_ext = format!("a.{}", "x".repeat(253));
+        assert_eq!(long_ext.len(), MAX_NAME);
+        let second = unique_name(&long_ext, |n| n == long_ext, false);
+        assert!(second.len() <= MAX_NAME, "{}", second.len());
+        assert!(second.contains(" (2)"));
+
+        // 4-byte emoji characters never split across UTF-8 boundaries.
+        let emojis = format!("{}.md", "🦀".repeat(63));
+        assert_eq!(emojis.len(), 255);
+        let copy = unique_name(&emojis, |n| n == emojis, false);
+        assert!(copy.len() <= MAX_NAME, "{}", copy.len());
+        assert!(copy.ends_with(" (2).md"));
+        assert!(copy.starts_with('🦀'));
     }
 }
