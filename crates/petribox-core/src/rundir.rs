@@ -30,6 +30,21 @@ pub struct RunDir {
     lock: File,
 }
 
+/// A socket path must be plain text and short enough for Unix sockets.
+fn check_socket_path(path: &Path) -> Result<()> {
+    let Some(text) = path.to_str() else {
+        return Err(Error::config(
+            "data folder",
+            "its path has characters Windows allows but sockets cannot use; \
+             set PETRIBOX_HOME to a folder with plain letters",
+        ));
+    };
+    if text.len() > SOCKET_PATH_LIMIT {
+        return Err(Error::PathTooLong(text.len()));
+    }
+    Ok(())
+}
+
 impl RunDir {
     /// Makes `<data>/run/<id>` with a new 8 digit hex id, readable by the
     /// current user only, and takes its lock.
@@ -65,10 +80,7 @@ impl RunDir {
     /// The path of a Unix socket in this folder.
     pub fn socket(&self, name: &str) -> Result<PathBuf> {
         let path = self.path.join(format!("{name}.sock"));
-        let bytes = path.to_string_lossy().len();
-        if bytes > SOCKET_PATH_LIMIT {
-            return Err(Error::PathTooLong(bytes));
-        }
+        check_socket_path(&path)?;
         Ok(path)
     }
 
@@ -334,6 +346,17 @@ mod tests {
         drop(held);
         assert_eq!(sweep(&p, Duration::ZERO).unwrap(), ["deadbeef"]);
         assert!(!dead.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_socket_path_that_is_not_text_is_refused_up_front() {
+        use std::os::windows::ffi::OsStringExt;
+        // A lone surrogate: a valid Windows file name, not valid UTF-8.
+        let odd = std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x62]);
+        let error = check_socket_path(&PathBuf::from("C:/data").join(odd)).unwrap_err();
+        assert_eq!(error.code(), "config", "{error}");
+        assert!(check_socket_path(Path::new("C:/data/run/ab12cd34/qmp.sock")).is_ok());
     }
 
     #[test]
