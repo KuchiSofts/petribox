@@ -128,7 +128,13 @@ impl<S: Read + Write> Link<S> {
                 .map_or(plan.items.len(), |n| index + 1 + n);
             self.send(&HostMsg::CopyBegin { name: top.clone() })?;
             let picked = match self.recv(ANSWER_TIMEOUT)? {
-                GuestMsg::Started { name } => name,
+                GuestMsg::Started { name } if is_plain_name(&name) => name,
+                GuestMsg::Started { .. } => {
+                    self.cancel();
+                    return Err(Error::Engine(
+                        "the sandbox picked a name that is not plain text".into(),
+                    ));
+                }
                 other => return Err(refusal(other)),
             };
             for item in &plan.items[index..end] {
@@ -180,6 +186,14 @@ impl<S: Read + Write> Link<S> {
         }
         Ok(report)
     }
+}
+
+/// A name the guest picked is shown on the host, so it must be one plain
+/// file name with no control or text-direction characters.
+fn is_plain_name(name: &str) -> bool {
+    let direction = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    petribox_proto::path::check_relative(name).is_ok_and(|parts| parts.len() == 1)
+        && !name.chars().any(|c| c.is_control() || direction(c))
 }
 
 impl<S: Read + Write + Send> AgentHandle for AgentLink<S> {
@@ -385,6 +399,63 @@ mod tests {
         let error = link.copy_in(&p, &mut |_| true).unwrap_err().to_string();
         assert!(!error.contains('\u{1b}'), "{error:?}");
         assert!(link.stats().is_ok());
+    }
+
+    /// A guest that answers CopyBegin with `name` and agrees to the rest.
+    fn lying_guest(dir: &Path, name: &'static str) -> AgentLink<UnixStream> {
+        let sock = dir.join("liar.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut reader = FrameReader::new(stream);
+            while let Ok(Some(frame)) = reader.read_frame() {
+                let answer = match &frame {
+                    Frame::Chunk(_) => continue,
+                    Frame::Msg(b) => match decode::<HostMsg>(b) {
+                        Ok(HostMsg::CopyBegin { .. }) => GuestMsg::Started { name: name.into() },
+                        _ => GuestMsg::Ok,
+                    },
+                };
+                write_frame(&mut out, &Frame::Msg(encode(&answer))).unwrap();
+            }
+        });
+        let stream = UnixStream::connect(&sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        AgentLink::new(stream, Vec::new())
+    }
+
+    #[test]
+    fn a_name_the_guest_picks_must_be_plain_text() {
+        let host = tempfile::tempdir().unwrap();
+        fs::write(host.path().join("f"), "x").unwrap();
+        let p = plan(&[host.path().join("f")]).unwrap();
+        for (i, bad) in [
+            "\u{1b}]52;c;aGk=\u{7}f",
+            "f\u{9b}31m",
+            "../f",
+            "a/f",
+            "",
+            "f\u{202e}txt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = host.path().join(format!("liar{i}"));
+            fs::create_dir(&dir).unwrap();
+            let link = lying_guest(&dir, bad);
+            let result = link.copy_in(&p, &mut |_| true);
+            let Err(error) = result else {
+                panic!("{bad:?} was accepted: {result:?}");
+            };
+            let error = error.to_string();
+            assert!(
+                !error.chars().any(char::is_control),
+                "{bad:?} leaked: {error:?}"
+            );
+        }
     }
 
     fn walk(dir: &Path) -> Vec<String> {
