@@ -167,16 +167,16 @@ fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSp
     })
 }
 
-/// Reads sizes such as `512M` or `4G` and returns mebibytes.
 /// Checks the name of a sandbox that keeps its data. The name becomes a
 /// folder name, so nothing that could point outside the sandboxes folder is
-/// allowed.
+/// allowed, and no name Windows reads as a device (`con`, `com1` ...).
 pub fn check_sandbox_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name.len() <= MAX_SANDBOX_NAME
         && name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !is_device_name(name);
     if valid {
         return Ok(());
     }
@@ -186,6 +186,16 @@ pub fn check_sandbox_name(name: &str) -> Result<()> {
     ))
 }
 
+/// A name Windows treats as a device in any folder.
+fn is_device_name(name: &str) -> bool {
+    match name.as_bytes() {
+        b"con" | b"aux" | b"prn" | b"nul" => true,
+        [b'c', b'o', b'm', d] | [b'l', b'p', b't', d] => d.is_ascii_digit(),
+        _ => false,
+    }
+}
+
+/// Reads sizes such as `512M` or `4G` and returns mebibytes.
 pub fn parse_memory(s: &str) -> Result<u64> {
     let bad = || {
         Error::config(
@@ -495,7 +505,16 @@ mode = \"host\"",
     #[test]
     fn sandbox_names() {
         let longest = "x".repeat(32);
-        for good in ["a", "box-1", "0", longest.as_str()] {
+        for good in [
+            "a",
+            "box-1",
+            "0",
+            "con1",
+            "com10",
+            "lpt",
+            "console",
+            longest.as_str(),
+        ] {
             assert!(check_sandbox_name(good).is_ok(), "{good}");
         }
         let too_long = "x".repeat(33);
@@ -504,7 +523,10 @@ mode = \"host\"",
         let bad = [
             "", "My Box", "..", "a/b", "box_1", &backslash, &not_ascii, &too_long,
         ];
-        for name in bad {
+        let devices = [
+            "con", "aux", "prn", "nul", "com1", "com9", "lpt1", "lpt9", "com0", "lpt0",
+        ];
+        for name in bad.into_iter().chain(devices) {
             let result = check_sandbox_name(name);
             assert!(
                 matches!(result, Err(Error::Config { field, .. }) if field == "name"),
