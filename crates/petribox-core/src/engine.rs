@@ -1,11 +1,11 @@
 //! The interface every virtual machine engine implements. The supervisor
 //! knows a sandbox only through these two traits.
 
-use crate::Result;
 use crate::dropplan::{CopyReport, DropPlan};
 use crate::rundir::RunDir;
 use crate::spec::VmSpec;
-use petribox_proto::GuestStats;
+use crate::{Error, Result};
+use petribox_proto::{GuestStats, ProcSample};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -98,4 +98,66 @@ pub trait AgentHandle: Send + Sync {
     /// so far and returns `false` to cancel, which gives `Error::Cancelled`.
     fn copy_in(&self, plan: &DropPlan, progress: &mut dyn FnMut(u64) -> bool)
     -> Result<CopyReport>;
+
+    /// Runs a program in the guest. `on` hears it start, each piece of its
+    /// output and a tick about every quarter second; it returns `false` to
+    /// end the program. Stats and process readings still answer meanwhile.
+    fn run(
+        &self,
+        request: &RunRequest,
+        on: &mut dyn FnMut(RunEvent<'_>) -> bool,
+    ) -> Result<RunReport> {
+        let _ = (request, on);
+        Err(Error::Unsupported(
+            "running programs in this sandbox".into(),
+        ))
+    }
+
+    /// CPU and memory of guest process `pid`, read over about 200 ms.
+    fn proc_stats(&self, pid: u32) -> Result<ProcSample> {
+        let _ = pid;
+        Err(Error::Unsupported(
+            "reading processes in this sandbox".into(),
+        ))
+    }
+}
+
+/// A program to run in a guest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunRequest {
+    /// The program and its arguments.
+    pub argv: Vec<String>,
+    /// A folder relative to the guest user's home; the home when `None`.
+    pub cwd: Option<String>,
+    /// The guest ends the program after this many seconds.
+    pub timeout_s: u32,
+    /// Past this much output the program is ended and the rest dropped.
+    pub max_output: u64,
+}
+
+/// The default time limit of a program run in a guest.
+pub const RUN_TIMEOUT_S: u32 = 600;
+/// The default output limit of a program run in a guest.
+pub const RUN_MAX_OUTPUT: u64 = 16 * 1024 * 1024;
+
+/// How a program run in a guest ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunReport {
+    pub pid: u32,
+    /// Its exit code, when it ended by itself.
+    pub code: Option<i32>,
+    /// The signal that ended it, on Linux guests.
+    pub signal: Option<i32>,
+    /// It ran past its time limit and was ended.
+    pub timed_out: bool,
+    /// It printed more than the output limit and was ended.
+    pub output_cut: bool,
+}
+
+/// What a running program did, for `AgentHandle::run`'s callback.
+#[derive(Debug, PartialEq)]
+pub enum RunEvent<'a> {
+    Started { pid: u32 },
+    Output { err: bool, text: &'a str },
+    Tick,
 }

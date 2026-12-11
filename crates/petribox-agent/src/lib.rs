@@ -5,4 +5,5 @@
 pub mod facts;
 pub mod receive;
 pub mod run;
+pub mod serve;
 pub mod stats;
