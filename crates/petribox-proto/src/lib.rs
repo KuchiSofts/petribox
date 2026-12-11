@@ -9,14 +9,18 @@ pub mod msg;
 pub mod path;
 
 pub use frame::{Frame, FrameReader, ProtoError, take_frame, write_frame};
-pub use msg::{AgentFacts, ErrorCode, GuestMsg, GuestStats, HostMsg, decode, encode};
+pub use msg::{AgentFacts, ErrorCode, GuestMsg, GuestStats, HostMsg, ProcSample, decode, encode};
 pub use path::{MAX_NAME, PathError, check_relative, unique_name};
 
 /// The agent writes this line, and a line end, before its first frame.
 /// Images from step 1 send `READY ...` lines instead.
 pub const MAGIC_LINE: &str = "PETRIBOX-AGENT 1";
-/// The protocol version in `Hello`.
-pub const VERSION: u32 = 1;
+/// The protocol version in `Hello`. Version 2 runs commands and reads
+/// process stats.
+pub const VERSION: u32 = 2;
+/// The first version that runs commands.
+pub const RUN_VERSION: u32 = 2;
+const _: () = assert!(VERSION >= RUN_VERSION, "this agent must run commands");
 /// The largest frame payload, kind byte included.
 pub const MAX_FRAME: usize = 1_048_576;
 /// The longest string a message may carry.

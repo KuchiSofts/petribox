@@ -78,8 +78,11 @@ impl Receiver {
 
     fn message(&mut self, msg: HostMsg) -> Option<GuestMsg> {
         match msg {
-            HostMsg::StatsRequest => {
-                error(ErrorCode::Protocol, "stats are answered by the agent loop")
+            HostMsg::StatsRequest
+            | HostMsg::Run { .. }
+            | HostMsg::RunCancel
+            | HostMsg::ProcStats { .. } => {
+                error(ErrorCode::Protocol, "this is answered by the agent loop")
             }
             HostMsg::CopyBegin { name } => {
                 self.drop_file();
