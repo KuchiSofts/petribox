@@ -299,6 +299,28 @@ impl Boot<'_> {
     }
 }
 
+/// The line the guest prints when the install went wrong, before it powers
+/// off, so the build stops at once instead of waiting for a desktop.
+const FAILURE_MARK: &str = "petri: build failed: ";
+/// How much of the end of the console log is searched for that line.
+const FAILURE_SEARCH_BYTES: u64 = 256 * 1024;
+
+/// The reason the guest gave for a failed install, if it gave one.
+fn reported_failure(serial: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut file = File::open(serial).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(FAILURE_SEARCH_BYTES)))
+        .ok()?;
+    file.take(FAILURE_SEARCH_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = plain_text(&bytes);
+    let line = text.lines().rfind(|line| line.contains(FAILURE_MARK))?;
+    let reason = line.split_once(FAILURE_MARK)?.1.trim();
+    Some(reason.chars().take(CONSOLE_LINE_CHARS).collect())
+}
+
 /// Waits for the system to install itself and power off.
 fn watch_install(
     vm: &mut dyn Machine,
@@ -311,9 +333,12 @@ fn watch_install(
     loop {
         check_cancel(cancel)?;
         if let Some(code) = vm.exit_code()? {
-            return match code {
-                0 => Ok(()),
-                code => Err(Error::Engine(format!(
+            return match (code, reported_failure(serial)) {
+                (_, Some(reason)) => Err(Error::Engine(format!(
+                    "the system could not install itself: {reason}"
+                ))),
+                (0, None) => Ok(()),
+                (code, None) => Err(Error::Engine(format!(
                     "QEMU ended with code {code} while the system was installing"
                 ))),
             };
@@ -622,6 +647,43 @@ mod tests {
         assert!(took < Duration::from_millis(2300), "{took:?}");
         drop(partial);
         assert_eq!(files_under(&dir), [format!("download/{UBUNTU_FILE}")]);
+    }
+
+    /// A machine that has already powered off cleanly.
+    struct Off;
+
+    impl Machine for Off {
+        fn exit_code(&mut self) -> Result<Option<i32>> {
+            Ok(Some(0))
+        }
+
+        fn guest_line(&mut self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_failed_package_install_ends_the_build_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let serial = dir.path().join("serial.log");
+        let cancel = AtomicBool::new(false);
+        fs::write(&serial, "[  OK  ] Started\r\nok\r\n").unwrap();
+        assert!(watch_install(&mut Off, &serial, &mut |_| {}, &cancel).is_ok());
+
+        fs::write(
+            &serial,
+            "noise\r\npetri: build failed: packages missing: gdm3 nautilus\r\nmore\r\n",
+        )
+        .unwrap();
+        let said = watch_install(&mut Off, &serial, &mut |_| {}, &cancel)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("packages missing: gdm3 nautilus"), "{said}");
+        assert!(
+            include_str!("../assets/ubuntu-user-data.yaml")
+                .contains("petri: build failed: packages missing"),
+            "the guest says it"
+        );
     }
 
     #[test]
