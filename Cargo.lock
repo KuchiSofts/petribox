@@ -2118,6 +2118,7 @@ dependencies = [
  "rustix 1.1.6",
  "sha2",
  "tempfile",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
