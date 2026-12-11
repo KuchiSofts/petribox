@@ -31,6 +31,36 @@ fn cpu_line(text: &str) -> Option<(u64, u64)> {
 }
 
 /// (used, total) in KiB from `/proc/meminfo`: used is total minus available.
+/// The CPU time a process has used, user plus system, in clock ticks,
+/// from `/proc/<pid>/stat`. The name field can hold anything, so fields
+/// are counted from its last `)`.
+pub fn proc_cpu_ticks(stat: &str) -> Option<u64> {
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    let mut fields = after_name.split_whitespace();
+    // After the name: state is field 3, utime field 14, stime field 15.
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime + stime)
+}
+
+/// The kernel's clock ticks per second on every Linux the guest runs.
+const TICKS_PER_SECOND: f32 = 100.0;
+
+/// CPU use between two tick counts `seconds` apart, as a percent of one CPU.
+pub fn proc_cpu_percent(before: u64, after: u64, seconds: f32) -> f32 {
+    if seconds <= 0.0 {
+        return 0.0;
+    }
+    after.saturating_sub(before) as f32 / TICKS_PER_SECOND / seconds * 100.0
+}
+
+/// Resident memory in KiB from `/proc/<pid>/status`. A process that has
+/// ended but not been reaped has no `VmRSS` line.
+pub fn proc_rss_kb(status: &str) -> Option<u64> {
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
 pub fn parse_meminfo(text: &str) -> (u64, u64) {
     let field = |name: &str| {
         text.lines()
@@ -46,6 +76,29 @@ pub fn parse_meminfo(text: &str) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_cpu_time_is_read_past_a_name_with_spaces() {
+        // Field 2 is the name in parentheses and may hold spaces and ")".
+        let stat = "4242 (my app) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 1 0 1000 1234567 300";
+        assert_eq!(proc_cpu_ticks(stat), Some(300));
+        assert_eq!(proc_cpu_ticks("garbage"), None);
+    }
+
+    #[test]
+    fn process_cpu_percent_is_of_one_cpu() {
+        // 100 ticks a second: 150 ticks in one second is 1.5 CPUs.
+        assert_eq!(proc_cpu_percent(1000, 1150, 1.0), 150.0);
+        assert_eq!(proc_cpu_percent(1000, 900, 1.0), 0.0);
+        assert_eq!(proc_cpu_percent(0, 10, 0.0), 0.0);
+    }
+
+    #[test]
+    fn resident_memory_comes_from_status() {
+        let status = "Name:\tapp\nVmPeak:\t  9000 kB\nVmRSS:\t  2048 kB\nThreads:\t3\n";
+        assert_eq!(proc_rss_kb(status), Some(2048));
+        assert_eq!(proc_rss_kb("Name:\tzombie\n"), None);
+    }
 
     #[test]
     fn cpu_percent_from_two_samples() {
