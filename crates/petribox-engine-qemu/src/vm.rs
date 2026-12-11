@@ -10,7 +10,7 @@ use petribox_core::images::{BootFiles, boot_files, load_manifest};
 use petribox_core::os::{self, KillOnDropJob, UnixStream};
 use petribox_core::paths::DataPaths;
 use petribox_core::rundir::RunDir;
-use petribox_core::spec::{GuestOs, NetworkMode, VmSpec};
+use petribox_core::spec::{NetworkMode, VmSpec};
 use petribox_core::{Error, Result};
 use petribox_net::policy::Policy;
 use petribox_net::tcp::SystemConnector;
@@ -120,9 +120,14 @@ pub struct BootExtras<'a> {
 impl QemuEngine {
     /// The image's kernel and ramdisk with the command line to start them,
     /// when the image has them. QEMU then starts the kernel itself and the
-    /// firmware and boot loader are skipped.
-    pub fn direct_boot(&self, os: GuestOs) -> Result<Option<(BootFiles, String)>> {
-        let manifest = load_manifest(&self.paths, os)?;
+    /// firmware and boot loader are skipped. A sandbox that keeps its data
+    /// may have installed a newer kernel on its own disk, so it always
+    /// starts through its own boot loader.
+    pub fn direct_boot(&self, spec: &VmSpec) -> Result<Option<(BootFiles, String)>> {
+        if spec.persist.is_some() {
+            return Ok(None);
+        }
+        let manifest = load_manifest(&self.paths, spec.os)?;
         let files = manifest.and_then(|m| boot_files(&self.paths, &m));
         Ok(files.map(|f| {
             let append = format!("root={} {KERNEL_ARGS}", f.root);
@@ -331,7 +336,7 @@ impl Engine for QemuEngine {
     }
 
     fn launch(&self, spec: &VmSpec, run: &RunDir, disk: &Path) -> Result<Box<dyn Vm>> {
-        let boot = self.direct_boot(spec.os)?;
+        let boot = self.direct_boot(spec)?;
         let kernel = boot
             .as_ref()
             .map(|(f, append)| (f.kernel.as_path(), f.initrd.as_path(), append.as_str()));
@@ -533,9 +538,15 @@ mod tests {
             root: dir.path().into(),
         };
         let engine = engine_in(&paths);
-        assert_eq!(engine.direct_boot(GuestOs::Ubuntu).unwrap(), None);
+        let throwaway = petribox_core::config::resolve(
+            "ubuntu",
+            &petribox_core::config::Overrides::default(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(engine.direct_boot(&throwaway).unwrap(), None);
 
-        let image = paths.image_dir(GuestOs::Ubuntu);
+        let image = paths.image_dir(petribox_core::spec::GuestOs::Ubuntu);
         std::fs::create_dir_all(&image).unwrap();
         std::fs::write(image.join("vmlinuz"), "k").unwrap();
         std::fs::write(image.join("initrd.img"), "i").unwrap();
@@ -545,13 +556,20 @@ mod tests {
             "kernel": "vmlinuz", "initrd": "initrd.img", "root": "LABEL=cloudimg-rootfs"
         });
         std::fs::write(image.join("manifest.json"), manifest.to_string()).unwrap();
-        let (files, append) = engine.direct_boot(GuestOs::Ubuntu).unwrap().unwrap();
+        let (files, append) = engine.direct_boot(&throwaway).unwrap().unwrap();
         assert_eq!(files.kernel, image.join("vmlinuz"));
         assert_eq!(files.initrd, image.join("initrd.img"));
         assert_eq!(
             append,
             "root=LABEL=cloudimg-rootfs ro quiet console=tty1 console=ttyS0"
         );
+        // A kept sandbox may install a newer kernel on its own disk, so it
+        // starts through its own boot loader.
+        let kept = VmSpec {
+            persist: Some("box-1".into()),
+            ..throwaway
+        };
+        assert_eq!(engine.direct_boot(&kept).unwrap(), None);
     }
 
     // The tests below start the real program with software emulation and no
