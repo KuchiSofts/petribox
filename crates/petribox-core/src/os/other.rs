@@ -24,6 +24,11 @@ impl KillOnDropJob {
     }
 }
 
+/// Elsewhere a process group already ends with the supervisor's signal.
+pub fn end_children_with_this_process() -> Result<()> {
+    Ok(())
+}
+
 pub fn spawn_detached(_cmd: &mut Command) -> Result<Child> {
     Err(unsupported())
 }

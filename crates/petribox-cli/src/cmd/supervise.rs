@@ -30,6 +30,10 @@ fn supervise_from_stdin(started: Instant) -> Result<Status> {
         .map_err(|e| Error::config("standard input", format!("not a sandbox description: {e}")))?;
     let paths = data_paths()?;
     let engine = engine(&paths)?;
+    // QEMU and every other process started from here on ends with this
+    // one, even if this process is killed. If the job cannot be set up,
+    // the engine's own job around QEMU still applies.
+    let _ = petribox_core::os::end_children_with_this_process();
     let job = Supervise {
         paths: &paths,
         engine: &engine,

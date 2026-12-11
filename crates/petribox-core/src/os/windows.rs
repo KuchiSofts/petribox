@@ -83,6 +83,24 @@ impl Drop for KillOnDropJob {
     }
 }
 
+/// Puts this process in a kill-on-close job that is never closed by hand.
+/// Every process it starts afterwards is in the job from its first
+/// instruction, and Windows ends them all when this process ends, however
+/// it ends.
+pub fn end_children_with_this_process() -> Result<()> {
+    let job = KillOnDropJob::new()?;
+    // SAFETY: the job handle is open; the pseudo handle of this process is
+    // always valid.
+    let ok = unsafe { AssignProcessToJobObject(job.handle, GetCurrentProcess()) };
+    if ok == 0 {
+        return Err(last_os_error("adding this process to a job object"));
+    }
+    // The handle must stay open for as long as this process lives: closing
+    // it would end this process too.
+    std::mem::forget(job);
+    Ok(())
+}
+
 fn last_os_error(context: &str) -> Error {
     Error::io(context, io::Error::last_os_error())
 }
@@ -782,6 +800,72 @@ mod tests {
             "the caller waited {waited:?} for its pipe"
         );
         assert!(text.contains("shared-output-works"), "{text}");
+    }
+
+    const JOB_HELPER_ENV: &str = "PETRIBOX_TEST_JOB_HELPER";
+
+    /// Run only as a child of the test below: joins a kill-on-close job,
+    /// starts a long child, says its pid, and dies without cleaning up.
+    #[test]
+    fn job_helper() {
+        if std::env::var_os(JOB_HELPER_ENV).is_none() {
+            return;
+        }
+        end_children_with_this_process().unwrap();
+        let child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        println!("child-pid={}", child.id());
+        std::process::exit(3);
+    }
+
+    /// A supervisor that is killed must not leave its QEMU running.
+    #[test]
+    fn children_end_with_a_process_that_holds_them() {
+        use std::io::BufRead;
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "os::windows::tests::job_helper", "--nocapture"])
+            .env(JOB_HELPER_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Only the pid line: the child may hold the pipe open.
+        let text = std::io::BufReader::new(helper.stdout.take().unwrap())
+            .lines()
+            .map_while(|line| line.ok())
+            .find(|line| line.contains("child-pid="))
+            .expect("the helper printed its child");
+        assert_eq!(helper.wait().unwrap().code(), Some(3));
+        let pid: u32 = text
+            .split("child-pid=")
+            .nth(1)
+            .expect("the helper printed its child")
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap();
+        let ended = match ProcessWatch::open(pid) {
+            Ok(watch) => {
+                let began = Instant::now();
+                while !watch.exited() && began.elapsed() < Duration::from_secs(3) {
+                    sleep(Duration::from_millis(50));
+                }
+                watch.exited()
+            }
+            Err(_) => true,
+        };
+        if !ended {
+            let _ = Command::new("taskkill")
+                .args(["/pid", &pid.to_string(), "/f"])
+                .output();
+        }
+        assert!(ended, "the child outlived the process that started it");
     }
 
     #[test]
