@@ -146,6 +146,8 @@ A virtual machine is a strong wall, and it is not a proof: a bug in QEMU or in t
 | `petri stop <id>` | Closes one sandbox. `petri stop --all` closes all of them. |
 | `petri screenshot <id> shot.png` | Saves a picture of a sandbox's screen. |
 | `petri copy <id> <files or folders>` | Copies files and folders onto the guest's Desktop. Links inside folders are skipped and listed. |
+| `petri exec <id> -- <program> [args]` | Runs a program in the guest as the desktop user, prints its output and exits with its exit code. `--cwd Desktop` picks the folder, `--timeout` (600 s) and `--max-output` (16M) end it early, `--json` prints JSON lines with its process id. Terminal control codes in its output are removed. Exit codes 124 (time limit), 125 (`petri` failed), 128+n (signal n) and 130 (Ctrl+C) are its own. |
+| `petri watch <id> <pid>` | Records a guest process's CPU and memory every second (`--every`) until it ends or for `--for` seconds. |
 | `petri reset <name>` | Deletes the disk of a sandbox that keeps its data. |
 
 Every command takes `--json` and then prints one JSON value. On failure it prints `{"error":{"code":"...","message":"..."}}` and exits with 1.
@@ -206,7 +208,8 @@ Everything lives in one folder: `%LOCALAPPDATA%\petribox`. It holds the engine, 
 - [x] Ubuntu desktop sandboxes from the command line, on Windows 11
 - [x] The Petribox window: pick the system (the last choice is remembered), drag files and folders in, close to throw it away
 - [x] Guest agent with copy-in and CPU and memory readings, and a default network that blocks the host and the local network
-- [ ] Run commands in the guest, record memory and CPU over time, copy files out
+- [x] Run commands in the guest and record a process's memory and CPU over time
+- [ ] Copy files out of the guest
 - [ ] Windows 11 (official evaluation ISO or your own) and Windows XP (your own media)
 - [ ] Android
 - [ ] Your own installer images: install any system once, set it up your way, make it the default

@@ -1,6 +1,7 @@
 //! One module per `petri` command, and what the commands share.
 
 pub mod copy;
+pub mod exec;
 pub mod image;
 pub mod list;
 pub mod reset;
@@ -9,6 +10,7 @@ pub mod screenshot;
 pub mod setup;
 pub mod stop;
 pub mod supervise;
+pub mod watch;
 
 use petribox_core::paths::DataPaths;
 use petribox_core::rundir::list_ids;

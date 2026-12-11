@@ -5,7 +5,7 @@ use crate::dropplan::{CopyReport, DropPlan};
 use crate::rundir::RunDir;
 use crate::spec::VmSpec;
 use crate::{Error, Result};
-use petribox_proto::{GuestStats, ProcSample};
+pub use petribox_proto::{GuestStats, ProcSample};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
