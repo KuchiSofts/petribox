@@ -2,6 +2,7 @@
 //! knows a sandbox only through these two traits.
 
 use crate::dropplan::{CopyReport, DropPlan};
+pub use crate::landing::Landed;
 use crate::rundir::RunDir;
 use crate::spec::VmSpec;
 use crate::{Error, Result};
@@ -120,7 +121,36 @@ pub trait AgentHandle: Send + Sync {
             "reading processes in this sandbox".into(),
         ))
     }
+
+    /// Copies a file or folder out of the guest into a new folder on this
+    /// PC, through `crate::landing::Landing`. `progress` gets the bytes so
+    /// far and returns `false` to cancel. On any error the new folder is
+    /// gone.
+    fn copy_out(
+        &self,
+        request: &CopyOutRequest,
+        progress: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Landed> {
+        let _ = (request, progress);
+        Err(Error::Unsupported(
+            "copying files out of this sandbox".into(),
+        ))
+    }
 }
+
+/// A file or folder to copy out of a guest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CopyOutRequest {
+    /// Relative to the guest user's home, such as `Desktop/report`.
+    pub path: String,
+    /// A folder on this PC that does not exist yet.
+    pub dest: std::path::PathBuf,
+    /// The most file data to take.
+    pub max_bytes: u64,
+}
+
+/// The default size limit of a copy out of a guest.
+pub const COPY_OUT_MAX: u64 = 1024 * 1024 * 1024;
 
 /// A program to run in a guest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

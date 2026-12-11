@@ -4,14 +4,16 @@
 
 use crate::receive::Receiver;
 use crate::run::{self, Event, Running};
+use crate::send::{self, Sent};
 use petribox_proto::{
     ErrorCode, Frame, FrameReader, GuestMsg, GuestStats, HostMsg, ProcSample, check_relative,
     decode, encode, write_frame,
 };
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, channel, sync_channel};
 use std::time::Duration;
 
 /// The longest a program may run, whatever the host asks.
@@ -32,7 +34,12 @@ pub struct Guest {
 enum Incoming {
     Frame(Result<Option<Frame>, String>),
     Run(Event),
+    Fetch(Sent),
 }
+
+/// How many events may wait for the loop. A sender that gets ahead of the
+/// port waits, so a large file never piles up in memory.
+const QUEUE: usize = 64;
 
 fn error(code: ErrorCode, detail: impl Into<String>) -> GuestMsg {
     GuestMsg::Error {
@@ -48,7 +55,7 @@ pub fn serve(
     mut to_host: impl Write,
     mut guest: Guest,
 ) -> io::Result<()> {
-    let (incoming, events) = channel();
+    let (incoming, events) = sync_channel(QUEUE);
     let frames = incoming.clone();
     std::thread::spawn(move || {
         let mut reader = FrameReader::new(from_host);
@@ -62,6 +69,8 @@ pub fn serve(
     });
     let mut receiver = Receiver::new(guest.desktop.clone());
     let mut running: Option<Running> = None;
+    // Set while a fetch runs; storing true in it ends the fetch.
+    let mut fetching: Option<Arc<AtomicBool>> = None;
     let stop = |running: &Option<Running>| {
         if let Some(run) = running {
             run.cancel.store(true, Ordering::SeqCst);
@@ -82,6 +91,19 @@ pub fn serve(
                     timed_out,
                 })
             }
+            Incoming::Fetch(Sent::Chunk(data)) => {
+                if let Err(e) = write_frame(&mut to_host, &Frame::Chunk(data)) {
+                    stop(&running);
+                    return Err(e);
+                }
+                None
+            }
+            Incoming::Fetch(Sent::Msg(msg)) => {
+                if matches!(msg, GuestMsg::Ok | GuestMsg::Error { .. }) {
+                    fetching = None;
+                }
+                Some(msg)
+            }
             // The host closed the port; the sandbox is going away.
             Incoming::Frame(Ok(None)) => break,
             Incoming::Frame(Err(error)) => {
@@ -100,6 +122,26 @@ pub fn serve(
                     }
                     Some(HostMsg::RunCancel) => {
                         stop(&running);
+                        None
+                    }
+                    Some(HostMsg::FetchCancel) => {
+                        if let Some(cancel) = &fetching {
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                        None
+                    }
+                    Some(HostMsg::FetchBegin { .. }) if fetching.is_some() => {
+                        Some(error(ErrorCode::Protocol, "a copy out is already running"))
+                    }
+                    Some(HostMsg::FetchBegin { path }) => {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        fetching = Some(cancel.clone());
+                        let (home, out) = (guest.home.clone(), incoming.clone());
+                        std::thread::spawn(move || {
+                            send::send(&home, &path, &cancel, &mut |sent| {
+                                out.send(Incoming::Fetch(sent)).is_ok()
+                            });
+                        });
                         None
                     }
                     Some(HostMsg::Run { .. }) if running.is_some() => {
@@ -138,7 +180,7 @@ fn start(
     argv: &[String],
     cwd: Option<&str>,
     timeout_s: u32,
-    incoming: &Sender<Incoming>,
+    incoming: &SyncSender<Incoming>,
 ) -> Result<Running, GuestMsg> {
     let dir = match cwd {
         None => home.to_path_buf(),

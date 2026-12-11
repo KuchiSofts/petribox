@@ -14,7 +14,7 @@ use crate::paths::{DataPaths, scrub};
 use crate::rundir::{LOCKLESS_GRACE, RunDir, sweep};
 use crate::spec::{GuestOs, VmSpec};
 use crate::{Error, Result};
-use petribox_proto::RUN_VERSION;
+use petribox_proto::{FETCH_VERSION, RUN_VERSION};
 use std::fs::{self, File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -383,6 +383,23 @@ fn run_sandbox(
                     }
                     None => caller.reply::<Status>(&Err(Error::AgentMissing)),
                 },
+                Request::CopyOut(copy) => match vm.agent() {
+                    Some(_) if vm.agent_version() < Some(FETCH_VERSION) => {
+                        caller.reply::<Status>(&Err(Error::OldAgent));
+                    }
+                    Some(agent) => {
+                        session.log.line("copying out of the sandbox");
+                        let cancel = cancel_copies.clone();
+                        workers.push(thread::spawn(move || {
+                            let mut caller = caller;
+                            let answer = agent.copy_out(&copy, &mut |done| {
+                                !cancel.load(Ordering::SeqCst) && caller.progress(done, 0)
+                            });
+                            caller.reply(&answer);
+                        }));
+                    }
+                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                },
                 Request::ProcStats { pid } => match vm.agent() {
                     Some(_) if vm.agent_version() < Some(RUN_VERSION) => {
                         caller.reply::<Status>(&Err(Error::OldAgent));
@@ -519,6 +536,7 @@ fn shut_down(
                 | Request::Stats
                 | Request::CopyIn { .. }
                 | Request::Run(_)
+                | Request::CopyOut(_)
                 | Request::ProcStats { .. } => {
                     caller.reply::<Status>(&Err(Error::Engine("the sandbox is closing".into())));
                 }

@@ -176,7 +176,7 @@ pub fn check_sandbox_name(name: &str) -> Result<()> {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if valid && is_device_name(name) {
+    if valid && crate::paths::is_device_name(name) {
         return Err(Error::config(
             "name",
             format!("{name} is reserved by Windows (like con, nul, com1); pick another name"),
@@ -189,15 +189,6 @@ pub fn check_sandbox_name(name: &str) -> Result<()> {
         "name",
         format!("use 1 to {MAX_SANDBOX_NAME} lowercase letters, digits or dashes"),
     ))
-}
-
-/// A name Windows treats as a device in any folder.
-fn is_device_name(name: &str) -> bool {
-    match name.as_bytes() {
-        b"con" | b"aux" | b"prn" | b"nul" => true,
-        [b'c', b'o', b'm', d] | [b'l', b'p', b't', d] => d.is_ascii_digit(),
-        _ => false,
-    }
 }
 
 /// Reads sizes such as `512M` or `4G` and returns mebibytes.

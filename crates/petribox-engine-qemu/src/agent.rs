@@ -2,7 +2,8 @@
 //! serial port, after the agent's hello. Everything the guest answers is
 //! untrusted and checked before use.
 use petribox_core::dropplan::{CopyReport, DropPlan, ItemKind};
-use petribox_core::engine::{AgentHandle, RunEvent, RunReport, RunRequest};
+use petribox_core::engine::{AgentHandle, CopyOutRequest, Landed, RunEvent, RunReport, RunRequest};
+use petribox_core::landing::Landing;
 use petribox_core::{Error, Result};
 use petribox_proto::{
     ErrorCode, Frame, GuestMsg, GuestStats, HostMsg, ProcSample, decode, encode, take_frame,
@@ -49,6 +50,9 @@ struct Link<S> {
     stream: S,
     /// Bytes read from the port that are not a whole frame yet.
     buffer: Vec<u8>,
+    /// Set when a copy out could not be ended cleanly: what the agent sends
+    /// next may belong to it, so no answer can be trusted any more.
+    lost: bool,
 }
 
 /// The agent of one running sandbox. Calls take turns; while a copy holds
@@ -65,7 +69,11 @@ impl<S: Read + Write + Send> AgentLink<S> {
     /// hello reader had already taken off the port.
     pub fn new(stream: S, buffer: Vec<u8>) -> Self {
         AgentLink {
-            link: Mutex::new(Link { stream, buffer }),
+            link: Mutex::new(Link {
+                stream,
+                buffer,
+                lost: false,
+            }),
             last_stats: Mutex::new(None),
             sides: Mutex::new(Sides::default()),
         }
@@ -213,6 +221,11 @@ impl<S: Read + Write + Send> AgentLink<S> {
 
 impl<S: Read + Write> Link<S> {
     fn send(&mut self, msg: &HostMsg) -> Result<()> {
+        if self.lost {
+            return Err(Error::Engine(
+                "the guest agent stopped answering in order; restart the sandbox".into(),
+            ));
+        }
         write_frame(&mut self.stream, &Frame::Msg(encode(msg))).map_err(port_error)
     }
 
@@ -220,17 +233,30 @@ impl<S: Read + Write> Link<S> {
         write_frame(&mut self.stream, &Frame::Chunk(data.to_vec())).map_err(port_error)
     }
 
-    /// The agent's next message. File data from the guest is never
-    /// expected and is dropped.
+    /// The agent's next message. File data, which only a copy out
+    /// expects, is dropped.
     fn recv(&mut self, timeout: Duration) -> Result<GuestMsg> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Received::Msg(msg) = self.recv_any(left)? {
+                return Ok(msg);
+            }
+        }
+    }
+
+    /// The agent's next message or piece of file data.
+    fn recv_any(&mut self, timeout: Duration) -> Result<Received> {
         let deadline = Instant::now() + timeout;
         let mut chunk = [0u8; 64 * 1024];
         loop {
             match take_frame(&mut self.buffer).map_err(|e| bad_answer(&e.to_string()))? {
                 Some(Frame::Msg(bytes)) => {
-                    return decode::<GuestMsg>(&bytes).map_err(|e| bad_answer(&e.to_string()));
+                    return decode::<GuestMsg>(&bytes)
+                        .map(Received::Msg)
+                        .map_err(|e| bad_answer(&e.to_string()));
                 }
-                Some(Frame::Chunk(_)) => continue,
+                Some(Frame::Chunk(data)) => return Ok(Received::Chunk(data)),
                 None => {}
             }
             if Instant::now() >= deadline {
@@ -249,6 +275,67 @@ impl<S: Read + Write> Link<S> {
                 Err(e) => return Err(port_error(e)),
             }
         }
+    }
+
+    /// Takes what the agent sends for a `FetchBegin` into `landing`, until
+    /// its last message. `Err` means this side stopped first, so the agent
+    /// may still be sending; `Ok(Err)` means the agent stopped by itself.
+    fn fetch_into(
+        &mut self,
+        path: &str,
+        landing: &mut Landing,
+        progress: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Result<()>> {
+        loop {
+            match self.recv_any(ANSWER_TIMEOUT)? {
+                Received::Chunk(data) => landing.data(&data)?,
+                Received::Msg(GuestMsg::FetchItem { path, dir, size }) => {
+                    landing.item(&path, dir, size)?;
+                }
+                Received::Msg(GuestMsg::FileEnd { sha256 }) => landing.file_end(&sha256)?,
+                Received::Msg(GuestMsg::Ok) => return Ok(Ok(())),
+                Received::Msg(GuestMsg::Error { code, detail }) => {
+                    let path = plain(path);
+                    return Ok(Err(Error::CopyOut(match code {
+                        ErrorCode::NotFound => {
+                            format!("The sandbox has no file or folder {path} in the user's home.")
+                        }
+                        ErrorCode::BadPath => {
+                            format!("{path} cannot be copied out: {}.", plain(&detail))
+                        }
+                        _ => format!(
+                            "Copying {path} out of the sandbox failed: {}.",
+                            plain(&detail)
+                        ),
+                    })));
+                }
+                Received::Msg(_) => {
+                    return Err(bad_answer("an answer out of turn during a copy out"));
+                }
+            }
+            // After every piece, so a copy of many small files can be
+            // cancelled and its caller hears that it still goes.
+            if !progress(landing.bytes()) {
+                return Err(Error::Cancelled);
+            }
+        }
+    }
+
+    /// Ends a copy out that went wrong on this side: tells the agent to stop
+    /// and drops what it still sends, up to its last message.
+    fn end_fetch(&mut self) {
+        if self.send(&HostMsg::FetchCancel).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match self.recv_any(left) {
+                Ok(Received::Msg(GuestMsg::Ok | GuestMsg::Error { .. })) => return,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        self.lost = true;
     }
 
     /// Sends `msg` and expects `Ok`.
@@ -469,6 +556,35 @@ impl<S: Read + Write + Send> AgentHandle for AgentLink<S> {
         }
         result
     }
+
+    fn copy_out(
+        &self,
+        request: &CopyOutRequest,
+        progress: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Landed> {
+        // Made before the port is taken, so a destination that exists is
+        // refused without asking the guest anything.
+        let top = request.path.rsplit('/').next().unwrap_or_default();
+        let mut landing = Landing::new(&request.dest, request.max_bytes)?.expect_top(top);
+        let mut link = self.lock();
+        link.send(&HostMsg::FetchBegin {
+            path: request.path.clone(),
+        })?;
+        match link.fetch_into(&request.path, &mut landing, progress) {
+            Ok(Ok(())) => landing.finish(),
+            Ok(Err(error)) => Err(error),
+            Err(error) => {
+                link.end_fetch();
+                Err(error)
+            }
+        }
+    }
+}
+
+/// What the agent sent: a message, or a piece of file data.
+enum Received {
+    Msg(GuestMsg),
+    Chunk(Vec<u8>),
 }
 
 fn top_name(guest: &str) -> &str {
@@ -927,6 +1043,120 @@ mod tests {
             }
         }
         out
+    }
+
+    fn copy_out_request(path: &str, dest: &Path, max_bytes: u64) -> CopyOutRequest {
+        CopyOutRequest {
+            path: path.into(),
+            dest: dest.to_path_buf(),
+            max_bytes,
+        }
+    }
+
+    /// A guest home with Desktop/report holding two files and a folder.
+    fn guest_with_report() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        let report = home.path().join("Desktop/report");
+        fs::create_dir_all(report.join("logs")).unwrap();
+        fs::write(report.join("summary.txt"), b"all good\n").unwrap();
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(report.join("logs/run.bin"), &big).unwrap();
+        home
+    }
+
+    #[test]
+    fn a_folder_copied_out_arrives_whole() {
+        let home = guest_with_report();
+        let link = serving_guest(home.path());
+        let host = tempfile::tempdir().unwrap();
+        let dest = host.path().join("from-sandbox");
+        let mut last = 0;
+        let landed = link
+            .copy_out(
+                &copy_out_request("Desktop/report", &dest, 1 << 30),
+                &mut |n| {
+                    last = n;
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!((landed.files, landed.dirs, landed.bytes), (2, 2, 200_009));
+        assert_eq!(last, 200_009);
+        assert_eq!(
+            fs::read(dest.join("report/logs/run.bin")).unwrap(),
+            fs::read(home.path().join("Desktop/report/logs/run.bin")).unwrap()
+        );
+        assert_eq!(
+            fs::read(dest.join("report/summary.txt")).unwrap(),
+            b"all good\n"
+        );
+        // The link works for the next call.
+        assert_eq!(link.stats().unwrap().disk_free_kb, 3);
+    }
+
+    #[test]
+    fn a_missing_guest_path_leaves_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let link = serving_guest(home.path());
+        let host = tempfile::tempdir().unwrap();
+        let dest = host.path().join("out");
+        let failed = link.copy_out(
+            &copy_out_request("Desktop/nope", &dest, 1 << 30),
+            &mut |_| true,
+        );
+        match failed {
+            Err(Error::CopyOut(text)) => assert!(text.contains("Desktop/nope"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn a_copy_over_its_limit_or_cancelled_leaves_nothing_and_the_link_works() {
+        let home = guest_with_report();
+        let link = serving_guest(home.path());
+        let host = tempfile::tempdir().unwrap();
+        let dest = host.path().join("out");
+        let over = link.copy_out(
+            &copy_out_request("Desktop/report", &dest, 1000),
+            &mut |_| true,
+        );
+        assert!(matches!(over, Err(Error::CopyOut(_))), "{over:?}");
+        assert!(!dest.exists());
+        let cancelled = link.copy_out(
+            &copy_out_request("Desktop/report", &dest, 1 << 30),
+            &mut |n| n < 70_000,
+        );
+        assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+        assert!(!dest.exists());
+        assert_eq!(link.stats().unwrap().disk_free_kb, 3);
+        link.copy_out(
+            &copy_out_request("Desktop/report", &dest, 1 << 30),
+            &mut |_| true,
+        )
+        .unwrap();
+        assert!(dest.join("report/summary.txt").is_file());
+    }
+
+    #[test]
+    fn a_copy_of_empty_files_can_still_be_cancelled() {
+        let home = tempfile::tempdir().unwrap();
+        let many = home.path().join("many");
+        fs::create_dir(&many).unwrap();
+        for n in 0..50 {
+            fs::write(many.join(format!("{n}.txt")), b"").unwrap();
+        }
+        let link = serving_guest(home.path());
+        let host = tempfile::tempdir().unwrap();
+        let dest = host.path().join("out");
+        let mut calls = 0;
+        let cancelled = link.copy_out(&copy_out_request("many", &dest, 1 << 30), &mut |_| {
+            calls += 1;
+            calls < 5
+        });
+        assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+        assert_eq!(fs::read_dir(host.path()).unwrap().count(), 0);
+        assert_eq!(link.stats().unwrap().disk_free_kb, 3);
     }
 
     #[test]

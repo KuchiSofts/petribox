@@ -6,7 +6,7 @@
 //! `{"error": {"code": ..., "message": ...}}`.
 
 use crate::dropplan::CopyReport;
-use crate::engine::{GuestFacts, RunEvent, RunReport, RunRequest};
+use crate::engine::{CopyOutRequest, GuestFacts, Landed, RunEvent, RunReport, RunRequest};
 use crate::os::{UnixListener, UnixStream};
 use crate::paths::{DataPaths, scrub};
 use crate::rundir::{LOCKLESS_GRACE, list_ids, sweep};
@@ -85,6 +85,9 @@ pub enum Request {
     ProcStats {
         pid: u32,
     },
+    /// Copy a file or folder out of the guest into a new host folder. The
+    /// answer is a stream of progress lines, then a `Landed`.
+    CopyOut(CopyOutRequest),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -237,6 +240,33 @@ pub fn copy_in(
             let done = progress["done"].as_u64().unwrap_or(0);
             let total = progress["total"].as_u64().unwrap_or(0);
             if !on_progress(done, total) {
+                return Err(Error::Cancelled);
+            }
+            continue;
+        }
+        return decode_reply(&line);
+    }
+}
+
+/// Copies a file or folder out of the guest into `req.dest`, a folder that
+/// must not exist yet. `on_progress` gets the bytes so far and returns
+/// `false` to cancel; the supervisor then deletes what arrived.
+pub fn copy_out(
+    run_dir: &Path,
+    req: &CopyOutRequest,
+    on_progress: &mut dyn FnMut(u64) -> bool,
+) -> Result<Landed> {
+    let request = Request::CopyOut(req.clone());
+    let (mut stream, failed) = connect(run_dir, &request, COPY_SILENCE)?;
+    loop {
+        let line = read_line(&mut stream).map_err(&failed)?;
+        if line.is_empty() {
+            return Err(gone(run_dir));
+        }
+        let value: Value = serde_json::from_str(&line)
+            .map_err(|_| Error::Engine("the sandbox sent an answer that makes no sense".into()))?;
+        if let Some(progress) = value.get("progress") {
+            if !on_progress(progress["done"].as_u64().unwrap_or(0)) {
                 return Err(Error::Cancelled);
             }
             continue;

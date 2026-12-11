@@ -16,11 +16,14 @@ pub use path::{MAX_NAME, PathError, check_relative, unique_name};
 /// Images from step 1 send `READY ...` lines instead.
 pub const MAGIC_LINE: &str = "PETRIBOX-AGENT 1";
 /// The protocol version in `Hello`. Version 2 runs commands and reads
-/// process stats.
-pub const VERSION: u32 = 2;
+/// process stats; version 3 sends files to the host.
+pub const VERSION: u32 = 3;
 /// The first version that runs commands.
 pub const RUN_VERSION: u32 = 2;
+/// The first version that sends files to the host.
+pub const FETCH_VERSION: u32 = 3;
 const _: () = assert!(VERSION >= RUN_VERSION, "this agent must run commands");
+const _: () = assert!(VERSION >= FETCH_VERSION, "this agent must send files");
 /// The largest frame payload, kind byte included.
 pub const MAX_FRAME: usize = 1_048_576;
 /// The longest string a message may carry.
