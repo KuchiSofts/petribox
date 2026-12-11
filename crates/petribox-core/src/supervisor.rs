@@ -285,9 +285,7 @@ fn run_sandbox(
                 }
                 Request::Stats => match vm.agent() {
                     Some(_) if stats_busy.swap(true, Ordering::SeqCst) => {
-                        caller.reply::<Status>(&Err(Error::Busy(
-                            "the sandbox's agent".into(),
-                        )))
+                        caller.reply::<Status>(&Err(Error::Busy("the sandbox's agent".into())))
                     }
                     Some(agent) => {
                         let busy = stats_busy.clone();
