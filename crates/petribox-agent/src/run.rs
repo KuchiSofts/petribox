@@ -61,6 +61,7 @@ pub fn start(
         .stderr(Stdio::piped());
     own_group(&mut command);
     let mut child = command.spawn()?;
+    let group = Group::around(&child);
     let pid = child.id();
     let readers = [
         child
@@ -72,7 +73,7 @@ pub fn start(
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     thread::spawn(move || {
-        let end = wait(&mut child, timeout, &flag);
+        let end = wait(&mut child, &group, timeout, &flag);
         // Output the program wrote before it ended comes first.
         let deadline = Instant::now() + DRAIN;
         for handle in readers.iter().flatten() {
@@ -82,7 +83,7 @@ pub fn start(
         }
         if readers.iter().flatten().any(|h| !h.is_finished()) {
             // Something it started still holds the output: end it too.
-            end_group(&mut child);
+            end_group(&mut child, &group);
         }
         for handle in readers.into_iter().flatten() {
             if handle.is_finished() {
@@ -122,7 +123,7 @@ fn reader(
 }
 
 /// Waits for the program to end, ending it at `timeout` or on `cancel`.
-fn wait(child: &mut Child, timeout: Duration, cancel: &AtomicBool) -> Event {
+fn wait(child: &mut Child, group: &Group, timeout: Duration, cancel: &AtomicBool) -> Event {
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     loop {
@@ -134,7 +135,7 @@ fn wait(child: &mut Child, timeout: Duration, cancel: &AtomicBool) -> Event {
         let late = Instant::now() >= deadline;
         if (late || cancel.load(Ordering::SeqCst)) && !timed_out {
             timed_out = late;
-            end_group(child);
+            end_group(child, group);
             if !late {
                 // Cancelled: the status below says how it ended.
                 let status = child.wait();
@@ -175,11 +176,35 @@ fn own_group(command: &mut Command) {
     let _ = command;
 }
 
-fn end_group(child: &mut Child) {
+/// What it takes to end everything a program started: on Linux its process
+/// group (its pid), on Windows a job object.
+struct Group {
+    #[cfg(windows)]
+    job: Option<crate::win::Job>,
+}
+
+impl Group {
+    fn around(child: &Child) -> Group {
+        #[cfg(not(windows))]
+        let _ = child;
+        Group {
+            #[cfg(windows)]
+            job: crate::win::Job::around(child),
+        }
+    }
+}
+
+fn end_group(child: &mut Child, group: &Group) {
     #[cfg(target_os = "linux")]
     if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
+    #[cfg(windows)]
+    if let Some(job) = &group.job {
+        job.end();
+    }
+    #[cfg(not(windows))]
+    let _ = group;
     let _ = child.kill();
 }
 
@@ -223,6 +248,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, channel};
+    use std::thread;
     use std::time::Instant;
 
     fn shell(script: &str) -> Vec<String> {
@@ -311,6 +337,56 @@ mod tests {
             "{:?}",
             began.elapsed()
         );
+    }
+
+    /// A program that started another one which outlives it: when the time
+    /// limit ends the run, the one it started ends too. That one holds
+    /// `held.txt` open, so the file can be deleted only once it is gone.
+    #[test]
+    fn what_a_program_started_ends_with_it() {
+        let (tx, rx) = channel();
+        let dir = tempfile::tempdir().unwrap();
+        let script = if cfg!(windows) {
+            "start /b ping -n 60 127.0.0.1 > held.txt & ping -n 60 127.0.0.1 > nul"
+        } else {
+            "sh -c 'sleep 60 > held.txt' & sleep 60"
+        };
+        start(&shell(script), dir.path(), Duration::from_secs(3), tx).unwrap();
+        let held = dir.path().join("held.txt");
+        let began = (0..50).any(|_| {
+            thread::sleep(Duration::from_millis(50));
+            held.exists()
+        });
+        assert!(began, "the started program never ran");
+        let (_, _, end) = collect(rx);
+        assert!(
+            matches!(
+                end,
+                Event::Exited {
+                    timed_out: true,
+                    ..
+                }
+            ),
+            "{end:?}"
+        );
+        let gone = (0..50).any(|_| {
+            if std::fs::remove_file(&held).is_ok() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(100));
+            false
+        });
+        assert!(gone, "the program it started still runs");
+        if cfg!(not(windows)) {
+            // On Linux the file can be deleted while open; check no sleeper
+            // is left in its folder instead.
+            let out = std::process::Command::new("pgrep")
+                .args(["-f", "sleep 60"])
+                .output();
+            if let Ok(out) = out {
+                assert!(out.stdout.is_empty(), "a sleeper is left");
+            }
+        }
     }
 
     #[test]
