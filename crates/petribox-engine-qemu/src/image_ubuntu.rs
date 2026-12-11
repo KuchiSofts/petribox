@@ -2,7 +2,7 @@
 //! desktop, a terminal and a file manager, set up to log in by itself.
 
 use crate::args::{Firmware, Tuning};
-use crate::locate::{AGENT_FILE, QemuInstall, agent_binary};
+use crate::locate::{AGENT_FILE, LINUX_AGENT, QemuInstall, agent_binary};
 use crate::ready::parse_idle;
 use crate::seed::{copy_from_volume, write_export_disk, write_seed};
 use crate::vm::{BootExtras, QemuEngine, QemuVm, SERIAL_LOG, qemu_img, qemu_img_until};
@@ -417,7 +417,8 @@ pub fn build_ubuntu(
     let dir = paths.image_dir(OS);
     let _lock = begin(paths)?;
     // Found before the long download, so a missing agent fails at once.
-    let agent = fs::read(agent_binary()?).map_err(|e| Error::io("reading the guest agent", e))?;
+    let agent = fs::read(agent_binary(&LINUX_AGENT)?)
+        .map_err(|e| Error::io("reading the guest agent", e))?;
 
     let source_url = format!("{UBUNTU_BASE_URL}/{UBUNTU_FILE}");
     let sums = fetch_text(&format!("{UBUNTU_BASE_URL}/SHA256SUMS"))?;

@@ -57,6 +57,11 @@ pub struct VmFiles<'a> {
     /// Kernel, initial ramdisk and kernel command line. QEMU then starts
     /// the kernel itself, with no firmware menu or boot loader.
     pub kernel: Option<(&'a Path, &'a Path, &'a str)>,
+    /// Read-only CD images, used when Windows is installed.
+    pub cdroms: &'a [&'a Path],
+    /// A read-only USB stick with Windows' answer file, which Windows setup
+    /// only looks for on removable media.
+    pub setup_stick: Option<&'a Path>,
 }
 
 /// QEMU splits option values at commas. A doubled comma stands for one.
@@ -138,6 +143,16 @@ pub fn build_args(
             format!("if=virtio,format=raw,file={}", escape_path(export)),
         );
     }
+    for (index, cd) in files.cdroms.iter().enumerate() {
+        add(
+            "-drive",
+            format!(
+                "if=none,id=cd{index},media=cdrom,readonly=on,file={}",
+                escape_path(cd)
+            ),
+        );
+        add("-device", format!("ide-cd,drive=cd{index}"));
+    }
     match spec.network {
         NetworkMode::Internet => {
             add(
@@ -174,6 +189,16 @@ pub fn build_args(
     }
     add("-device", "qemu-xhci".into());
     add("-device", "usb-tablet".into());
+    if let Some(stick) = files.setup_stick {
+        add(
+            "-drive",
+            format!(
+                "if=none,id=stick,format=raw,readonly=on,file={}",
+                escape_path(stick)
+            ),
+        );
+        add("-device", "usb-storage,drive=stick,removable=on".into());
+    }
     add("-device", "virtio-serial-pci".into());
     add(
         "-chardev",
@@ -235,6 +260,8 @@ mod tests {
             serial_log: Path::new("R/serial.log"),
             export: None,
             kernel: None,
+            cdroms: &[],
+            setup_stick: None,
         }
     }
 
@@ -264,6 +291,45 @@ mod tests {
         let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
         assert!(!plain.iter().any(|x| x.contains("export")));
         assert!(!plain.iter().any(|x| x == "-kernel" || x == "-append"));
+    }
+
+    #[test]
+    fn windows_setup_gets_its_cds_and_a_usb_stick() {
+        let cds = [Path::new("D/win11.iso"), Path::new("D/virtio-win.iso")];
+        let f = VmFiles {
+            cdroms: &cds,
+            setup_stick: Some(Path::new("R/setup.img")),
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(has(
+            &a,
+            "-drive",
+            "if=none,id=cd0,media=cdrom,readonly=on,file=D/win11.iso"
+        ));
+        assert!(has(&a, "-device", "ide-cd,drive=cd0"));
+        assert!(has(
+            &a,
+            "-drive",
+            "if=none,id=cd1,media=cdrom,readonly=on,file=D/virtio-win.iso"
+        ));
+        assert!(has(&a, "-device", "ide-cd,drive=cd1"));
+        assert!(has(
+            &a,
+            "-drive",
+            "if=none,id=stick,format=raw,readonly=on,file=R/setup.img"
+        ));
+        assert!(has(&a, "-device", "usb-storage,drive=stick,removable=on"));
+        // The stick sits on the USB controller, so that comes first.
+        let xhci = a.iter().position(|x| x == "qemu-xhci").unwrap();
+        let stick = a.iter().position(|x| x.starts_with("usb-storage")).unwrap();
+        assert!(xhci < stick);
+        let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
+        assert!(
+            !plain
+                .iter()
+                .any(|x| x.contains("cdrom") || x.contains("usb-storage"))
+        );
     }
 
     fn args(spec: &VmSpec, t: &Tuning) -> Vec<String> {
@@ -499,13 +565,17 @@ mod tests {
             serial_log: Path::new("a,b/serial"),
             export: Some(Path::new("a,b/export")),
             kernel: None,
+            cdroms: &[Path::new("a,b/cd")],
+            setup_stick: Some(Path::new("a,b/stick")),
         };
         let install = QemuInstall {
             dir: "q,q".into(),
             version: (11, 1, 0),
         };
         let a = build_args(&install, &spec(), &f, &tuning(), "t");
-        for name in ["disk", "seed", "vars", "qmp", "agent", "serial", "export"] {
+        for name in [
+            "disk", "seed", "vars", "qmp", "agent", "serial", "export", "cd", "stick",
+        ] {
             let arg = a.iter().find(|x| x.contains(&format!("/{name}"))).unwrap();
             assert!(arg.contains(&format!("a,,b/{name}")), "{arg}");
         }
@@ -596,6 +666,8 @@ mod tests {
             serial_log: &serial_log,
             export: None,
             kernel: None,
+            cdroms: &[],
+            setup_stick: None,
         };
         let mut s = spec();
         s.headless = true;

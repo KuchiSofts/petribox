@@ -38,8 +38,10 @@ fn main() -> ExitCode {
             }
         },
         Some("agent") => match agent::build(repo_root()) {
-            Ok(binary) => {
-                println!("{}", binary.display());
+            Ok(binaries) => {
+                for binary in binaries {
+                    println!("{}", binary.display());
+                }
                 ExitCode::SUCCESS
             }
             Err(error) => {

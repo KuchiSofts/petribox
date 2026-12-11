@@ -12,19 +12,20 @@ const SEED_BYTES: u64 = 8 * 1024 * 1024;
 /// is 11 bytes, padded with spaces.
 const LABEL: [u8; 11] = *b"CIDATA     ";
 
+/// The size of the USB stick Windows setup reads its answer file from. It
+/// holds that file, the first-logon script and the guest agent.
+const SETUP_BYTES: u64 = 32 * 1024 * 1024;
+const SETUP_LABEL: [u8; 11] = *b"PETRISETUP ";
+
 fn write_volume(
     path: &Path,
-    user_data: &str,
-    meta_data: &str,
+    bytes: u64,
+    label: [u8; 11],
     files: &[(&str, &[u8])],
 ) -> io::Result<()> {
-    let file = blank_volume(path, SEED_BYTES, LABEL)?;
+    let file = blank_volume(path, bytes, label)?;
     let volume = fatfs::FileSystem::new(&file, fatfs::FsOptions::new())?;
-    let settings = [
-        ("user-data", user_data.as_bytes()),
-        ("meta-data", meta_data.as_bytes()),
-    ];
-    for (name, bytes) in settings.iter().chain(files) {
+    for (name, bytes) in files {
         let mut entry = volume.root_dir().create_file(name)?;
         entry.write_all(bytes)?;
         entry.flush()?;
@@ -96,11 +97,26 @@ pub fn write_seed(
     meta_data: &str,
     files: &[(&str, &[u8])],
 ) -> Result<()> {
-    let written = write_volume(path, user_data, meta_data, files);
+    let settings = [
+        ("user-data", user_data.as_bytes()),
+        ("meta-data", meta_data.as_bytes()),
+    ];
+    let all = [&settings[..], files].concat();
+    let written = write_volume(path, SEED_BYTES, LABEL, &all);
     if written.is_err() {
         let _ = std::fs::remove_file(path);
     }
     written.map_err(|e| Error::io("writing the first-boot settings", e))
+}
+
+/// Writes the 32 MiB FAT volume labelled `PETRISETUP` that a Windows
+/// install reads its answer file, scripts and agent from.
+pub fn write_setup_stick(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+    let written = write_volume(path, SETUP_BYTES, SETUP_LABEL, files);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written.map_err(|e| Error::io("writing the Windows setup files", e))
 }
 
 #[cfg(test)]
@@ -211,6 +227,38 @@ mod tests {
             .unwrap();
         assert_eq!(back, agent);
         assert_eq!(read(&fs, "user-data"), "u");
+    }
+
+    #[test]
+    fn the_setup_stick_is_a_petrisetup_fat_volume_with_its_files() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("setup.img");
+        let agent: Vec<u8> = (0..5_000_000u32).map(|n| (n % 241) as u8).collect();
+        let files: [(&str, &[u8]); 2] = [
+            ("Autounattend.xml", b"<unattend/>"),
+            ("petribox-agent.exe", &agent),
+        ];
+        write_setup_stick(&p, &files).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 32 * 1024 * 1024);
+        let fs = open(&p);
+        assert_eq!(fs.volume_label().trim(), "PETRISETUP");
+        assert_eq!(read(&fs, "Autounattend.xml"), "<unattend/>");
+        let mut back = Vec::new();
+        fs.root_dir()
+            .open_file("petribox-agent.exe")
+            .unwrap()
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, agent);
+    }
+
+    #[test]
+    fn a_setup_stick_that_fails_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("setup.img");
+        let huge = vec![1u8; 40 * 1024 * 1024];
+        assert!(write_setup_stick(&p, &[("big", &huge)]).is_err());
+        assert!(!p.exists());
     }
 
     #[test]

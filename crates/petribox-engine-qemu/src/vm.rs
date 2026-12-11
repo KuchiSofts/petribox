@@ -115,6 +115,10 @@ pub struct BootExtras<'a> {
     pub export: Option<&'a Path>,
     /// Kernel, ramdisk and command line, to start the kernel directly.
     pub kernel: Option<(&'a Path, &'a Path, &'a str)>,
+    /// CD images, used when Windows is installed.
+    pub cdroms: &'a [&'a Path],
+    /// The USB stick with Windows' answer file.
+    pub setup_stick: Option<&'a Path>,
 }
 
 impl QemuEngine {
@@ -163,6 +167,8 @@ impl QemuEngine {
             serial_log: &serial_log,
             export: extras.export,
             kernel: extras.kernel,
+            cdroms: extras.cdroms,
+            setup_stick: extras.setup_stick,
         };
         let title = format!("petribox {} {}", spec.os, run.id);
         let log = File::create(&log_path).map_err(|e| Error::io(CONTEXT, e))?;
