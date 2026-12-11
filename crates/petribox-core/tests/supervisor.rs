@@ -3,13 +3,14 @@
 
 use petribox_core::config::resolve;
 use petribox_core::control::{
-    Request, State, Status, copy_in, proc_stats, request, run_program, stats,
+    Request, State, Status, copy_in, copy_out, proc_stats, request, run_program, stats,
 };
 use petribox_core::dropplan::{CopyReport, DropPlan};
 use petribox_core::engine::{
-    AgentHandle, Capabilities, Engine, GuestFacts, RunEvent, RunReport, RunRequest, ShutdownMode,
-    Vm,
+    AgentHandle, Capabilities, CopyOutRequest, Engine, GuestFacts, Landed, RunEvent, RunReport,
+    RunRequest, ShutdownMode, Vm,
 };
+use petribox_core::landing::Landing;
 use petribox_core::os::UnixStream;
 use petribox_core::paths::DataPaths;
 use petribox_core::rundir::{RunDir, list_ids};
@@ -254,6 +255,21 @@ impl AgentHandle for FakeAgent {
             timed_out: false,
             output_cut: false,
         })
+    }
+
+    fn copy_out(
+        &self,
+        request: &CopyOutRequest,
+        progress: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Landed> {
+        let mut landing = Landing::new(&request.dest, request.max_bytes)?;
+        landing.item(&request.path, false, 4)?;
+        landing.data(b"da")?;
+        progress(2);
+        landing.data(b"ta")?;
+        progress(4);
+        landing.file_end("3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7")?;
+        landing.finish()
     }
 
     fn proc_stats(&self, pid: u32) -> Result<ProcSample> {
@@ -571,6 +587,51 @@ fn an_image_with_an_old_agent_says_to_rebuild_it() {
             .unwrap_err()
             .to_string();
         assert!(said.contains("petri image build ubuntu"), "{said}");
+    });
+}
+
+#[test]
+fn a_copy_out_streams_progress_then_lands() {
+    let paths = setup();
+    let eng = FakeEngine {
+        agent: Some(3),
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let dest = paths.root.join("out");
+        let req = CopyOutRequest {
+            path: "data.bin".into(),
+            dest: dest.clone(),
+            max_bytes: 1024,
+        };
+        let mut seen = vec![];
+        let landed = copy_out(&paths.run().join(&id), &req, &mut |done| {
+            seen.push(done);
+            true
+        })
+        .unwrap();
+        assert_eq!((landed.files, landed.bytes), (1, 4));
+        assert_eq!(seen.last(), Some(&4));
+        assert_eq!(fs::read(dest.join("data.bin")).unwrap(), b"data");
+    });
+    // An image whose agent cannot send files says to rebuild it.
+    let eng = FakeEngine {
+        agent: Some(2),
+        ..FakeEngine::ready_forever(50)
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let req = CopyOutRequest {
+            path: "data.bin".into(),
+            dest: paths.root.join("out2"),
+            max_bytes: 1024,
+        };
+        let said = copy_out(&paths.run().join(&id), &req, &mut |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("petri image build ubuntu"), "{said}");
+        assert!(!paths.root.join("out2").exists());
     });
 }
 
