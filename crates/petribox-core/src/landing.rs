@@ -2,13 +2,16 @@
 //! untrusted, so every rule about what may be written lives here: the
 //! destination is a folder that did not exist, every name passes
 //! `check_relative`, nothing is overwritten, sizes and checksums must
-//! match, and each file gets the Windows "from the internet" mark. Anything
-//! wrong deletes the whole folder.
+//! match, and each file gets the Windows "from the internet" mark as soon
+//! as it is created. Files land in `<dest>.petri-partial` and the folder
+//! gets its real name only when everything arrived; anything wrong deletes
+//! it. Files Explorer reads on its own get `.txt` added to their names.
 
 use crate::{Error, Result};
 use petribox_proto::check_relative;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,17 +25,32 @@ pub struct Landed {
     pub files: usize,
     pub dirs: usize,
     pub bytes: u64,
+    /// Files that got `.txt` added to their names.
+    pub renamed: usize,
+}
+
+/// File types Explorer opens by itself to draw a folder (icons, library
+/// locations, shell commands). One pointing at a server makes Windows
+/// connect to it and offer the user's login, so these never land as is.
+const READ_BY_EXPLORER: [&str; 5] = [".url", ".lnk", ".scf", ".library-ms", ".searchconnector-ms"];
+
+fn read_by_explorer(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "desktop.ini" || READ_BY_EXPLORER.iter().any(|ext| lower.ends_with(ext))
 }
 
 struct Receiving {
     file: File,
     left: u64,
     hash: Sha256,
-    path: PathBuf,
 }
 
 pub struct Landing {
+    /// Where files arrive: `<dest>.petri-partial`.
     root: PathBuf,
+    dest: PathBuf,
+    /// The name the first entry must have, when known.
+    want_top: Option<String>,
     max_bytes: u64,
     /// File data announced so far, which the limit counts.
     announced: u64,
@@ -40,9 +58,10 @@ pub struct Landing {
     /// The first entry's name; every later one is inside it.
     top: Option<String>,
     top_is_dir: bool,
-    /// Every path so far in lower case, so two names that differ only in
-    /// case cannot both land.
-    seen: HashSet<String>,
+    /// The SHA-256 of every path so far in lower case, so two names that
+    /// differ only in case cannot both land. Hashes keep it small.
+    seen: HashSet<[u8; 32]>,
+    renamed: usize,
     files: usize,
     dirs: usize,
     open: Option<Receiving>,
@@ -59,33 +78,64 @@ fn write_error(e: std::io::Error) -> Error {
     Error::io("writing a file copied out of the sandbox", e)
 }
 
+/// A create that failed: a name that is taken or a parent that is missing
+/// means the sandbox sent things out of order; anything else is this PC.
+fn create_error(what: &str, e: std::io::Error) -> Error {
+    match e.kind() {
+        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound => {
+            refused(&format!("a {what} out of order"))
+        }
+        _ => write_error(e),
+    }
+}
+
+fn exists_error(path: &Path) -> Error {
+    Error::Config {
+        field: "destination".into(),
+        reason: format!(
+            "{} already exists; name a folder that does not exist yet",
+            crate::paths::scrub(&path.display().to_string())
+        ),
+    }
+}
+
 impl Landing {
     /// Creates `dest`, which must not exist yet, and takes at most
     /// `max_bytes` of file data into it.
     pub fn new(dest: &Path, max_bytes: u64) -> Result<Landing> {
-        std::fs::create_dir(dest).map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => Error::Config {
-                field: "destination".into(),
-                reason: format!(
-                    "{} already exists; name a folder that does not exist yet",
-                    crate::paths::scrub(&dest.display().to_string())
-                ),
-            },
+        if dest.symlink_metadata().is_ok() {
+            return Err(exists_error(dest));
+        }
+        let mut partial = OsString::from(dest.as_os_str());
+        partial.push(".petri-partial");
+        let root = PathBuf::from(partial);
+        std::fs::create_dir(&root).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => exists_error(&root),
             _ => Error::io("creating the folder to copy into", e),
         })?;
         Ok(Landing {
-            root: dest.to_path_buf(),
+            root,
+            dest: dest.to_path_buf(),
+            want_top: None,
             max_bytes,
             announced: 0,
             received: 0,
             top: None,
             top_is_dir: false,
             seen: HashSet::new(),
+            renamed: 0,
             files: 0,
             dirs: 0,
             open: None,
             kept: false,
         })
+    }
+
+    /// The first entry must be named `name`: the last part of the path
+    /// that was asked for.
+    pub fn expect_top(mut self, name: &str) -> Landing {
+        self.want_top = Some(name.to_string());
+        self
     }
 
     /// The next entry the guest announced.
@@ -104,6 +154,9 @@ impl Landing {
             )));
         }
         match &self.top {
+            None if self.want_top.as_deref().is_some_and(|want| parts != [want]) => {
+                return Err(refused("something other than what was asked for"));
+            }
             None if parts.len() == 1 => {
                 self.top = Some(parts[0].to_string());
                 self.top_is_dir = dir;
@@ -112,14 +165,20 @@ impl Landing {
             Some(top) if self.top_is_dir && parts.len() >= 2 && parts[0] == top => {}
             Some(_) => return Err(refused("an entry outside what was asked for")),
         }
-        if !self.seen.insert(parts.join("/").to_lowercase()) {
+        let mut parts: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+        if !dir && let Some(last) = parts.last_mut().filter(|n| read_by_explorer(n)) {
+            last.push_str(".txt");
+            self.renamed += 1;
+        }
+        let key: [u8; 32] = Sha256::digest(parts.join("/").to_lowercase()).into();
+        if !self.seen.insert(key) {
             return Err(refused("the same name twice"));
         }
         let target = parts.iter().fold(self.root.clone(), |p, part| p.join(part));
         if dir {
             // `create_dir` needs the parent, so a folder must come before
             // what is in it.
-            std::fs::create_dir(&target).map_err(|_| refused("a folder out of order"))?;
+            std::fs::create_dir(&target).map_err(|e| create_error("folder", e))?;
             self.dirs += 1;
             return Ok(());
         }
@@ -134,12 +193,13 @@ impl Landing {
             .write(true)
             .create_new(true)
             .open(&target)
-            .map_err(|_| refused("a file out of order"))?;
+            .map_err(|e| create_error("file", e))?;
+        // Marked before any data, so even a copy cut short is marked.
+        mark_from_internet(&target)?;
         self.open = Some(Receiving {
             file,
             left: size,
             hash: Sha256::new(),
-            path: target,
         });
         Ok(())
     }
@@ -177,8 +237,6 @@ impl Landing {
             return Err(Error::Checksum("a file copied out of the sandbox".into()));
         }
         open.file.sync_all().map_err(write_error)?;
-        drop(open.file);
-        mark_from_internet(&open.path)?;
         self.files += 1;
         Ok(())
     }
@@ -196,11 +254,20 @@ impl Landing {
         if self.top.is_none() {
             return Err(refused("nothing"));
         }
+        // Fails if something took the destination's name meanwhile.
+        std::fs::rename(&self.root, &self.dest).map_err(|e| {
+            if self.dest.symlink_metadata().is_ok() {
+                exists_error(&self.dest)
+            } else {
+                Error::io("naming the folder copied into", e)
+            }
+        })?;
         self.kept = true;
         Ok(Landed {
             files: self.files,
             dirs: self.dirs,
             bytes: self.received,
+            renamed: self.renamed,
         })
     }
 }
@@ -222,8 +289,14 @@ impl Drop for Landing {
 fn mark_from_internet(path: &Path) -> Result<()> {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
-    std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
-        .map_err(|e| Error::io("marking a copied file as from the internet", e))
+    std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n").map_err(|e| {
+        Error::io(
+            "marking a copied file as downloaded from the internet (the destination drive \
+             may not hold that mark, as FAT and exFAT drives cannot; copy into a folder on an \
+             NTFS drive)",
+            e,
+        )
+    })
 }
 
 #[cfg(not(windows))]
@@ -268,7 +341,8 @@ mod tests {
             Landed {
                 files: 3,
                 dirs: 2,
-                bytes: 12
+                bytes: 12,
+                renamed: 0,
             }
         );
         assert_eq!(std::fs::read(dest.join("report/a.txt")).unwrap(), b"hello");
@@ -424,6 +498,96 @@ mod tests {
         l.data(b"ab").unwrap();
         assert!(l.finish().is_err());
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn files_arrive_beside_the_destination_until_the_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        let mut l = Landing::new(&dest, 1024).unwrap();
+        l.item("d", true, 0).unwrap();
+        l.item("d/half", false, 4).unwrap();
+        l.data(b"ab").unwrap();
+        assert!(!dest.exists(), "a half copy is visible at the destination");
+        let partial = tmp.path().join("out.petri-partial");
+        assert!(partial.join("d/half").is_file());
+        #[cfg(windows)]
+        {
+            // Marked before any byte arrives, so a copy cut short by a
+            // crash is marked too.
+            let mut stream = partial.join("d/half").into_os_string();
+            stream.push(":Zone.Identifier");
+            assert!(
+                std::fs::read_to_string(stream)
+                    .unwrap()
+                    .contains("ZoneId=3")
+            );
+        }
+        l.data(b"cd").unwrap();
+        l.file_end(&sha(b"abcd")).unwrap();
+        l.finish().unwrap();
+        assert_eq!(std::fs::read(dest.join("d/half")).unwrap(), b"abcd");
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn a_leftover_partial_folder_blocks_the_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("out.petri-partial")).unwrap();
+        assert!(Landing::new(&tmp.path().join("out"), 1024).is_err());
+        assert!(tmp.path().join("out.petri-partial").is_dir());
+    }
+
+    /// Files Explorer reads on its own just by showing a folder can make
+    /// it connect to a server named in them, so they land with `.txt`
+    /// added.
+    #[test]
+    fn files_explorer_reads_by_itself_get_a_txt_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        let mut l = Landing::new(&dest, 1024).unwrap();
+        l.item("d", true, 0).unwrap();
+        for name in [
+            "a.URL",
+            "b.lnk",
+            "c.scf",
+            "d.library-ms",
+            "e.searchConnector-ms",
+            "Desktop.INI",
+        ] {
+            send_file(&mut l, &format!("d/{name}"), b"x").unwrap();
+        }
+        send_file(&mut l, "d/plain.txt", b"x").unwrap();
+        let landed = l.finish().unwrap();
+        assert_eq!(landed.renamed, 6);
+        for name in [
+            "a.URL.txt",
+            "b.lnk.txt",
+            "c.scf.txt",
+            "Desktop.INI.txt",
+            "plain.txt",
+        ] {
+            assert!(dest.join("d").join(name).is_file(), "{name}");
+        }
+        assert!(!dest.join("d/a.URL").exists());
+        // A folder by such a name is left alone; only files are read.
+        let dest2 = tmp.path().join("out2");
+        let mut l = Landing::new(&dest2, 1024).unwrap();
+        l.item("x.lnk", true, 0).unwrap();
+        assert_eq!(l.finish().unwrap().renamed, 0);
+        assert!(dest2.join("x.lnk").is_dir());
+    }
+
+    #[test]
+    fn the_top_must_be_what_was_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        let mut l = Landing::new(&dest, 1024).unwrap().expect_top("report");
+        assert!(l.item("invoice.pdf.exe", false, 0).is_err());
+        drop(l);
+        let mut l = Landing::new(&dest, 1024).unwrap().expect_top("report");
+        l.item("report", true, 0).unwrap();
+        l.finish().unwrap();
     }
 
     #[cfg(windows)]

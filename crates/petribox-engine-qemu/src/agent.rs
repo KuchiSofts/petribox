@@ -50,6 +50,9 @@ struct Link<S> {
     stream: S,
     /// Bytes read from the port that are not a whole frame yet.
     buffer: Vec<u8>,
+    /// Set when a copy out could not be ended cleanly: what the agent sends
+    /// next may belong to it, so no answer can be trusted any more.
+    lost: bool,
 }
 
 /// The agent of one running sandbox. Calls take turns; while a copy holds
@@ -66,7 +69,11 @@ impl<S: Read + Write + Send> AgentLink<S> {
     /// hello reader had already taken off the port.
     pub fn new(stream: S, buffer: Vec<u8>) -> Self {
         AgentLink {
-            link: Mutex::new(Link { stream, buffer }),
+            link: Mutex::new(Link {
+                stream,
+                buffer,
+                lost: false,
+            }),
             last_stats: Mutex::new(None),
             sides: Mutex::new(Sides::default()),
         }
@@ -214,6 +221,11 @@ impl<S: Read + Write + Send> AgentLink<S> {
 
 impl<S: Read + Write> Link<S> {
     fn send(&mut self, msg: &HostMsg) -> Result<()> {
+        if self.lost {
+            return Err(Error::Engine(
+                "the guest agent stopped answering in order; restart the sandbox".into(),
+            ));
+        }
         write_frame(&mut self.stream, &Frame::Msg(encode(msg))).map_err(port_error)
     }
 
@@ -276,12 +288,7 @@ impl<S: Read + Write> Link<S> {
     ) -> Result<Result<()>> {
         loop {
             match self.recv_any(ANSWER_TIMEOUT)? {
-                Received::Chunk(data) => {
-                    landing.data(&data)?;
-                    if !progress(landing.bytes()) {
-                        return Err(Error::Cancelled);
-                    }
-                }
+                Received::Chunk(data) => landing.data(&data)?,
                 Received::Msg(GuestMsg::FetchItem { path, dir, size }) => {
                     landing.item(&path, dir, size)?;
                 }
@@ -306,6 +313,11 @@ impl<S: Read + Write> Link<S> {
                     return Err(bad_answer("an answer out of turn during a copy out"));
                 }
             }
+            // After every piece, so a copy of many small files can be
+            // cancelled and its caller hears that it still goes.
+            if !progress(landing.bytes()) {
+                return Err(Error::Cancelled);
+            }
         }
     }
 
@@ -318,10 +330,12 @@ impl<S: Read + Write> Link<S> {
         let deadline = Instant::now() + ANSWER_TIMEOUT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.recv_any(left) {
-                Ok(Received::Msg(GuestMsg::Ok | GuestMsg::Error { .. })) | Err(_) => return,
+                Ok(Received::Msg(GuestMsg::Ok | GuestMsg::Error { .. })) => return,
                 Ok(_) => {}
+                Err(_) => break,
             }
         }
+        self.lost = true;
     }
 
     /// Sends `msg` and expects `Ok`.
@@ -550,7 +564,8 @@ impl<S: Read + Write + Send> AgentHandle for AgentLink<S> {
     ) -> Result<Landed> {
         // Made before the port is taken, so a destination that exists is
         // refused without asking the guest anything.
-        let mut landing = Landing::new(&request.dest, request.max_bytes)?;
+        let top = request.path.rsplit('/').next().unwrap_or_default();
+        let mut landing = Landing::new(&request.dest, request.max_bytes)?.expect_top(top);
         let mut link = self.lock();
         link.send(&HostMsg::FetchBegin {
             path: request.path.clone(),
@@ -1121,6 +1136,27 @@ mod tests {
         )
         .unwrap();
         assert!(dest.join("report/summary.txt").is_file());
+    }
+
+    #[test]
+    fn a_copy_of_empty_files_can_still_be_cancelled() {
+        let home = tempfile::tempdir().unwrap();
+        let many = home.path().join("many");
+        fs::create_dir(&many).unwrap();
+        for n in 0..50 {
+            fs::write(many.join(format!("{n}.txt")), b"").unwrap();
+        }
+        let link = serving_guest(home.path());
+        let host = tempfile::tempdir().unwrap();
+        let dest = host.path().join("out");
+        let mut calls = 0;
+        let cancelled = link.copy_out(&copy_out_request("many", &dest, 1 << 30), &mut |_| {
+            calls += 1;
+            calls < 5
+        });
+        assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+        assert_eq!(fs::read_dir(host.path()).unwrap().count(), 0);
+        assert_eq!(link.stats().unwrap().disk_free_kb, 3);
     }
 
     #[test]
