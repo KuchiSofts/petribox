@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The name to ask `RunDir::socket` for.
 pub(crate) const SOCKET_NAME: &str = "ctl";
@@ -264,6 +264,32 @@ fn connect(
     Ok((stream, failed))
 }
 
+/// One line, which must arrive whole by `deadline`: a client that sends a
+/// byte now and then cannot hold the listener.
+fn read_line_by(stream: &mut UnixStream, deadline: Instant) -> Option<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        if left.is_zero() || line.len() as u64 >= MAX_LINE {
+            return None;
+        }
+        stream.set_read_timeout(Some(left)).ok()?;
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    String::from_utf8(line).ok()
+}
+
 /// Reads the one request a connection carries. Something that is not a
 /// request is answered here and gives `None`.
 fn read_request(mut stream: UnixStream) -> Option<(Request, Caller)> {
@@ -271,7 +297,7 @@ fn read_request(mut stream: UnixStream) -> Option<(Request, Caller)> {
     stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(SERVER_IO_TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(SERVER_IO_TIMEOUT)).ok()?;
-    let line = read_line(&mut stream).ok()?;
+    let line = read_line_by(&mut stream, Instant::now() + SERVER_IO_TIMEOUT)?;
     if line.is_empty() {
         return None;
     }
@@ -371,6 +397,32 @@ fn default_network() -> NetworkMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_sent_one_byte_at_a_time_is_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("c.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            // Each byte comes well within the per-read limit.
+            for byte in b"{\"Status\"" {
+                if stream.write_all(&[*byte]).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(400));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let began = Instant::now();
+        assert!(read_request(stream).is_none());
+        let took = began.elapsed();
+        assert!(
+            took < SERVER_IO_TIMEOUT + Duration::from_millis(600),
+            "{took:?}"
+        );
+        client.join().unwrap();
+    }
     use crate::engine::GuestFacts;
     use crate::spec::GuestOs;
 
