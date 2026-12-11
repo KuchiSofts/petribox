@@ -107,6 +107,16 @@ write_files:
       AutomaticLogin=tester
 runcmd:
   - |
+    # A package that did not install means no desktop. Say so and stop, so
+    # the host ends the build now instead of waiting for a desktop.
+    missing=""
+    for p in gdm3 ubuntu-session gnome-terminal nautilus xwayland dconf-cli; do
+      dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null | grep -qx installed || missing="$missing $p"
+    done
+    if [ -n "$missing" ]; then
+      echo "petri: build failed: packages missing:$missing" | tee /dev/console
+      exit 1
+    fi
     export DEBIAN_FRONTEND=noninteractive
     for p in snapd lxd-agent-loader ubuntu-pro-client unattended-upgrades update-notifier-common apport popularity-contest multipath-tools open-iscsi modemmanager packagekit fwupd plymouth open-vm-tools landscape-common needrestart; do
       apt-get -o DPkg::Lock::Timeout=300 purge -y "$p" || true
