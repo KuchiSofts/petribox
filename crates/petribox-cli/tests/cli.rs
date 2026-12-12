@@ -108,7 +108,7 @@ fn other_os_says_not_yet() {
     assert_eq!(v["error"]["code"], "unsupported");
     assert_eq!(
         v["error"]["message"],
-        "windows11 is not supported yet. Run `petri run ubuntu` instead."
+        "windows11 guests are not ready yet. Ubuntu is: run `petri run ubuntu`."
     );
 }
 
@@ -183,16 +183,25 @@ fn stop_unknown_id() {
 }
 
 #[test]
-fn stop_with_kept_sandbox_name_points_to_list_and_reset() {
+fn stop_with_kept_sandbox_name_points_to_list() {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(d.path().join("sandboxes").join("dev-box")).unwrap();
-    petri(d.path())
+    let out = petri(d.path())
         .args(["stop", "dev-box"])
         .assert()
         .code(1)
-        .stderr(predicates::str::contains("saved sandbox"))
+        .stderr(predicates::str::contains(
+            "dev-box is a saved sandbox, not an id",
+        ))
         .stderr(predicates::str::contains("petri list"))
-        .stderr(predicates::str::contains("petri reset dev-box"));
+        .get_output()
+        .stderr
+        .clone();
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        !text.contains("petri reset"),
+        "never suggest a deleting command: {text}"
+    );
 }
 
 #[test]

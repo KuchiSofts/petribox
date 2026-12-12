@@ -42,12 +42,7 @@ pub fn run_dir_of(paths: &DataPaths, id: &str) -> Result<PathBuf> {
         return Ok(paths.run().join(id));
     }
     if check_sandbox_name(id).is_ok() && paths.sandbox_dir(id).is_dir() {
-        return Err(Error::Remote {
-            code: "no_such_sandbox",
-            message: format!(
-                "no running sandbox with id {id}. '{id}' is a saved sandbox: run `petri list` to find its running id, or `petri reset {id}` to delete it."
-            ),
-        });
+        return Err(Error::SavedNotRunning(id.to_string()));
     }
     Err(Error::NoSuchSandbox(id.to_string()))
 }
@@ -86,8 +81,11 @@ mod tests {
         let err = run_dir_of(&paths, "my-box").unwrap_err();
         assert_eq!(err.code(), "no_such_sandbox");
         let text = err.to_string();
-        assert!(text.contains("saved sandbox"), "{text}");
+        assert!(text.contains("saved sandbox, not an id"), "{text}");
         assert!(text.contains("petri list"), "{text}");
-        assert!(text.contains("petri reset my-box"), "{text}");
+        assert!(
+            !text.contains("petri reset"),
+            "never suggest a deleting command: {text}"
+        );
     }
 }

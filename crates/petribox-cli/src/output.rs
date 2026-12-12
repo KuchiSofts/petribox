@@ -8,29 +8,9 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
-/// Formats an error with a plain-English next step where helpful, and scrubs
-/// the user's home folder from the text.
-fn error_message(err: &Error) -> String {
-    let text = match err {
-        Error::Unsupported(what)
-            if matches!(what.as_str(), "windows11" | "windowsxp" | "android") =>
-        {
-            format!("{what} is not supported yet. Run `petri run ubuntu` instead.")
-        }
-        Error::Unsupported(what) if what.starts_with("building a ") => {
-            format!("{what} is not supported yet. Run `petri image build ubuntu` instead.")
-        }
-        Error::NoSuchSandbox(id) => {
-            format!("no sandbox with id {id}. Run `petri list` to see running sandboxes.")
-        }
-        other => other.to_string(),
-    };
-    scrub(&text)
-}
-
 /// The error object every command prints with `--json` when it fails.
 pub fn error_json(err: &Error) -> String {
-    let message = error_message(err);
+    let message = scrub(&err.to_string());
     json!({"error": {"code": err.code(), "message": message}}).to_string()
 }
 
@@ -40,7 +20,7 @@ pub fn fail(json: bool, err: &Error) -> ! {
     if json {
         println!("{}", error_json(err));
     } else {
-        eprintln!("error: {}", error_message(err));
+        eprintln!("error: {}", scrub(&err.to_string()));
     }
     std::process::exit(1)
 }
@@ -142,12 +122,16 @@ mod tests {
     #[test]
     fn errors_as_json() {
         assert_eq!(
-            error_json(&Error::Unsupported("windows11".into())),
-            r#"{"error":{"code":"unsupported","message":"windows11 is not supported yet. Run `petri run ubuntu` instead."}}"#
+            error_json(&Error::UnsupportedOs(
+                petribox_core::spec::GuestOs::Windows11
+            )),
+            r#"{"error":{"code":"unsupported","message":"windows11 guests are not ready yet. Ubuntu is: run `petri run ubuntu`."}}"#
         );
         assert_eq!(
-            error_json(&Error::Unsupported("building a windows11 image".into())),
-            r#"{"error":{"code":"unsupported","message":"building a windows11 image is not supported yet. Run `petri image build ubuntu` instead."}}"#
+            error_json(&Error::UnsupportedImage(
+                petribox_core::spec::GuestOs::Windows11
+            )),
+            r#"{"error":{"code":"unsupported","message":"windows11 images are not ready yet. Ubuntu is: run `petri image build ubuntu`."}}"#
         );
         assert_eq!(
             error_json(&Error::NoSuchSandbox("abcd1234".into())),
