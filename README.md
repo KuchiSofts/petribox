@@ -24,7 +24,7 @@ Petribox starts a clean virtual machine of the system you pick, from its own win
 It is made for developers who need to know how their software behaves on a fresh system: does it install, does it start, does it leak memory, does it pin a CPU core. Every command can answer in JSON, so scripts, CI jobs and AI coding agents such as Claude Code can drive it too.
 
 > [!NOTE]
-> Petribox is young. Ubuntu 26.04 works today on Windows 11 hosts. Windows 11, Windows XP, Android, macOS and your own installer images are on the [roadmap](#roadmap).
+> Petribox is young. Ubuntu 26.04 and Windows 11 (evaluation, for testing) work today on Windows 11 hosts. Windows XP, Android, macOS and your own installer images are on the [roadmap](#roadmap).
 
 ## Highlights
 
@@ -89,7 +89,7 @@ Petribox never ships or hosts operating system images. Each system is downloaded
 | System | Status | Where it comes from |
 |---|---|---|
 | Ubuntu 26.04 desktop | Works | The official cloud image from cloud-images.ubuntu.com, checked against Ubuntu's SHA256SUMS |
-| Windows 11 | Planned | Microsoft's official evaluation ISO, or your own ISO and license |
+| Windows 11 | Works (test use) | Microsoft's official evaluation ISO, 90-day evaluation license, built on your PC with `petri image build windows11`; see [docs/windows11.md](docs/windows11.md). Your own ISO is planned |
 | Windows XP | Planned | Your own installation media and license (there is no legal download) |
 | Android | Planned | Official open-source builds |
 | macOS | Planned, Mac hosts only | Apple's license allows macOS virtual machines only on Apple hardware |
