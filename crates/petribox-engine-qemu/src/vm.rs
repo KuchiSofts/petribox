@@ -366,6 +366,16 @@ impl QemuVm {
         self.port.next_line()
     }
 
+    /// QEMU's run state of the machine, such as `running`, `paused` or
+    /// `internal-error`.
+    pub fn run_state(&mut self) -> Result<String> {
+        let status = self.qmp.execute("query-status", None)?;
+        status["status"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| Error::Engine("QEMU gave no run state".into()))
+    }
+
     /// Presses and releases Enter on the guest's keyboard.
     pub fn press_enter(&mut self) -> Result<()> {
         let keys = json!({ "keys": [{ "type": "qcode", "data": "ret" }] });

@@ -118,9 +118,13 @@ fn first_logon_report(console: &str) -> Report {
     Report::Nothing
 }
 
-/// A machine Windows setup runs in: it can also press Enter.
+/// A machine Windows setup runs in: it can also press Enter, and say
+/// whether QEMU still runs it.
 trait SetupMachine: Machine {
     fn press_enter(&mut self);
+    /// QEMU's run state, such as `running` or `internal-error`, when it
+    /// answers.
+    fn run_state(&mut self) -> Option<String>;
 }
 
 impl SetupMachine for QemuVm {
@@ -128,7 +132,14 @@ impl SetupMachine for QemuVm {
         // A missed press only means the firmware waits for the next one.
         let _ = QemuVm::press_enter(self);
     }
+
+    fn run_state(&mut self) -> Option<String> {
+        QemuVm::run_state(self).ok()
+    }
 }
+
+/// Run states in which QEMU has stopped the machine for good.
+const DEAD_STATES: [&str; 3] = ["internal-error", "guest-panicked", "io-error"];
 
 /// Waits for Windows to install itself, run the first-logon script and
 /// power off, then checks what the script reported.
@@ -174,6 +185,12 @@ fn watch_install(
         }
         if reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
             reported = Some(Instant::now());
+            if let Some(state) = vm.run_state().filter(|s| DEAD_STATES.contains(&s.as_str())) {
+                return Err(Error::Engine(format!(
+                    "QEMU stopped the machine while Windows was installing ({state}); \
+                     its messages are in qemu.log"
+                )));
+            }
             progress(BuildStage::Install {
                 elapsed_s: began.elapsed().as_secs(),
                 last_line: last_console_line(&read_tail(serial)),
@@ -441,6 +458,7 @@ mod tests {
         code: i32,
         presses: u32,
         lines: VecDeque<String>,
+        state: &'static str,
     }
 
     impl Machine for Fake {
@@ -458,6 +476,9 @@ mod tests {
         fn press_enter(&mut self) {
             self.presses += 1;
         }
+        fn run_state(&mut self) -> Option<String> {
+            Some(self.state.to_string())
+        }
     }
 
     fn fake(ticks: u32, code: i32) -> Fake {
@@ -466,6 +487,7 @@ mod tests {
             code,
             presses: 0,
             lines: VecDeque::new(),
+            state: "running",
         }
     }
 
@@ -512,6 +534,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("code 1"), "{error}");
+    }
+
+    #[test]
+    fn a_machine_qemu_stopped_fails_at_once() {
+        let mut vm = fake(u32::MAX, 0);
+        vm.state = "internal-error";
+        let error = watch(&mut vm, "", HOUR).unwrap_err().to_string();
+        assert!(error.contains("internal-error"), "{error}");
     }
 
     #[test]
