@@ -16,7 +16,7 @@ A developer wants to see their app run on a clean Windows 11, then throw the mac
 ## Non-goals
 
 - Hosting or bundling Windows media, or any Microsoft file. Everything comes from Microsoft or virtio-win on the user's PC.
-- Activation, product keys, or getting around the evaluation's 90-day limit. A sandbox lives minutes, and an expired image is rebuilt.
+- Activation, product keys, or getting around the evaluation's 90-day limit. The license forbids use after the evaluation period, and Petribox does not help to extend it.
 - TPM emulation and Secure Boot. QEMU on a Windows host has no TPM emulator.
 - Windows on ARM.
 
@@ -123,3 +123,17 @@ The same crate, built for `x86_64-pc-windows-gnu` as one static `.exe` (no MSVC 
 - Read the evaluation license and quote the parts that matter in the docs before release.
 - Confirm whether `-cpu host` is accepted under WHPX on x86, or leave the CPU at QEMU's default with host CPUID.
 - Confirm the local-account path on the 26H2 evaluation build (first trial).
+
+## Changes made while building it (2026-12-12)
+
+- `PETRISETUP` is a 32 MiB FAT USB stick image, written with the `fatfs` code the Ubuntu seed already uses, in place of an ISO 9660 writer. Setup reads `Autounattend.xml` from removable read/write media.
+  - The stick's USB driver is built into setup, and the virtio disk's driver loads later from the virtio-win CD, so setup numbers the stick disk 0. The answer file installs to disk 1.
+  - The virtio-win ISO is attached as a second CD. `DriverPaths` lists its `viostor` folder under the drive letters D to L, since the letter is not fixed. `first-logon.ps1` finds the CD by its volume label.
+- The agent is built for `x86_64-pc-windows-msvc` with the C runtime linked in (`+crt-static`). It needs only DLLs that ship with Windows, and no MinGW toolchain is needed.
+- The agent starts from a scheduled task at sign-in, through a hidden `start.ps1`. On the first start after the install, the same script reports the idle memory and shuts down for sealing.
+- The owner read the license summary and accepted it on 2026-12-12, with these guards:
+  - the build shows the notice and asks before any download;
+  - one Windows 11 sandbox runs at a time;
+  - the docs say "test use only";
+  - the docs say plainly that the LabConfig values are undocumented.
+- `--iso` (your own ISO) is not in this first version.

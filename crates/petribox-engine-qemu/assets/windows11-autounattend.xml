@@ -44,8 +44,11 @@
         </RunSynchronousCommand>
       </RunSynchronous>
       <DiskConfiguration>
+        <!-- Setup numbers the PETRISETUP stick 0: its USB driver is built in,
+             while the virtio disk's driver loads later from the CD. So the
+             system disk is 1. -->
         <Disk wcm:action="add">
-          <DiskID>0</DiskID>
+          <DiskID>1</DiskID>
           <WillWipeDisk>true</WillWipeDisk>
           <CreatePartitions>
             <CreatePartition wcm:action="add">
@@ -90,7 +93,7 @@
             </MetaData>
           </InstallFrom>
           <InstallTo>
-            <DiskID>0</DiskID>
+            <DiskID>1</DiskID>
             <PartitionID>3</PartitionID>
           </InstallTo>
         </OSImage>

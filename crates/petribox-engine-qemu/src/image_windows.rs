@@ -380,6 +380,11 @@ mod tests {
         assert!(xml.contains("<HideOnlineAccountScreens>true</HideOnlineAccountScreens>"));
         assert!(xml.contains("first-logon.ps1 -Stick %d:"));
         assert!(xml.contains("<ComputerName>SANDBOX</ComputerName>"));
+        // Setup numbers the USB stick 0: its driver is built in, while the
+        // virtio disk's driver loads later from the CD. Disk 1 is the one
+        // Windows goes on, and nothing touches disk 0.
+        assert_eq!(xml.matches("<DiskID>1</DiskID>").count(), 2);
+        assert!(!xml.contains("<DiskID>0</DiskID>"));
         for check in ["BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck"] {
             assert!(xml.contains(check), "{check}");
         }
