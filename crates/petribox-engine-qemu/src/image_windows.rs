@@ -1,0 +1,537 @@
+//! Builds the Windows 11 image from Microsoft's Windows 11 Enterprise
+//! Evaluation ISO, downloaded on this PC. Windows installs itself with the
+//! answer file in `assets/windows11-autounattend.xml`, then
+//! `assets/windows11-first-logon.ps1` installs the virtio drivers and the
+//! guest agent, trims the system and shuts it down. One more start measures
+//! the idle desktop, and the disk is packed into the image.
+//!
+//! Petribox never hosts or bundles any Microsoft file.
+
+use crate::args::Tuning;
+use crate::image_ubuntu::{
+    Boot, BuildStage, LOG_FILE, Machine, REPORT_EVERY, check_cancel, last_console_line, read_tail,
+    seal, watch_settle, with_log,
+};
+use crate::locate::{QemuInstall, WINDOWS_AGENT, agent_binary};
+use crate::seed::write_setup_stick;
+use crate::vm::{BootExtras, QemuEngine, QemuVm, qemu_img};
+use petribox_core::config::{Overrides, resolve};
+use petribox_core::fetch::{Digest, download_verified_until};
+use petribox_core::images::{ImageManifest, PartialImage, check_not_built, utc_timestamp};
+use petribox_core::paths::DataPaths;
+use petribox_core::spec::{GuestOs, NetworkMode};
+use petribox_core::supervisor::lock_sandbox;
+use petribox_core::{Error, Result, os};
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant, SystemTime};
+
+/// Microsoft's Evaluation Center link for the en-US x64 ISO. It needs no
+/// form or sign-in and redirects to the current build.
+pub const WINDOWS_ISO_URL: &str =
+    "https://go.microsoft.com/fwlink/?LinkId=2382600&clcid=0x409&culture=en-us&country=us";
+/// The SHA-256 Microsoft publishes for that ISO in support article
+/// KB5130867 (https://support.microsoft.com/help/5130867). A new build
+/// from Microsoft no longer matches, and Petribox must be updated.
+pub const WINDOWS_ISO_SHA256: &str =
+    "bc3f24086ebadc94489066b5ad78089e2cf5c3491e90e790bb81a2b199c10e38";
+pub const WINDOWS_RELEASE: &str = "11 Enterprise Evaluation 26H2 (26300.9457)";
+const WINDOWS_ISO_FILE: &str = "windows11-enterprise-eval-26h2-en-us.iso";
+/// The edition inside the evaluation ISO; it has only this one.
+const IMAGE_INDEX: u32 = 1;
+
+/// The virtio drivers for Windows, at a fixed version, never "latest".
+/// The project publishes no hash, so this one was taken by a maintainer
+/// from a download on 2026-12-12. A changed file on the server is refused.
+pub const VIRTIO_URL: &str = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso";
+pub const VIRTIO_SHA256: &str = "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d";
+const VIRTIO_FILE: &str = "virtio-win-0.1.302.iso";
+
+const OS: GuestOs = GuestOs::Windows11;
+const AUTOUNATTEND: &str = include_str!("../assets/windows11-autounattend.xml");
+const FIRST_LOGON: &str = include_str!("../assets/windows11-first-logon.ps1");
+const START: &str = include_str!("../assets/windows11-start.ps1");
+const DISK_SIZE: &str = "64G";
+const INSTALL_LIMIT: Duration = Duration::from_secs(90 * 60);
+const BUILD_LOCK: &str = "the windows11 image (a build of it is running)";
+/// The firmware waits a few seconds for a key before it starts from the
+/// Windows CD. Enter is pressed this often for this long.
+const PRESS_EVERY: Duration = Duration::from_secs(1);
+const PRESS_FOR: Duration = Duration::from_secs(30);
+/// Drive letters the virtio-win CD may get in Windows setup.
+const LETTERS: &str = "DEFGHIJKL";
+
+const BUILD_OK: &str = "PETRI-BUILD-OK";
+const BUILD_FAIL: &str = "PETRI-BUILD-FAIL";
+
+/// The license terms a person accepts before a build starts, in short. The
+/// full text is in the evaluation itself, under Settings > System > About.
+pub const LICENSE_NOTICE: &str = "\
+Building this image installs Windows 11 Enterprise Evaluation, downloaded from Microsoft.
+By going on you accept Microsoft's license terms for it (https://aka.ms/useterms). In short:
+  - It is for testing and demos only: not for commercial, non-profit or
+    revenue-generating work, and not after its 90 days.
+  - One license is one running copy, so Petribox runs one Windows sandbox at a time.
+  - Microsoft may collect data as its privacy statement says (https://aka.ms/privacy).
+  - In the United States, disputes go to binding individual arbitration.
+Setup's TPM and Secure Boot checks are skipped with registry values Microsoft does
+not document, because QEMU on Windows has no TPM.";
+
+/// The answer file with the edition and the driver folders filled in.
+pub fn autounattend(image_index: u32) -> String {
+    let paths: Vec<String> = LETTERS
+        .chars()
+        .enumerate()
+        .map(|(n, letter)| {
+            format!(
+                "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"{}\">\n          <Path>{letter}:\\viostor\\w11\\amd64</Path>\n        </PathAndCredentials>",
+                n + 1
+            )
+        })
+        .collect();
+    AUTOUNATTEND
+        .replace("@@DRIVER_PATHS@@", &paths.join("\n"))
+        .replace("@@IMAGE_INDEX@@", &image_index.to_string())
+}
+
+/// What the first-logon script reported on the serial console.
+#[derive(Debug, PartialEq)]
+enum Report {
+    Ok,
+    Failed(String),
+    Nothing,
+}
+
+fn first_logon_report(console: &str) -> Report {
+    for line in console.lines().rev() {
+        let line = line.trim();
+        if line == BUILD_OK {
+            return Report::Ok;
+        }
+        if let Some(reason) = line.strip_prefix(BUILD_FAIL) {
+            return Report::Failed(reason.trim().to_string());
+        }
+    }
+    Report::Nothing
+}
+
+/// A machine Windows setup runs in: it can also press Enter.
+trait SetupMachine: Machine {
+    fn press_enter(&mut self);
+}
+
+impl SetupMachine for QemuVm {
+    fn press_enter(&mut self) {
+        // A missed press only means the firmware waits for the next one.
+        let _ = QemuVm::press_enter(self);
+    }
+}
+
+/// Waits for Windows to install itself, run the first-logon script and
+/// power off, then checks what the script reported.
+fn watch_install(
+    vm: &mut dyn SetupMachine,
+    serial: &Path,
+    limit: Duration,
+    progress: &mut dyn FnMut(BuildStage),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let began = Instant::now();
+    let mut reported: Option<Instant> = None;
+    let mut pressed: Option<Instant> = None;
+    loop {
+        check_cancel(cancel)?;
+        if let Some(code) = vm.exit_code()? {
+            if code != 0 {
+                return Err(Error::Engine(format!(
+                    "QEMU ended with code {code} while Windows was installing"
+                )));
+            }
+            let console =
+                String::from_utf8_lossy(&fs::read(serial).unwrap_or_default()).into_owned();
+            return match first_logon_report(&console) {
+                Report::Ok => Ok(()),
+                Report::Failed(reason) => Err(Error::Engine(format!(
+                    "setting up the new Windows failed: {reason}"
+                ))),
+                Report::Nothing => Err(Error::Engine(
+                    "Windows shut down before its first logon finished".into(),
+                )),
+            };
+        }
+        if began.elapsed() >= limit {
+            return Err(Error::Timeout(format!(
+                "installing Windows ({} minute limit)",
+                limit.as_secs() / 60
+            )));
+        }
+        if began.elapsed() < PRESS_FOR && pressed.is_none_or(|at| at.elapsed() >= PRESS_EVERY) {
+            pressed = Some(Instant::now());
+            vm.press_enter();
+        }
+        if reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
+            reported = Some(Instant::now());
+            progress(BuildStage::Install {
+                elapsed_s: began.elapsed().as_secs(),
+                last_line: last_console_line(&read_tail(serial)),
+            });
+        }
+        vm.guest_line();
+    }
+}
+
+struct BuildFiles {
+    disk: PathBuf,
+    stick: PathBuf,
+    sealed: PathBuf,
+}
+
+impl BuildFiles {
+    fn new(dir: &Path) -> BuildFiles {
+        BuildFiles {
+            disk: dir.join("disk.partial.qcow2"),
+            stick: dir.join("setup.img"),
+            sealed: dir.join("disk.sealed.qcow2"),
+        }
+    }
+
+    fn all(&self) -> [&PathBuf; 3] {
+        [&self.disk, &self.stick, &self.sealed]
+    }
+
+    fn remove_leftovers(&self) -> Result<()> {
+        for file in self.all() {
+            match fs::remove_file(file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io("removing what an earlier build left", e)),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn begin(paths: &DataPaths) -> Result<File> {
+    let dir = paths.image_dir(OS);
+    paths.create_root()?;
+    fs::create_dir_all(&dir).map_err(|e| Error::io("creating the image folder", e))?;
+    let lock = lock_sandbox(&dir, BUILD_LOCK)?;
+    check_not_built(paths, OS)?;
+    BuildFiles::new(&dir).remove_leftovers()?;
+    Ok(lock)
+}
+
+/// Builds the Windows 11 image under `images/windows11`. The caller has
+/// shown [`LICENSE_NOTICE`] and the person accepted it.
+///
+/// A build that fails leaves the downloads and `last-build.log` and nothing
+/// else. An image that is there already is never replaced.
+pub fn build_windows11(
+    q: &QemuInstall,
+    tuning: &Tuning,
+    paths: &DataPaths,
+    progress: &mut dyn FnMut(BuildStage),
+    cancel: &AtomicBool,
+) -> Result<ImageManifest> {
+    let dir = paths.image_dir(OS);
+    let _lock = begin(paths)?;
+    let agent = fs::read(agent_binary(&WINDOWS_AGENT)?)
+        .map_err(|e| Error::io("reading the guest agent", e))?;
+
+    let downloads = dir.join("download");
+    let windows_iso = downloads.join(WINDOWS_ISO_FILE);
+    let virtio_iso = downloads.join(VIRTIO_FILE);
+    for (url, sha256, dest) in [
+        (WINDOWS_ISO_URL, WINDOWS_ISO_SHA256, &windows_iso),
+        (VIRTIO_URL, VIRTIO_SHA256, &virtio_iso),
+    ] {
+        let digest = Digest::Sha256(sha256.to_string());
+        download_verified_until(
+            url,
+            &digest,
+            dest,
+            &mut |received, total| progress(BuildStage::Download(received, total)),
+            cancel,
+        )
+        .map_err(|error| match error {
+            Error::Checksum { .. } if url == WINDOWS_ISO_URL => {
+                Error::Engine("Microsoft published a new Windows 11 build; update Petribox".into())
+            }
+            other => other,
+        })?;
+        check_cancel(cancel)?;
+    }
+
+    let files = BuildFiles::new(&dir);
+    let mut partial = PartialImage::new(&dir);
+    for file in files.all() {
+        partial.track(file);
+    }
+    let create = ["create", "-q", "-f", "qcow2"].map(OsStr::new);
+    let create = [
+        &create[..],
+        &[files.disk.as_os_str(), OsStr::new(DISK_SIZE)],
+    ]
+    .concat();
+    qemu_img(q, &create, "qemu-img could not make the disk")?;
+    let answer = autounattend(IMAGE_INDEX);
+    write_setup_stick(
+        &files.stick,
+        &[
+            ("Autounattend.xml", answer.as_bytes()),
+            ("first-logon.ps1", FIRST_LOGON.as_bytes()),
+            ("start.ps1", START.as_bytes()),
+            (WINDOWS_AGENT.name, &agent),
+        ],
+    )?;
+
+    let log = dir.join(LOG_FILE);
+    let _ = fs::remove_file(&log);
+    let engine = QemuEngine {
+        install: q.clone(),
+        tuning: tuning.clone(),
+        paths: paths.clone(),
+    };
+    // No network while it installs: setup cannot fetch updates or ask for
+    // an online account.
+    let overrides = Overrides {
+        headless: true,
+        net: Some(NetworkMode::None),
+        ..Overrides::default()
+    };
+    let spec = resolve(OS.as_str(), &overrides, os::host_cpus())?;
+    let boot = Boot {
+        engine: &engine,
+        spec: &spec,
+        paths,
+        disk: &files.disk,
+        log: &log,
+    };
+    let cdroms = [windows_iso.as_path(), virtio_iso.as_path()];
+    let setup = BootExtras {
+        cdroms: &cdroms,
+        setup_stick: Some(&files.stick),
+        ..BootExtras::default()
+    };
+    let install = &mut |vm: &mut QemuVm, serial: &Path| {
+        watch_install(vm, serial, INSTALL_LIMIT, progress, cancel)
+    };
+    boot.run(&setup, install)
+        .map_err(|error| with_log(error, &log))?;
+
+    progress(BuildStage::Settle);
+    check_cancel(cancel)?;
+    let settle = &mut |vm: &mut QemuVm, _: &Path| watch_settle(vm, cancel);
+    let idle_used_kb = boot
+        .run(&BootExtras::default(), settle)
+        .map_err(|error| with_log(error, &log))?;
+
+    check_cancel(cancel)?;
+    progress(BuildStage::Seal);
+    let golden = paths.golden_disk(OS);
+    let disk_bytes = seal(q, &files.disk, &files.sealed, &golden, cancel)?;
+    let manifest = ImageManifest {
+        os: OS,
+        release: WINDOWS_RELEASE.to_string(),
+        source_url: WINDOWS_ISO_URL.to_string(),
+        source_sha256: WINDOWS_ISO_SHA256.to_string(),
+        built_utc: utc_timestamp(SystemTime::now()),
+        firmware: "uefi".to_string(),
+        disk_bytes,
+        idle_used_kb,
+        kernel: None,
+        initrd: None,
+        root: None,
+        agent: Some(petribox_proto::VERSION),
+    };
+    if let Err(error) = partial.commit(&manifest) {
+        let _ = fs::remove_file(&golden);
+        return Err(error);
+    }
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn the_answer_file_has_every_blank_filled() {
+        let xml = autounattend(1);
+        assert!(!xml.contains("@@"), "a placeholder is left");
+        assert!(xml.contains("<Value>1</Value>"));
+        for letter in LETTERS.chars() {
+            assert!(
+                xml.contains(&format!("<Path>{letter}:\\viostor\\w11\\amd64</Path>")),
+                "{letter}"
+            );
+        }
+        assert_eq!(xml.matches("wcm:keyValue=").count(), LETTERS.len());
+    }
+
+    #[test]
+    fn the_answer_file_makes_tester_and_runs_the_first_logon_script() {
+        let xml = autounattend(1);
+        assert!(xml.contains("<Name>tester</Name>"));
+        assert!(xml.contains("<HideOnlineAccountScreens>true</HideOnlineAccountScreens>"));
+        assert!(xml.contains("first-logon.ps1 -Stick %d:"));
+        assert!(xml.contains("<ComputerName>SANDBOX</ComputerName>"));
+        for check in ["BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck"] {
+            assert!(xml.contains(check), "{check}");
+        }
+    }
+
+    #[test]
+    fn the_answer_file_is_well_formed_xml() {
+        // Every element that opens also closes, in order.
+        let xml = autounattend(1);
+        let mut open: Vec<String> = Vec::new();
+        let mut rest = xml.as_str();
+        while let Some(start) = rest.find('<') {
+            let end = rest[start..].find('>').unwrap() + start;
+            let tag = &rest[start + 1..end];
+            rest = &rest[end + 1..];
+            if tag.starts_with('?') || tag.starts_with('!') || tag.ends_with('/') {
+                continue;
+            }
+            let name = tag.split_whitespace().next().unwrap();
+            match name.strip_prefix('/') {
+                Some(closing) => assert_eq!(open.pop().as_deref(), Some(closing)),
+                None => open.push(name.to_string()),
+            }
+        }
+        assert!(open.is_empty(), "left open: {open:?}");
+    }
+
+    #[test]
+    fn the_scripts_are_plain_ascii() {
+        // Windows PowerShell 5.1 reads a file without a byte order mark in
+        // the system code page, so anything but ASCII could change meaning.
+        for (name, text) in [("first-logon", FIRST_LOGON), ("start", START)] {
+            assert!(text.is_ascii(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_report_is_the_last_mark_on_the_console() {
+        assert_eq!(
+            first_logon_report("boot\nPETRI-STEP trim\nPETRI-BUILD-OK\n"),
+            Report::Ok
+        );
+        assert_eq!(
+            first_logon_report("PETRI-BUILD-FAIL the virtio-win CD is not in the machine\r\n"),
+            Report::Failed("the virtio-win CD is not in the machine".into())
+        );
+        assert_eq!(first_logon_report("PETRI-STEP drivers\n"), Report::Nothing);
+        assert_eq!(first_logon_report(""), Report::Nothing);
+    }
+
+    /// A machine that ends with `code` after `ticks` ticks.
+    struct Fake {
+        ticks: u32,
+        code: i32,
+        presses: u32,
+        lines: VecDeque<String>,
+    }
+
+    impl Machine for Fake {
+        fn exit_code(&mut self) -> Result<Option<i32>> {
+            Ok((self.ticks == 0).then_some(self.code))
+        }
+        fn guest_line(&mut self) -> Option<String> {
+            self.ticks = self.ticks.saturating_sub(1);
+            std::thread::sleep(Duration::from_millis(1));
+            self.lines.pop_front()
+        }
+    }
+
+    impl SetupMachine for Fake {
+        fn press_enter(&mut self) {
+            self.presses += 1;
+        }
+    }
+
+    fn fake(ticks: u32, code: i32) -> Fake {
+        Fake {
+            ticks,
+            code,
+            presses: 0,
+            lines: VecDeque::new(),
+        }
+    }
+
+    fn watch(vm: &mut Fake, console: &str, limit: Duration) -> Result<()> {
+        let d = tempfile::tempdir().unwrap();
+        let serial = d.path().join("serial.log");
+        fs::write(&serial, console).unwrap();
+        watch_install(vm, &serial, limit, &mut |_| {}, &AtomicBool::new(false))
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn an_install_that_reports_ok_and_powers_off_is_done() {
+        let mut vm = fake(3, 0);
+        watch(&mut vm, "PETRI-BUILD-OK\n", HOUR).unwrap();
+        assert_eq!(vm.presses, 1, "Enter is pressed for the CD prompt");
+    }
+
+    #[test]
+    fn a_failed_first_logon_gives_its_reason() {
+        let error = watch(
+            &mut fake(1, 0),
+            "PETRI-BUILD-FAIL pnputil could not install NetKVM (5)\n",
+            HOUR,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("pnputil could not install NetKVM (5)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn powering_off_without_a_report_is_an_error() {
+        let error = watch(&mut fake(1, 0), "", HOUR).unwrap_err().to_string();
+        assert!(error.contains("before its first logon finished"), "{error}");
+    }
+
+    #[test]
+    fn qemu_failing_is_an_error_even_with_a_report() {
+        let error = watch(&mut fake(1, 1), "PETRI-BUILD-OK\n", HOUR)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("code 1"), "{error}");
+    }
+
+    #[test]
+    fn an_install_that_never_ends_times_out() {
+        let error = watch(&mut fake(u32::MAX, 0), "", Duration::from_millis(50)).unwrap_err();
+        assert!(matches!(error, Error::Timeout(_)), "{error}");
+    }
+
+    #[test]
+    fn a_cancelled_build_stops_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let serial = d.path().join("serial.log");
+        let cancel = AtomicBool::new(true);
+        let outcome = watch_install(&mut fake(u32::MAX, 0), &serial, HOUR, &mut |_| {}, &cancel);
+        assert!(outcome.is_err());
+    }
+
+    #[test]
+    fn the_pinned_hashes_are_sha256() {
+        for hash in [WINDOWS_ISO_SHA256, VIRTIO_SHA256] {
+            assert_eq!(hash.len(), 64);
+            assert!(
+                hash.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
+        }
+    }
+}
