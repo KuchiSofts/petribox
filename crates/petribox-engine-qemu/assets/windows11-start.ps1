@@ -7,16 +7,30 @@ $ErrorActionPreference = 'Stop'
 $home_dir = 'C:\ProgramData\Petribox'
 $pending = "$home_dir\seal-pending"
 
+# Build-time notes go to the first serial port, which the host keeps in
+# the build log.
+function Say([string]$line) {
+    try {
+        $port = New-Object System.IO.Ports.SerialPort 'COM1', 115200
+        $port.Open()
+        $port.WriteLine($line)
+        $port.Close()
+    } catch {}
+}
+
 if (Test-Path $pending) {
-    Start-Sleep -Seconds 45
-    $os = Get-CimInstance Win32_OperatingSystem
-    $used = $os.TotalVisibleMemorySize - $os.FreePhysicalMemory
-    $port = [System.IO.File]::Open('\\.\Global\petribox.agent', 'Open', 'ReadWrite')
-    $line = [System.Text.Encoding]::ASCII.GetBytes("IDLE used_kb=$used`n")
-    $port.Write($line, 0, $line.Length)
-    $port.Flush()
-    $port.Close()
-    Remove-Item $pending -Force
+    try {
+        Say 'PETRI-SETTLE start'
+        Start-Sleep -Seconds 45
+        # The agent opens the virtio port; .NET cannot open a device path.
+        $agent = Start-Process 'C:\Program Files\Petribox\petribox-agent.exe' `
+            -ArgumentList '--report-idle' -Wait -PassThru -WindowStyle Hidden
+        if ($agent.ExitCode -ne 0) { throw "the agent could not report ($($agent.ExitCode))" }
+        Say 'PETRI-SETTLE reported'
+        Remove-Item $pending -Force
+    } catch {
+        Say "PETRI-SETTLE-FAIL $($_.Exception.Message)"
+    }
     Stop-Computer -Force
     exit 0
 }
