@@ -151,7 +151,7 @@ pub fn build_args(
                 escape_path(cd)
             ),
         );
-        add("-device", format!("ide-cd,drive=cd{index}"));
+        add("-device", format!("ide-cd,drive=cd{index},bus=ide.{index}"));
     }
     match spec.network {
         NetworkMode::Internet => {
@@ -307,13 +307,13 @@ mod tests {
             "-drive",
             "if=none,id=cd0,media=cdrom,readonly=on,file=D/win11.iso"
         ));
-        assert!(has(&a, "-device", "ide-cd,drive=cd0"));
+        assert!(has(&a, "-device", "ide-cd,drive=cd0,bus=ide.0"));
         assert!(has(
             &a,
             "-drive",
             "if=none,id=cd1,media=cdrom,readonly=on,file=D/virtio-win.iso"
         ));
-        assert!(has(&a, "-device", "ide-cd,drive=cd1"));
+        assert!(has(&a, "-device", "ide-cd,drive=cd1,bus=ide.1"));
         assert!(has(
             &a,
             "-drive",
@@ -651,8 +651,12 @@ mod tests {
             .unwrap();
         assert!(made.success());
         std::fs::copy(qemu.firmware_vars_template(), at("vars.fd")).unwrap();
-        std::fs::write(at("seed.img"), vec![0u8; 1024 * 1024]).unwrap();
+        for name in ["seed.img", "cd0.iso", "cd1.iso", "stick.img"] {
+            std::fs::write(at(name), vec![0u8; 1024 * 1024]).unwrap();
+        }
         let (disk, seed, vars) = (at("disk.qcow2"), at("seed.img"), at("vars.fd"));
+        let (cd0, cd1, stick) = (at("cd0.iso"), at("cd1.iso"), at("stick.img"));
+        let cdroms = [cd0.as_path(), cd1.as_path()];
         let (qmp_sock, agent_sock, serial_log) =
             (at("qmp.sock"), at("agent.sock"), at("serial.log"));
         let f = VmFiles {
@@ -666,8 +670,8 @@ mod tests {
             serial_log: &serial_log,
             export: None,
             kernel: None,
-            cdroms: &[],
-            setup_stick: None,
+            cdroms: &cdroms,
+            setup_stick: Some(&stick),
         };
         let mut s = spec();
         s.headless = true;

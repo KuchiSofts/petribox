@@ -8,10 +8,20 @@ use petribox_core::{Error, Result};
 use petribox_engine_qemu::image_ubuntu::{
     BuildStage, UBUNTU_DISK_BUDGET, UBUNTU_IDLE_BUDGET_KB, UBUNTU_RELEASE, build_ubuntu,
 };
+use petribox_engine_qemu::image_windows::{LICENSE_NOTICE, build_windows11};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The engine's image builders all take the same arguments.
+type BuildFn = fn(
+    &petribox_engine_qemu::locate::QemuInstall,
+    &petribox_engine_qemu::args::Tuning,
+    &petribox_core::paths::DataPaths,
+    &mut dyn FnMut(BuildStage),
+    &AtomicBool,
+) -> Result<ImageManifest>;
 
 /// A line that is drawn again and again stays within a narrow terminal.
 const LINE_WIDTH: usize = 78;
@@ -27,10 +37,15 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 pub enum Action {
-    /// Download a system and prepare it. Takes 5 to 15 minutes
+    /// Download a system and prepare it. Ubuntu takes 5 to 15 minutes,
+    /// Windows 11 about an hour
     Build {
-        /// The system to build: ubuntu
+        /// The system to build: ubuntu or windows11
         os: String,
+        /// Accept the system's license terms without being asked
+        /// (Windows 11 Enterprise Evaluation)
+        #[arg(long)]
+        accept_license: bool,
     },
     /// Show the images that are built
     List,
@@ -43,7 +58,7 @@ pub enum Action {
 
 pub fn run(args: &Args) -> Result<bool> {
     match &args.action {
-        Action::Build { os } => build(parse_os(os)?, args.json),
+        Action::Build { os, accept_license } => build(parse_os(os)?, *accept_license, args.json),
         Action::List => list(args.json),
         Action::Remove { os } => remove(parse_os(os)?, args.json),
     }
@@ -203,17 +218,53 @@ impl Progress {
     }
 }
 
-fn build(os: GuestOs, json: bool) -> Result<bool> {
-    if os != GuestOs::Ubuntu {
-        return Err(Error::Unsupported(format!("building a {os} image")));
+/// Whether an answer to "accept the license?" is a yes.
+fn accepts(answer: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case("yes")
+}
+
+/// Shows the license notice and asks once. Without a terminal to ask on,
+/// only `--accept-license` accepts.
+fn confirm_license(os: GuestOs, accepted: bool, json: bool) -> Result<()> {
+    if accepted {
+        return Ok(());
     }
+    let declined = || Error::LicenseNotAccepted(os.to_string());
+    if json || !std::io::stdin().is_terminal() {
+        return Err(declined());
+    }
+    eprintln!("{LICENSE_NOTICE}\n");
+    eprint!("Type yes to accept and build: ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| Error::io("reading the answer", e))?;
+    if accepts(&answer) {
+        Ok(())
+    } else {
+        Err(declined())
+    }
+}
+
+fn build(os: GuestOs, accept_license: bool, json: bool) -> Result<bool> {
+    let (minutes, builder): (&str, BuildFn) = match os {
+        GuestOs::Ubuntu => ("5 to 15 minutes", build_ubuntu),
+        GuestOs::Windows11 => {
+            confirm_license(os, accept_license, json)?;
+            ("about an hour", build_windows11)
+        }
+        _ => return Err(Error::Unsupported(format!("building a {os} image"))),
+    };
     let paths = data_paths()?;
     paths.create_root()?;
     check_not_built(&paths, os)?;
     let engine = engine(&paths)?;
     let mut progress = Progress::new();
     if !json {
-        output::say("Building the ubuntu image. This takes 5 to 15 minutes. Ctrl+C stops it.\n");
+        output::say(&format!(
+            "Building the {os} image. This takes {minutes}. Ctrl+C stops it.\n"
+        ));
     }
     // Ctrl+C ends the build cleanly: the machine is stopped and only the
     // verified download is kept for the next try.
@@ -221,7 +272,7 @@ fn build(os: GuestOs, json: bool) -> Result<bool> {
     let flag = cancel.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
         .map_err(|e| Error::io("setting up Ctrl+C", std::io::Error::other(e)))?;
-    let built = build_ubuntu(
+    let built = builder(
         &engine.install,
         &engine.tuning,
         &paths,
@@ -238,7 +289,10 @@ fn build(os: GuestOs, json: bool) -> Result<bool> {
         output::print_json(&result_json(&image));
     } else {
         output::say(&summary(&image));
-        for warning in budget_warnings(&image) {
+        for warning in budget_warnings(&image)
+            .into_iter()
+            .filter(|_| os == GuestOs::Ubuntu)
+        {
             output::say(&format!("Warning: {warning}.\n"));
         }
     }
@@ -287,6 +341,16 @@ mod tests {
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn only_yes_accepts_the_license() {
+        for yes in ["yes", "YES\n", "  Yes \r\n"] {
+            assert!(accepts(yes), "{yes:?}");
+        }
+        for no in ["", "y", "no", "yes please", "\n"] {
+            assert!(!accepts(no), "{no:?}");
+        }
+    }
 
     #[test]
     fn sizes_are_rounded_for_people() {

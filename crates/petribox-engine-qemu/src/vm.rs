@@ -366,6 +366,12 @@ impl QemuVm {
         self.port.next_line()
     }
 
+    /// Presses and releases Enter on the guest's keyboard.
+    pub fn press_enter(&mut self) -> Result<()> {
+        let keys = json!({ "keys": [{ "type": "qcode", "data": "ret" }] });
+        self.qmp.execute("send-key", Some(keys)).map(|_| ())
+    }
+
     /// Whether QEMU ended within `limit`.
     fn ended_within(&mut self, limit: Duration) -> Result<bool> {
         let deadline = Instant::now() + limit;

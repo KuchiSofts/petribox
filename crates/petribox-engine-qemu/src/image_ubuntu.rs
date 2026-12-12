@@ -41,7 +41,7 @@ const DISK_SIZE: &str = "20G";
 const INSTALL_LIMIT: Duration = Duration::from_secs(45 * 60);
 const SETTLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How often the install reports what the console shows.
-const REPORT_EVERY: Duration = Duration::from_secs(5);
+pub(crate) const REPORT_EVERY: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
 /// How much of the console log is read to find its last line.
 const TAIL_BYTES: u64 = 4096;
@@ -138,7 +138,7 @@ impl BuildFiles {
 }
 
 /// What the build's watch loops need from a running machine.
-trait Machine {
+pub(crate) trait Machine {
     /// The exit code once the machine has ended.
     fn exit_code(&mut self) -> Result<Option<i32>>;
     /// Waits about one tick, and gives what the guest sent meanwhile.
@@ -158,7 +158,7 @@ impl Machine for QemuVm {
     }
 }
 
-fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::SeqCst) {
         return Err(Error::Cancelled);
     }
@@ -212,7 +212,7 @@ fn plain_text(bytes: &[u8]) -> String {
 
 /// The last line with something on it in what a console printed, as plain
 /// text of at most `CONSOLE_LINE_CHARS` characters.
-fn last_console_line(bytes: &[u8]) -> String {
+pub(crate) fn last_console_line(bytes: &[u8]) -> String {
     let text = plain_text(bytes);
     let last = text.lines().map(str::trim).rfind(|line| !line.is_empty());
     last.unwrap_or_default()
@@ -223,7 +223,7 @@ fn last_console_line(bytes: &[u8]) -> String {
 
 /// The last `TAIL_BYTES` bytes of a file that may still be growing. Empty
 /// when the file cannot be read.
-fn read_tail(path: &Path) -> Vec<u8> {
+pub(crate) fn read_tail(path: &Path) -> Vec<u8> {
     let mut bytes = Vec::new();
     if let Ok(mut file) = File::open(path) {
         let len = file.metadata().map_or(0, |meta| meta.len());
@@ -249,7 +249,7 @@ fn append_log(serial: &Path, log: &Path) {
 }
 
 /// The same error, with where to find the console output added to its text.
-fn with_log(error: Error, log: &Path) -> Error {
+pub(crate) fn with_log(error: Error, log: &Path) -> Error {
     // The user asked for this one; there is nothing in the log to read.
     if matches!(error, Error::Cancelled) {
         return error;
@@ -262,19 +262,19 @@ fn with_log(error: Error, log: &Path) -> Error {
 }
 
 /// One boot of the build.
-struct Boot<'a> {
-    engine: &'a QemuEngine,
-    spec: &'a VmSpec,
-    paths: &'a DataPaths,
-    disk: &'a Path,
-    log: &'a Path,
+pub(crate) struct Boot<'a> {
+    pub(crate) engine: &'a QemuEngine,
+    pub(crate) spec: &'a VmSpec,
+    pub(crate) paths: &'a DataPaths,
+    pub(crate) disk: &'a Path,
+    pub(crate) log: &'a Path,
 }
 
 impl Boot<'_> {
     /// Starts the machine in a run folder of its own and hands it to
     /// `watch`. However that ends, the machine is gone, its console output
     /// is in the log and its run folder is deleted when this returns.
-    fn run<T>(
+    pub(crate) fn run<T>(
         &self,
         extras: &BootExtras,
         watch: &mut dyn FnMut(&mut QemuVm, &Path) -> Result<T>,
@@ -336,7 +336,7 @@ fn watch_install(
 
 /// Waits for the desktop of the new system to report its memory use and
 /// for the system to power off. Returns the memory in use, in KiB.
-fn watch_settle(vm: &mut dyn Machine, cancel: &AtomicBool) -> Result<u64> {
+pub(crate) fn watch_settle(vm: &mut dyn Machine, cancel: &AtomicBool) -> Result<u64> {
     let began = Instant::now();
     let mut idle_used_kb = None;
     loop {
@@ -368,7 +368,7 @@ fn watch_settle(vm: &mut dyn Machine, cancel: &AtomicBool) -> Result<u64> {
 }
 
 /// Packs the disk into `golden` as a read-only file and returns its size.
-fn seal(
+pub(crate) fn seal(
     q: &QemuInstall,
     disk: &Path,
     sealed: &Path,
