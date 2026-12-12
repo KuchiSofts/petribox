@@ -15,13 +15,7 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    let outcome = match std::env::args().nth(1).as_deref() {
-        // Used once, by the Windows image build: reports the idle memory
-        // in use and exits.
-        Some("--report-idle") => windows::report_idle(),
-        _ => windows::run(),
-    };
-    if let Err(error) = outcome {
+    if let Err(error) = windows::run() {
         eprintln!("petribox-agent: {error}");
         std::process::exit(1);
     }
@@ -98,13 +92,6 @@ mod windows {
 
     fn open_port() -> io::Result<File> {
         OpenOptions::new().read(true).write(true).open(PORT)
-    }
-
-    pub fn report_idle() -> io::Result<()> {
-        let (used_kb, _) = win::memory_kb();
-        let mut port = open_port()?;
-        port.write_all(stats::idle_line(used_kb).as_bytes())?;
-        port.flush()
     }
 
     pub fn run() -> io::Result<()> {

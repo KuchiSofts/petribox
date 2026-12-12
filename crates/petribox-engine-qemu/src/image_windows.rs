@@ -2,15 +2,15 @@
 //! Evaluation ISO, downloaded on this PC. Windows installs itself with the
 //! answer file in `assets/windows11-autounattend.xml`, then
 //! `assets/windows11-first-logon.ps1` installs the virtio drivers and the
-//! guest agent, trims the system and shuts it down. One more start measures
-//! the idle desktop, and the disk is packed into the image.
+//! guest agent, trims the system, measures the idle desktop and shuts it
+//! down. The disk is then packed into the image.
 //!
 //! Petribox never hosts or bundles any Microsoft file.
 
 use crate::args::Tuning;
 use crate::image_ubuntu::{
     Boot, BuildStage, LOG_FILE, Machine, REPORT_EVERY, check_cancel, last_console_line, read_tail,
-    seal, watch_settle, with_log,
+    seal, with_log,
 };
 use crate::locate::{QemuInstall, WINDOWS_AGENT, agent_binary};
 use crate::seed::write_setup_stick;
@@ -116,6 +116,16 @@ fn first_logon_report(console: &str) -> Report {
         }
     }
     Report::Nothing
+}
+
+/// The memory in use, in KiB, that the first-logon script measured once
+/// its work was done and the desktop had sat idle.
+fn idle_from_console(console: &str) -> Option<u64> {
+    console
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("PETRI-IDLE used_kb="))
+        .and_then(|kb| kb.parse().ok())
 }
 
 /// A machine Windows setup runs in: it can also press Enter, and say
@@ -408,16 +418,13 @@ pub fn build_windows11(
     })
     .map_err(|error| with_log(error, &log))?;
 
-    progress(BuildStage::Settle);
-    check_cancel(cancel)?;
-    let settle = &mut |vm: &mut QemuVm, _: &Path| watch_settle(vm, cancel);
-    let measure = BootExtras {
-        no_reboot: true,
-        ..BootExtras::default()
-    };
-    let idle_used_kb = boot
-        .run(&measure, settle)
-        .map_err(|error| with_log(error, &log))?;
+    let console = fs::read_to_string(&log).unwrap_or_default();
+    let idle_used_kb = idle_from_console(&console).ok_or_else(|| {
+        with_log(
+            Error::Engine("Windows did not report its idle memory use".into()),
+            &log,
+        )
+    })?;
 
     check_cancel(cancel)?;
     progress(BuildStage::Seal);
@@ -509,6 +516,14 @@ mod tests {
         for (name, text) in [("first-logon", FIRST_LOGON), ("start", START)] {
             assert!(text.is_ascii(), "{name}");
         }
+    }
+
+    #[test]
+    fn the_idle_memory_comes_from_the_console() {
+        let console = "PETRI-STEP trim\r\nPETRI-IDLE used_kb=2345678\r\nPETRI-BUILD-OK\r\n";
+        assert_eq!(idle_from_console(console), Some(2_345_678));
+        assert_eq!(idle_from_console("PETRI-BUILD-OK\n"), None);
+        assert_eq!(idle_from_console("PETRI-IDLE used_kb=lots\n"), None);
     }
 
     #[test]
