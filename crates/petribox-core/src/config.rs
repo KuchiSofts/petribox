@@ -85,7 +85,7 @@ fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSp
         .parse()
         .map_err(|()| Error::config("os", "expected ubuntu, windows11, windowsxp or android"))?;
     if os != GuestOs::Ubuntu {
-        return Err(Error::Unsupported(os.to_string()));
+        return Err(Error::UnsupportedOs(os));
     }
 
     let host_cpus = host_cpus.max(1);
@@ -453,9 +453,10 @@ mode = \"host\"",
 
     #[test]
     fn other_systems_are_not_built_yet() {
-        assert!(
-            matches!(resolve("windows11", &ov(), 16), Err(Error::Unsupported(s)) if s == "windows11")
-        );
+        assert!(matches!(
+            resolve("windows11", &ov(), 16),
+            Err(Error::UnsupportedOs(GuestOs::Windows11))
+        ));
     }
 
     #[test]
@@ -498,12 +499,16 @@ mode = \"host\"",
             "No ubuntu image yet. Run `petri image build ubuntu`."
         );
         assert_eq!(
-            Error::Unsupported("windows11".into()).to_string(),
-            "windows11 is not supported yet"
+            Error::UnsupportedOs(GuestOs::Windows11).to_string(),
+            "windows11 guests are not ready yet. Ubuntu is: run `petri run ubuntu`."
         );
         assert_eq!(
             Error::NoSuchSandbox("ab".into()).to_string(),
-            "no sandbox with id ab"
+            "no sandbox with id ab. Run `petri list` to see running sandboxes."
+        );
+        assert_eq!(
+            Error::SavedNotRunning("my-box".into()).to_string(),
+            "my-box is a saved sandbox, not an id. Run `petri list` and use its ID; if it is not listed, it is not running."
         );
     }
 

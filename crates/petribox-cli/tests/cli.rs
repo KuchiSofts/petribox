@@ -52,7 +52,7 @@ fn setup_reports_missing_qemu() {
     assert_eq!(
         v["next"],
         serde_json::json!([
-            "Run `petri setup --yes` to download QEMU 11.1.0 (197 MB) and install it."
+            "Run `petri setup --yes` to download QEMU 11.1.0 (197 MB download, about 1.2 GB on disk) and install it."
         ])
     );
 }
@@ -106,7 +106,10 @@ fn other_os_says_not_yet() {
         .code(1);
     let v = json(&run.get_output().stdout);
     assert_eq!(v["error"]["code"], "unsupported");
-    assert_eq!(v["error"]["message"], "windows11 is not supported yet");
+    assert_eq!(
+        v["error"]["message"],
+        "windows11 guests are not ready yet. Ubuntu is: run `petri run ubuntu`."
+    );
 }
 
 #[test]
@@ -175,7 +178,30 @@ fn stop_unknown_id() {
         .args(["stop", "nope1234"])
         .assert()
         .code(1)
-        .stderr(predicates::str::contains("no sandbox with id nope1234"));
+        .stderr(predicates::str::contains("no sandbox with id nope1234"))
+        .stderr(predicates::str::contains("petri list"));
+}
+
+#[test]
+fn stop_with_kept_sandbox_name_points_to_list() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("sandboxes").join("dev-box")).unwrap();
+    let out = petri(d.path())
+        .args(["stop", "dev-box"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(
+            "dev-box is a saved sandbox, not an id",
+        ))
+        .stderr(predicates::str::contains("petri list"))
+        .get_output()
+        .stderr
+        .clone();
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        !text.contains("petri reset"),
+        "never suggest a deleting command: {text}"
+    );
 }
 
 #[test]
@@ -479,4 +505,24 @@ fn net_takes_only_known_modes() {
         .code(2);
     let text = String::from_utf8_lossy(&out.get_output().stderr).to_string();
     assert!(text.contains("internet") && text.contains("host"), "{text}");
+}
+
+#[test]
+fn image_build_accepts_quiet_flag() {
+    let d = tempfile::tempdir().unwrap();
+    petri(d.path())
+        .args(["image", "build", "ubuntu", "--quiet"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("petri setup"));
+}
+
+#[test]
+fn image_build_other_os_names_next_step() {
+    let d = tempfile::tempdir().unwrap();
+    petri(d.path())
+        .args(["image", "build", "windows11"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("petri image build ubuntu"));
 }

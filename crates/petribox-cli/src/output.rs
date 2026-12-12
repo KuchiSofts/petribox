@@ -122,8 +122,20 @@ mod tests {
     #[test]
     fn errors_as_json() {
         assert_eq!(
-            error_json(&Error::Unsupported("windows11".into())),
-            r#"{"error":{"code":"unsupported","message":"windows11 is not supported yet"}}"#
+            error_json(&Error::UnsupportedOs(
+                petribox_core::spec::GuestOs::Windows11
+            )),
+            r#"{"error":{"code":"unsupported","message":"windows11 guests are not ready yet. Ubuntu is: run `petri run ubuntu`."}}"#
+        );
+        assert_eq!(
+            error_json(&Error::UnsupportedImage(
+                petribox_core::spec::GuestOs::Windows11
+            )),
+            r#"{"error":{"code":"unsupported","message":"windows11 images are not ready yet. Ubuntu is: run `petri image build ubuntu`."}}"#
+        );
+        assert_eq!(
+            error_json(&Error::NoSuchSandbox("abcd1234".into())),
+            r#"{"error":{"code":"no_such_sandbox","message":"no sandbox with id abcd1234. Run `petri list` to see running sandboxes."}}"#
         );
     }
 

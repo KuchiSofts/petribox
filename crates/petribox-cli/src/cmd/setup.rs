@@ -8,15 +8,13 @@ use petribox_engine_qemu::locate::{self, QemuInstall, Whpx};
 use serde::Serialize;
 use std::io::{IsTerminal, Write};
 
-const NEXT_INSTALL: &str =
-    "Run `petri setup --yes` to download QEMU 11.1.0 (197 MB) and install it.";
-const NEXT_FEATURE: &str =
-    "Run `petri setup --yes` to turn on the Windows Hypervisor Platform feature, then reboot.";
+const NEXT_INSTALL: &str = "Run `petri setup --yes` to download QEMU 11.1.0 (197 MB download, about 1.2 GB on disk) and install it.";
+const NEXT_FEATURE: &str = "Run `petri setup --yes` to turn on the Windows Hypervisor Platform (a built-in Windows feature QEMU uses to run sandboxes at full speed), then restart Windows.";
 const NEXT_RESTART: &str =
     "Restart Windows to finish turning on the Windows Hypervisor Platform feature.";
-const ASK_INSTALL: &str = "Download QEMU 11.1.0 (197 MB) and install it?";
-const ASK_FEATURE: &str =
-    "Turn on the Windows Hypervisor Platform feature? Windows will ask for permission.";
+const ASK_INSTALL: &str =
+    "Download QEMU 11.1.0 (197 MB download, about 1.2 GB on disk) and install it?";
+const ASK_FEATURE: &str = "Turn on the Windows Hypervisor Platform? This built-in Windows feature lets QEMU run sandboxes at full speed. Windows will ask for administrator permission, and a restart is needed afterward.";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -168,9 +166,15 @@ mod tests {
 
     #[test]
     fn the_install_question_names_the_pinned_size() {
-        let size = format!("({} MB)", host_check::QEMU_DOWNLOAD_MB);
+        let size = format!("{} MB download", host_check::QEMU_DOWNLOAD_MB);
         assert!(ASK_INSTALL.contains(&size), "{ASK_INSTALL}");
+        assert!(ASK_INSTALL.contains("1.2 GB on disk"), "{ASK_INSTALL}");
         assert!(ASK_INSTALL.contains(locate::pin::VERSION));
+        assert!(NEXT_INSTALL.contains("1.2 GB on disk"), "{NEXT_INSTALL}");
+        assert!(
+            NEXT_FEATURE.contains("built-in Windows feature"),
+            "{NEXT_FEATURE}"
+        );
     }
     use serde_json::json;
 

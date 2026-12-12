@@ -9,6 +9,10 @@ pub enum Error {
     Config { field: String, reason: String },
     #[error("{0} is not supported yet")]
     Unsupported(String),
+    #[error("{0} guests are not ready yet. Ubuntu is: run `petri run ubuntu`.")]
+    UnsupportedOs(GuestOs),
+    #[error("{0} images are not ready yet. Ubuntu is: run `petri image build ubuntu`.")]
+    UnsupportedImage(GuestOs),
     #[error("QEMU was not found. Run `petri setup`.")]
     MissingEngine,
     #[error("No {0} image yet. Run `petri image build {0}`.")]
@@ -17,8 +21,14 @@ pub enum Error {
     ImageExists(GuestOs),
     #[error("{0} is in use")]
     Busy(String),
-    #[error("no sandbox with id {0}")]
+    #[error("no sandbox with id {0}. Run `petri list` to see running sandboxes.")]
     NoSuchSandbox(String),
+    #[error(
+        "{0} is a saved sandbox, not an id. Run `petri list` and use its ID; if it is not listed, it is not running."
+    )]
+    SavedNotRunning(String),
+    #[error("no saved sandbox named '{0}'.")]
+    NoSuchSavedSandbox(String),
     #[error("timed out: {0}")]
     Timeout(String),
     #[error("checksum mismatch for {0}")]
@@ -74,12 +84,16 @@ impl Error {
     pub fn code(&self) -> &'static str {
         match self {
             Error::Config { .. } => "config",
-            Error::Unsupported(_) => "unsupported",
+            Error::Unsupported(_) | Error::UnsupportedOs(_) | Error::UnsupportedImage(_) => {
+                "unsupported"
+            }
             Error::MissingEngine => "missing_engine",
             Error::MissingImage(_) => "missing_image",
             Error::ImageExists(_) => "image_exists",
             Error::Busy(_) => "busy",
-            Error::NoSuchSandbox(_) => "no_such_sandbox",
+            Error::NoSuchSandbox(_) | Error::SavedNotRunning(_) | Error::NoSuchSavedSandbox(_) => {
+                "no_such_sandbox"
+            }
             Error::Timeout(_) => "timeout",
             Error::Checksum(_) => "checksum",
             Error::PathTooLong(_) => "path_too_long",

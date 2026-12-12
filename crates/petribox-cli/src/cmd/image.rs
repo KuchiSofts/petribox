@@ -31,6 +31,9 @@ pub enum Action {
     Build {
         /// The system to build: ubuntu
         os: String,
+        /// Suppress build progress output on stderr
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Show the images that are built
     List,
@@ -43,7 +46,7 @@ pub enum Action {
 
 pub fn run(args: &Args) -> Result<bool> {
     match &args.action {
-        Action::Build { os } => build(parse_os(os)?, args.json),
+        Action::Build { os, quiet } => build(parse_os(os)?, args.json, *quiet),
         Action::List => list(args.json),
         Action::Remove { os } => remove(parse_os(os)?, args.json),
     }
@@ -161,58 +164,72 @@ fn fit(text: &str) -> String {
 /// how far it is redraws one line. Elsewhere each step gets one line.
 struct Progress {
     watching: bool,
+    quiet: bool,
     title: Option<&'static str>,
     /// A redrawn line is on screen and has no line end yet.
     open: bool,
 }
 
 impl Progress {
-    fn new() -> Progress {
+    fn new(quiet: bool) -> Progress {
         Progress {
             watching: std::io::stderr().is_terminal(),
+            quiet,
             title: None,
             open: false,
         }
     }
 
     fn show(&mut self, stage: &BuildStage) {
+        let mut err = std::io::stderr();
+        self.write_stage(stage, &mut err);
+    }
+
+    fn write_stage(&mut self, stage: &BuildStage, out: &mut impl Write) {
+        if self.quiet {
+            return;
+        }
         let title = stage_title(stage);
         let new_step = self.title != Some(title);
         if new_step {
-            self.end_line();
+            self.end_line_to(out);
             self.title = Some(title);
         }
-        let mut err = std::io::stderr();
         match detail(stage).filter(|_| self.watching) {
             Some(detail) => {
-                let _ = write!(err, "\r{}", fit(&format!("{title}: {detail}")));
-                let _ = err.flush();
+                let _ = write!(out, "\r{}", fit(&format!("{title}: {detail}")));
+                let _ = out.flush();
                 self.open = true;
             }
             None if new_step => {
-                let _ = writeln!(err, "{title} ...");
+                let _ = writeln!(out, "{title} ...");
             }
             None => {}
         }
     }
 
     fn end_line(&mut self) {
+        let mut err = std::io::stderr();
+        self.end_line_to(&mut err);
+    }
+
+    fn end_line_to(&mut self, out: &mut impl Write) {
         if std::mem::take(&mut self.open) {
-            let _ = writeln!(std::io::stderr());
+            let _ = writeln!(out);
         }
     }
 }
 
-fn build(os: GuestOs, json: bool) -> Result<bool> {
+fn build(os: GuestOs, json: bool, quiet: bool) -> Result<bool> {
     if os != GuestOs::Ubuntu {
-        return Err(Error::Unsupported(format!("building a {os} image")));
+        return Err(Error::UnsupportedImage(os));
     }
     let paths = data_paths()?;
     paths.create_root()?;
     check_not_built(&paths, os)?;
     let engine = engine(&paths)?;
-    let mut progress = Progress::new();
-    if !json {
+    let mut progress = Progress::new(quiet || json);
+    if !json && !quiet {
         output::say("Building the ubuntu image. This takes 5 to 15 minutes. Ctrl+C stops it.\n");
     }
     // Ctrl+C ends the build cleanly: the machine is stopped and only the
@@ -225,11 +242,7 @@ fn build(os: GuestOs, json: bool) -> Result<bool> {
         &engine.install,
         &engine.tuning,
         &paths,
-        &mut |stage| {
-            if !json {
-                progress.show(&stage);
-            }
-        },
+        &mut |stage| progress.show(&stage),
         &cancel,
     );
     progress.end_line();
@@ -400,5 +413,35 @@ mod tests {
         for bad in ["solaris", "", "Ubuntu", "../ubuntu"] {
             assert_eq!(parse_os(bad).unwrap_err().code(), "config", "{bad}");
         }
+    }
+
+    #[test]
+    fn quiet_progress_writes_nothing_and_non_tty_writes_one_line_per_step() {
+        let mut quiet = Progress {
+            watching: false,
+            quiet: true,
+            title: None,
+            open: false,
+        };
+        let mut buf = Vec::new();
+        quiet.write_stage(&BuildStage::Download(10, Some(100)), &mut buf);
+        quiet.write_stage(&BuildStage::Seal, &mut buf);
+        quiet.end_line_to(&mut buf);
+        assert!(buf.is_empty(), "quiet mode must not write progress lines");
+
+        let mut noisy = Progress {
+            watching: false,
+            quiet: false,
+            title: None,
+            open: false,
+        };
+        noisy.write_stage(&BuildStage::Download(10, Some(100)), &mut buf);
+        noisy.write_stage(&BuildStage::Download(50, Some(100)), &mut buf);
+        noisy.write_stage(&BuildStage::Seal, &mut buf);
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            text,
+            "Downloading Ubuntu 26.04 ...\nPacking the image ...\n"
+        );
     }
 }
