@@ -119,6 +119,10 @@ pub struct BootExtras<'a> {
     pub cdroms: &'a [&'a Path],
     /// The USB stick with Windows' answer file.
     pub setup_stick: Option<&'a Path>,
+    /// A restart of the guest ends QEMU. WHPX does not reset a Windows
+    /// guest's processors properly, so a Windows build starts a new QEMU
+    /// for each restart instead.
+    pub no_reboot: bool,
 }
 
 impl QemuEngine {
@@ -169,6 +173,7 @@ impl QemuEngine {
             kernel: extras.kernel,
             cdroms: extras.cdroms,
             setup_stick: extras.setup_stick,
+            no_reboot: extras.no_reboot,
         };
         let title = format!("petribox {} {}", spec.os, run.id);
         let log = File::create(&log_path).map_err(|e| Error::io(CONTEXT, e))?;

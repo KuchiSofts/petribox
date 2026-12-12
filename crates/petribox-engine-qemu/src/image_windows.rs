@@ -159,16 +159,52 @@ fn whpx_crash(serial: &Path) -> Option<String> {
 /// Run states in which QEMU has stopped the machine for good.
 const DEAD_STATES: [&str; 3] = ["internal-error", "guest-panicked", "io-error"];
 
-/// Waits for Windows to install itself, run the first-logon script and
-/// power off, then checks what the script reported.
+/// How one start of the machine ended.
+#[derive(Debug, PartialEq)]
+enum Finished {
+    /// The first-logon script reported success and the machine powered off.
+    Done,
+    /// Setup restarted the machine, which ends QEMU under `-no-reboot`.
+    Restarted,
+}
+
+/// Where one start of the machine stands within the whole install.
+struct Phase {
+    /// When the install began, over all starts.
+    began: Instant,
+    limit: Duration,
+    /// The first start boots setup's CD, which waits for a key.
+    first: bool,
+}
+
+/// Setup restarts the machine about four times. More than this means it
+/// is going round in circles.
+const MAX_STARTS: usize = 8;
+
+/// Starts the machine with `start_once` until setup is done. Its argument
+/// says whether this is the first start.
+fn install_until_done(start_once: &mut dyn FnMut(bool) -> Result<Finished>) -> Result<()> {
+    for start in 0..MAX_STARTS {
+        if start_once(start == 0)? == Finished::Done {
+            return Ok(());
+        }
+    }
+    Err(Error::Engine(format!(
+        "Windows setup restarted {MAX_STARTS} times without finishing"
+    )))
+}
+
+/// Watches one start of the machine while Windows installs itself, until
+/// QEMU ends. A start that ends without a report from the first-logon
+/// script is a restart of setup.
 fn watch_install(
     vm: &mut dyn SetupMachine,
     serial: &Path,
-    limit: Duration,
+    phase: &Phase,
     progress: &mut dyn FnMut(BuildStage),
     cancel: &AtomicBool,
-) -> Result<()> {
-    let began = Instant::now();
+) -> Result<Finished> {
+    let started = Instant::now();
     let mut reported: Option<Instant> = None;
     let mut pressed: Option<Instant> = None;
     loop {
@@ -182,22 +218,23 @@ fn watch_install(
             let console =
                 String::from_utf8_lossy(&fs::read(serial).unwrap_or_default()).into_owned();
             return match first_logon_report(&console) {
-                Report::Ok => Ok(()),
+                Report::Ok => Ok(Finished::Done),
                 Report::Failed(reason) => Err(Error::Engine(format!(
                     "setting up the new Windows failed: {reason}"
                 ))),
-                Report::Nothing => Err(Error::Engine(
-                    "Windows shut down before its first logon finished".into(),
-                )),
+                Report::Nothing => Ok(Finished::Restarted),
             };
         }
-        if began.elapsed() >= limit {
+        if phase.began.elapsed() >= phase.limit {
             return Err(Error::Timeout(format!(
                 "installing Windows ({} minute limit)",
-                limit.as_secs() / 60
+                phase.limit.as_secs() / 60
             )));
         }
-        if began.elapsed() < PRESS_FOR && pressed.is_none_or(|at| at.elapsed() >= PRESS_EVERY) {
+        if phase.first
+            && started.elapsed() < PRESS_FOR
+            && pressed.is_none_or(|at| at.elapsed() >= PRESS_EVERY)
+        {
             pressed = Some(Instant::now());
             vm.press_enter();
         }
@@ -215,7 +252,7 @@ fn watch_install(
                 )));
             }
             progress(BuildStage::Install {
-                elapsed_s: began.elapsed().as_secs(),
+                elapsed_s: phase.began.elapsed().as_secs(),
                 last_line: last_console_line(&read_tail(serial)),
             });
         }
@@ -354,19 +391,32 @@ pub fn build_windows11(
     let setup = BootExtras {
         cdroms: &cdroms,
         setup_stick: Some(&files.stick),
+        no_reboot: true,
         ..BootExtras::default()
     };
-    let install = &mut |vm: &mut QemuVm, serial: &Path| {
-        watch_install(vm, serial, INSTALL_LIMIT, progress, cancel)
-    };
-    boot.run(&setup, install)
-        .map_err(|error| with_log(error, &log))?;
+    let began = Instant::now();
+    install_until_done(&mut |first| {
+        let phase = Phase {
+            began,
+            limit: INSTALL_LIMIT,
+            first,
+        };
+        let watch = &mut |vm: &mut QemuVm, serial: &Path| {
+            watch_install(vm, serial, &phase, progress, cancel)
+        };
+        boot.run(&setup, watch)
+    })
+    .map_err(|error| with_log(error, &log))?;
 
     progress(BuildStage::Settle);
     check_cancel(cancel)?;
     let settle = &mut |vm: &mut QemuVm, _: &Path| watch_settle(vm, cancel);
+    let measure = BootExtras {
+        no_reboot: true,
+        ..BootExtras::default()
+    };
     let idle_used_kb = boot
-        .run(&BootExtras::default(), settle)
+        .run(&measure, settle)
         .map_err(|error| with_log(error, &log))?;
 
     check_cancel(cancel)?;
@@ -514,11 +564,16 @@ mod tests {
         }
     }
 
-    fn watch(vm: &mut Fake, console: &str, limit: Duration) -> Result<()> {
+    fn watch(vm: &mut Fake, console: &str, limit: Duration) -> Result<Finished> {
         let d = tempfile::tempdir().unwrap();
         let serial = d.path().join("serial.log");
         fs::write(&serial, console).unwrap();
-        watch_install(vm, &serial, limit, &mut |_| {}, &AtomicBool::new(false))
+        let phase = Phase {
+            began: Instant::now(),
+            limit,
+            first: true,
+        };
+        watch_install(vm, &serial, &phase, &mut |_| {}, &AtomicBool::new(false))
     }
 
     const HOUR: Duration = Duration::from_secs(3600);
@@ -526,7 +581,10 @@ mod tests {
     #[test]
     fn an_install_that_reports_ok_and_powers_off_is_done() {
         let mut vm = fake(3, 0);
-        watch(&mut vm, "PETRI-BUILD-OK\n", HOUR).unwrap();
+        assert_eq!(
+            watch(&mut vm, "PETRI-BUILD-OK\n", HOUR).unwrap(),
+            Finished::Done
+        );
         assert_eq!(vm.presses, 1, "Enter is pressed for the CD prompt");
     }
 
@@ -546,9 +604,83 @@ mod tests {
     }
 
     #[test]
-    fn powering_off_without_a_report_is_an_error() {
-        let error = watch(&mut fake(1, 0), "", HOUR).unwrap_err().to_string();
-        assert!(error.contains("before its first logon finished"), "{error}");
+    fn ending_without_a_report_is_a_restart() {
+        // QEMU runs with -no-reboot, so each restart of setup ends it.
+        assert_eq!(
+            watch(&mut fake(1, 0), "", HOUR).unwrap(),
+            Finished::Restarted
+        );
+    }
+
+    #[test]
+    fn enter_is_pressed_only_on_the_first_start() {
+        // Later starts must boot from the disk, not setup's CD again.
+        let d = tempfile::tempdir().unwrap();
+        let serial = d.path().join("serial.log");
+        fs::write(&serial, "").unwrap();
+        let mut vm = fake(3, 0);
+        let phase = Phase {
+            began: Instant::now(),
+            limit: HOUR,
+            first: false,
+        };
+        watch_install(
+            &mut vm,
+            &serial,
+            &phase,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(vm.presses, 0);
+    }
+
+    #[test]
+    fn setup_is_started_again_until_it_is_done() {
+        let mut starts = Vec::new();
+        install_until_done(&mut |first| {
+            starts.push(first);
+            Ok(if starts.len() == 4 {
+                Finished::Done
+            } else {
+                Finished::Restarted
+            })
+        })
+        .unwrap();
+        assert_eq!(starts, [true, false, false, false]);
+    }
+
+    #[test]
+    fn setup_that_never_finishes_stops_after_a_few_starts() {
+        let mut starts = 0;
+        let error = install_until_done(&mut |_| {
+            starts += 1;
+            Ok(Finished::Restarted)
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(starts, MAX_STARTS);
+        assert!(error.contains("restarted"), "{error}");
+    }
+
+    #[test]
+    fn the_time_limit_covers_every_start() {
+        let phase = Phase {
+            began: Instant::now() - Duration::from_secs(120),
+            limit: Duration::from_secs(60),
+            first: false,
+        };
+        let d = tempfile::tempdir().unwrap();
+        let serial = d.path().join("serial.log");
+        let error = watch_install(
+            &mut fake(u32::MAX, 0),
+            &serial,
+            &phase,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Timeout(_)), "{error}");
     }
 
     #[test]
@@ -579,10 +711,15 @@ mod tests {
              qemu-system-x86_64.exe: WHPX: Unexpected VP exit code 4\n",
         )
         .unwrap();
+        let phase = Phase {
+            began: Instant::now(),
+            limit: HOUR,
+            first: true,
+        };
         let error = watch_install(
             &mut fake(u32::MAX, 0),
             &serial,
-            HOUR,
+            &phase,
             &mut |_| {},
             &AtomicBool::new(false),
         )
@@ -602,7 +739,18 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let serial = d.path().join("serial.log");
         let cancel = AtomicBool::new(true);
-        let outcome = watch_install(&mut fake(u32::MAX, 0), &serial, HOUR, &mut |_| {}, &cancel);
+        let phase = Phase {
+            began: Instant::now(),
+            limit: HOUR,
+            first: true,
+        };
+        let outcome = watch_install(
+            &mut fake(u32::MAX, 0),
+            &serial,
+            &phase,
+            &mut |_| {},
+            &cancel,
+        );
         assert!(outcome.is_err());
     }
 

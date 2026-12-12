@@ -62,6 +62,8 @@ pub struct VmFiles<'a> {
     /// A read-only USB stick with Windows' answer file, which Windows setup
     /// only looks for on removable media.
     pub setup_stick: Option<&'a Path>,
+    /// A restart of the guest ends QEMU in place of resetting the machine.
+    pub no_reboot: bool,
 }
 
 /// QEMU splits option values at commas. A doubled comma stands for one.
@@ -228,6 +230,10 @@ pub fn build_args(
     );
     add("-serial", format!("file:{}", escape_path(files.serial_log)));
 
+    if files.no_reboot {
+        args.push("-no-reboot".to_string());
+    }
+
     // `-nodefaults` takes no value. It goes right after the name.
     args.insert(2, "-nodefaults".to_string());
     args
@@ -273,6 +279,7 @@ mod tests {
             kernel: None,
             cdroms: &[],
             setup_stick: None,
+            no_reboot: false,
         }
     }
 
@@ -302,6 +309,18 @@ mod tests {
         let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
         assert!(!plain.iter().any(|x| x.contains("export")));
         assert!(!plain.iter().any(|x| x == "-kernel" || x == "-append"));
+    }
+
+    #[test]
+    fn a_guest_reboot_can_end_qemu() {
+        let f = VmFiles {
+            no_reboot: true,
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(a.iter().any(|x| x == "-no-reboot"));
+        let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
+        assert!(!plain.iter().any(|x| x == "-no-reboot"));
     }
 
     #[test]
@@ -601,6 +620,7 @@ mod tests {
             kernel: None,
             cdroms: &[Path::new("a,b/cd")],
             setup_stick: Some(Path::new("a,b/stick")),
+            no_reboot: false,
         };
         let install = QemuInstall {
             dir: "q,q".into(),
@@ -706,6 +726,7 @@ mod tests {
             kernel: None,
             cdroms: &cdroms,
             setup_stick: Some(&stick),
+            no_reboot: true,
         };
         let mut s = spec();
         s.headless = true;
