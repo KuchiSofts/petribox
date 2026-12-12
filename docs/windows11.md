@@ -52,4 +52,6 @@ Search indexing is turned off, and inbox Store apps are removed except the Store
 
 ## Inside the sandbox
 
-The guest agent runs as `tester` at sign-in. Copy in, `petri exec`, `petri watch` and `copy-out` work as they do for Ubuntu.
+The guest agent starts at sign-in as `tester`, with the account's full administrator rights: Windows lets only an elevated program open the agent's virtio serial port. Programs started with `petri exec` therefore run elevated inside the guest, so an installer under test gets no UAC prompt that nobody could answer. This changes nothing outside the guest.
+
+Copy in, `petri exec`, `petri watch` and `copy-out` work as they do for Ubuntu.

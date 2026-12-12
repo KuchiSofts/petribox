@@ -49,7 +49,10 @@ try {
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User 'tester'
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    $principal = New-ScheduledTaskPrincipal -UserId 'tester' -LogonType Interactive -RunLevel Limited
+    # The virtio serial port opens only with tester's full administrator
+    # token. Programs the host runs in the guest therefore run elevated,
+    # which also spares installers a UAC prompt nobody could answer.
+    $principal = New-ScheduledTaskPrincipal -UserId 'tester' -LogonType Interactive -RunLevel Highest
     Register-ScheduledTask -TaskName 'Petribox agent' -Action $action -Trigger $trigger `
         -Settings $settings -Principal $principal -Force | Out-Null
 
@@ -98,8 +101,7 @@ try {
     }
 
     # The next start measures the idle desktop, then shuts down for sealing.
-    # start.ps1 runs as tester, without administrator rights, and removes
-    # the mark when it is done.
+    # start.ps1 removes the mark when it is done.
     New-Item -ItemType File -Force "$home_dir\seal-pending" | Out-Null
     & icacls.exe "$home_dir\seal-pending" /grant 'tester:M' | Out-Null
     Say 'PETRI-BUILD-OK'
