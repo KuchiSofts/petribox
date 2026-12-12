@@ -187,6 +187,113 @@ pub fn cpu_name() -> String {
     String::from_utf16_lossy(&buffer[..len]).trim().to_string()
 }
 
+/// The agent's virtio serial port. vioserial lets a port be opened only
+/// once, so reading and writing share one handle. It is opened for
+/// overlapped I/O: with synchronous I/O Windows runs one call at a time on
+/// a handle, and a read that waits for the host would hold up every write.
+/// Clones share the handle; each call waits for its own result.
+#[derive(Clone, Debug)]
+pub struct Port(std::sync::Arc<std::os::windows::io::OwnedHandle>);
+
+impl Port {
+    pub fn open(path: &str) -> std::io::Result<Port> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+        };
+        let name = wide(std::ffi::OsStr::new(path));
+        // SAFETY: `name` is NUL-terminated; no security, no template.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let error = std::io::Error::last_os_error();
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("cannot open {path}: {error}"),
+            ));
+        }
+        // SAFETY: the handle was just opened and nothing else owns it.
+        let owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle as _) };
+        Ok(Port(std::sync::Arc::new(owned)))
+    }
+
+    pub fn try_clone(&self) -> Port {
+        self.clone()
+    }
+
+    /// Starts one overlapped call with `start` and waits for its result.
+    fn wait_for(
+        &self,
+        start: impl FnOnce(HANDLE, *mut windows_sys::Win32::System::IO::OVERLAPPED) -> i32,
+    ) -> std::io::Result<usize> {
+        use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GetLastError};
+        use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let handle = self.0.as_raw_handle() as HANDLE;
+        // SAFETY: no security, manual reset, not signalled, no name.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: OVERLAPPED is plain data; all zero is a valid value.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event;
+        let mut done: u32 = 0;
+        let started = start(handle, &mut overlapped);
+        // SAFETY: read right after the call it reports on.
+        let error = unsafe { GetLastError() };
+        let result = if started == 0 && error != ERROR_IO_PENDING {
+            Err(std::io::Error::from_raw_os_error(error as i32))
+        // SAFETY: `overlapped` stays in place until the call has finished,
+        // which this waits for (the last argument).
+        } else if unsafe { GetOverlappedResult(handle, &overlapped, &mut done, 1) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(done as usize)
+        };
+        // SAFETY: the event belongs to this call, which is over.
+        unsafe { CloseHandle(event) };
+        match result {
+            // The other end went away: the end of the stream.
+            Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
+            other => other,
+        }
+    }
+}
+
+impl std::io::Read for Port {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `buf` is valid for `len` bytes until the call has
+        // finished, which `wait_for` waits for.
+        self.wait_for(|h, o| unsafe { ReadFile(h, buf.as_mut_ptr(), len, std::ptr::null_mut(), o) })
+    }
+}
+
+impl std::io::Write for Port {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: as for `read`.
+        self.wait_for(|h, o| unsafe { WriteFile(h, buf.as_ptr(), len, std::ptr::null_mut(), o) })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +333,70 @@ mod tests {
         // The handle `child` still holds keeps the pid valid, but the
         // process has an exit code now.
         assert_eq!(process_use(pid), None);
+    }
+
+    /// A pipe server that stands in for the host's end of the port.
+    fn pipe_server(name: &str) -> std::fs::File {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
+        let name = wide(std::ffi::OsStr::new(name));
+        // SAFETY: `name` is a NUL-terminated wide string; no security.
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(pipe, windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
+        // SAFETY: the pipe was just made and nothing else owns it.
+        unsafe { std::fs::File::from_raw_handle(pipe as _) }
+    }
+
+    #[test]
+    fn a_waiting_read_does_not_hold_up_a_write() {
+        use std::io::{Read, Write};
+        // vioserial lets a port be opened once, so reading and writing
+        // share one handle. A read that waits for the host must not stop
+        // the agent from writing.
+        let name = format!(r"\\.\pipe\petribox-port-test-{}", std::process::id());
+        let mut host = pipe_server(&name);
+        let port = Port::open(&name).unwrap();
+        let mut reader = port.try_clone();
+        let waiting = std::thread::spawn(move || {
+            let mut got = [0u8; 5];
+            reader.read_exact(&mut got).unwrap();
+            got
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (done, writes) = std::sync::mpsc::channel();
+        let mut writer = port.try_clone();
+        std::thread::spawn(move || {
+            writer.write_all(b"hello").unwrap();
+            done.send(()).unwrap();
+        });
+        writes
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the write waited for the read");
+        let mut got = [0u8; 5];
+        host.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
+        host.write_all(b"world").unwrap();
+        assert_eq!(&waiting.join().unwrap(), b"world");
+    }
+
+    #[test]
+    fn a_port_that_cannot_open_names_itself() {
+        let error = Port::open(r"\\.\pipe\petribox-no-such-port").unwrap_err();
+        assert!(
+            error.to_string().contains("petribox-no-such-port"),
+            "{error}"
+        );
     }
 }
