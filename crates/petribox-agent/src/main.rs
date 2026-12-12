@@ -32,7 +32,6 @@ mod windows {
         AgentFacts, Frame, GuestMsg, GuestStats, MAGIC_LINE, ProcSample, VERSION, encode,
         write_frame,
     };
-    use std::fs::{File, OpenOptions};
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -90,16 +89,10 @@ mod windows {
         }
     }
 
-    fn open_port() -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).open(PORT)
-    }
-
     pub fn run() -> io::Result<()> {
-        // Synchronous I/O on one file object is done one call at a time, so
-        // a read that waits for the host would hold up every write. Reading
-        // and writing get a handle each.
-        let reader = open_port()?;
-        let mut port = open_port()?;
+        // The port opens once; reading and writing share it (see win::Port).
+        let mut port = win::Port::open(PORT)?;
+        let reader = port.try_clone();
         let desktop = desktop();
         port.write_all(format!("{MAGIC_LINE}\n").as_bytes())?;
         let (used_kb, mem_kb) = win::memory_kb();
