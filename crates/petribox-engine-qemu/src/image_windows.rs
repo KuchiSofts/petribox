@@ -138,6 +138,24 @@ impl SetupMachine for QemuVm {
     }
 }
 
+/// What QEMU writes to its log when the Windows hypervisor gives up on a
+/// virtual CPU. QEMU still reports the machine as running after it.
+const WHPX_CRASH: &str = "WHPX: Unexpected VP exit code";
+
+/// The line in QEMU's log, next to the serial log, that says the guest's
+/// CPU crashed, if there is one.
+fn whpx_crash(serial: &Path) -> Option<String> {
+    let log = read_tail(&serial.with_file_name("qemu.log"));
+    String::from_utf8_lossy(&log)
+        .lines()
+        .find(|line| line.contains(WHPX_CRASH))
+        .map(|line| {
+            line[line.find(WHPX_CRASH).unwrap_or(0)..]
+                .trim()
+                .to_string()
+        })
+}
+
 /// Run states in which QEMU has stopped the machine for good.
 const DEAD_STATES: [&str; 3] = ["internal-error", "guest-panicked", "io-error"];
 
@@ -185,6 +203,11 @@ fn watch_install(
         }
         if reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
             reported = Some(Instant::now());
+            if let Some(line) = whpx_crash(serial) {
+                return Err(Error::Engine(format!(
+                    "the virtual CPU crashed while Windows was installing ({line})"
+                )));
+            }
             if let Some(state) = vm.run_state().filter(|s| DEAD_STATES.contains(&s.as_str())) {
                 return Err(Error::Engine(format!(
                     "QEMU stopped the machine while Windows was installing ({state}); \
@@ -542,6 +565,30 @@ mod tests {
         vm.state = "internal-error";
         let error = watch(&mut vm, "", HOUR).unwrap_err().to_string();
         assert!(error.contains("internal-error"), "{error}");
+    }
+
+    #[test]
+    fn a_whpx_crash_in_qemus_log_fails_at_once() {
+        // QEMU keeps saying "running" after this; only its log tells.
+        let d = tempfile::tempdir().unwrap();
+        let serial = d.path().join("serial.log");
+        fs::write(&serial, "").unwrap();
+        fs::write(
+            d.path().join("qemu.log"),
+            "qemu-system-x86_64.exe: failed to get xsave state: No error\n\
+             qemu-system-x86_64.exe: WHPX: Unexpected VP exit code 4\n",
+        )
+        .unwrap();
+        let error = watch_install(
+            &mut fake(u32::MAX, 0),
+            &serial,
+            HOUR,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Unexpected VP exit code 4"), "{error}");
     }
 
     #[test]
