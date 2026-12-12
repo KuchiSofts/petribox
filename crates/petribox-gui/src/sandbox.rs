@@ -2,6 +2,7 @@
 //! window does.
 
 use crate::copy::{self, Copier, CopyJob, CopyState, NEEDS_REBUILD};
+use crate::devtools::{DevOut, DevTools, Tab};
 use crate::display::{self, Display};
 use crate::screen::{self, Keyboard, combo};
 use crate::theme::{self, Palette};
@@ -58,6 +59,8 @@ pub enum Out {
     },
     /// Toggle OS window fullscreen.
     Fullscreen(bool),
+    /// Ask which host parent folder to create a copy-out destination inside.
+    PickCopyOutFolder,
 }
 
 pub struct Sandbox {
@@ -70,6 +73,7 @@ pub struct Sandbox {
     pub network: NetworkMode,
     pub usage: Option<Usage>,
     pub display: Option<Display>,
+    pub devtools: DevTools,
     keyboard: Keyboard,
     actual_size: bool,
     fullscreen: bool,
@@ -105,6 +109,7 @@ impl Sandbox {
             network,
             usage: None,
             display: None,
+            devtools: DevTools::new(),
             keyboard: Keyboard::default(),
             actual_size: false,
             fullscreen: false,
@@ -191,6 +196,7 @@ impl Sandbox {
         });
         self.copy_in(dropped, &ctx);
         self.poll_copy(&ctx);
+        self.devtools.poll();
         if ui.input(|i| i.viewport().close_requested()) && !self.closing {
             out = self.close_requested(ui.ctx());
         }
@@ -216,6 +222,8 @@ impl Sandbox {
                     network: self.network,
                     actual_size: &mut self.actual_size,
                     fullscreen: self.fullscreen,
+                    tools_open: self.devtools.open,
+                    can_tools: self.devtools.available() && self.phase == Phase::Running,
                     screen: screen_up,
                     resolution,
                     saved_name: self.name.as_deref(),
@@ -239,9 +247,21 @@ impl Sandbox {
                         self.fullscreen = !self.fullscreen;
                         out = Some(Out::Fullscreen(self.fullscreen));
                     }
+                    Some(Tool::ToggleTools) => {
+                        self.devtools.open = !self.devtools.open;
+                    }
+                    Some(Tool::OpenCopyOut) => {
+                        self.devtools.open_tab(Tab::CopyOut);
+                    }
                     None => {}
                 }
             });
+        if self.devtools.open
+            && let Some(DevOut::PickCopyOutFolder) =
+                self.devtools.ui(ui, p, self.phase == Phase::Running)
+        {
+            out = Some(Out::PickCopyOutFolder);
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(0x09, 0x0b, 0x0f)))
             .show(ui, |ui| {
@@ -982,5 +1002,25 @@ mod tests {
         assert_eq!(s.title(), "Petribox - Ubuntu 26.04 (dev-box)");
         let h = harness(s);
         h.get_by_label("Saved: dev-box");
+    }
+
+    #[test]
+    fn tools_and_copy_out_buttons_open_devtools_drawer() {
+        let mut s = running(Role::Owner { keep: false }, NetworkMode::Internet);
+        s.devtools.runner = Some(std::sync::Arc::new(|_, _| {
+            Err(petribox_core::Error::Cancelled)
+        }));
+        let mut h = harness(s);
+        assert!(!h.state().0.devtools.open);
+        h.get_by_label("Tools").click();
+        h.run_steps(2);
+        assert!(h.state().0.devtools.open);
+        assert_eq!(h.state().0.devtools.tab, Tab::Run);
+        h.query_all_by_label("Copy out").next().unwrap().click();
+        h.run_steps(2);
+        assert_eq!(h.state().0.devtools.tab, Tab::CopyOut);
+        h.get_by_label("Browse...").click();
+        h.run_steps(2);
+        assert!(h.state().1.contains(&Out::PickCopyOutFolder));
     }
 }
