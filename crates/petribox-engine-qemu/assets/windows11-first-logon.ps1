@@ -89,8 +89,13 @@ try {
         }
     }
 
-    # Freed blocks go back to the host, so the sealed image is smaller.
-    Optimize-Volume -DriveLetter C -ReTrim | Out-Null
+    # Freed blocks go back to the host, so the sealed image is smaller. It
+    # only saves space, so a volume that refuses it does not stop the build.
+    try {
+        Optimize-Volume -DriveLetter C -ReTrim -ErrorAction Stop | Out-Null
+    } catch {
+        Say "PETRI-NOTE retrim skipped: $($_.Exception.Message)"
+    }
 
     # The next start measures the idle desktop, then shuts down for sealing.
     # start.ps1 runs as tester, without administrator rights, and removes
