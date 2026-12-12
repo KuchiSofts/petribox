@@ -28,6 +28,10 @@ pub enum Tool {
     Keys(Vec<GuestKey>),
     /// Switch fullscreen on or off.
     ToggleFullscreen,
+    /// Toggle the bottom Run / Monitor / Copy-out drawer.
+    ToggleTools,
+    /// Open the Copy-out tab directly.
+    OpenCopyOut,
 }
 
 pub struct Bar<'a> {
@@ -35,6 +39,10 @@ pub struct Bar<'a> {
     pub network: NetworkMode,
     pub actual_size: &'a mut bool,
     pub fullscreen: bool,
+    /// Whether the bottom DevTools drawer is open.
+    pub tools_open: bool,
+    /// Whether the guest agent supports Run / Monitor / Copy out.
+    pub can_tools: bool,
     /// The screen is up, so its tools work.
     pub screen: bool,
     /// Current guest screen resolution, when known.
@@ -74,6 +82,23 @@ impl Bar<'_> {
                 .response
                 .on_hover_text("Or drag files and folders onto the screen.");
             });
+            if ui
+                .add_enabled(self.can_tools, egui::Button::new("Copy out"))
+                .on_hover_text("Safely copy a file or folder out of the sandbox into a new folder")
+                .clicked()
+            {
+                tool = Some(Tool::OpenCopyOut);
+            }
+            if ui
+                .add_enabled(
+                    self.can_tools,
+                    egui::Button::selectable(self.tools_open, "Tools"),
+                )
+                .on_hover_text("Run guest commands, monitor CPU/RAM sparklines, or copy files out")
+                .clicked()
+            {
+                tool = Some(Tool::ToggleTools);
+            }
             if ui
                 .add_enabled(self.screen, egui::Button::new("Screenshot"))
                 .on_hover_text("Save a PNG picture of the guest screen")

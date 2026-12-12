@@ -559,6 +559,11 @@ impl Window {
             Some(Out::Fullscreen(on)) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
             }
+            Some(Out::PickCopyOutFolder) => {
+                if let Some(dir) = pick_copy_out_parent() {
+                    self.sandbox.devtools.set_copy_out_parent(dir);
+                }
+            }
             None => {}
         }
     }
@@ -592,11 +597,12 @@ impl Window {
             match reading {
                 Reading::Usage(usage) => {
                     self.sandbox.usage = Some(usage);
+                    self.sandbox.devtools.record_usage(usage);
                     // Guest numbers come from the agent, so it is there.
                     if self.sandbox.copier.is_none()
-                        && let Some(dir) = &self.run_dir
+                        && let Some(dir) = self.run_dir.clone()
                     {
-                        self.sandbox.copier = Some(copier_for(dir.clone()));
+                        self.attach_agent_tools(&dir);
                     }
                 }
                 Reading::Gone => {
@@ -640,13 +646,21 @@ impl Window {
                 None => self.sandbox.phase = Phase::Failed("This sandbox has no screen.".into()),
             }
         }
-        // Only a sandbox with the guest agent can take files. One that is
-        // still starting gets Copy in with its first guest numbers.
+        // Only a sandbox with the guest agent can take files or run tools. One
+        // that is still starting gets them with its first guest numbers.
         if status.agent.is_some() {
-            self.sandbox.copier = Some(copier_for(run_dir.clone()));
+            self.attach_agent_tools(&run_dir);
         }
         self.stats = Some(session::watch(run_dir.clone(), ctx.clone()));
         self.run_dir = Some(run_dir);
+    }
+
+    fn attach_agent_tools(&mut self, run_dir: &std::path::Path) {
+        let dir = run_dir.to_path_buf();
+        self.sandbox.copier = Some(copier_for(dir.clone()));
+        self.sandbox.devtools.runner = Some(crate::devtools::runner_for(dir.clone()));
+        self.sandbox.devtools.watcher = Some(crate::devtools::watcher_for(dir.clone()));
+        self.sandbox.devtools.fetcher = Some(crate::devtools::fetcher_for(dir));
     }
 
     fn screenshot(&mut self, ctx: &egui::Context) {
@@ -709,6 +723,19 @@ fn open_config_dialog() -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn open_config_dialog() -> Option<PathBuf> {
+    None
+}
+
+/// Parent folder where Copy out will create a brand-new export folder.
+#[cfg(windows)]
+fn pick_copy_out_parent() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Choose where to create the export folder")
+        .pick_folder()
+}
+
+#[cfg(not(windows))]
+fn pick_copy_out_parent() -> Option<PathBuf> {
     None
 }
 

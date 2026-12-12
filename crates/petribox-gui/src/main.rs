@@ -3,6 +3,7 @@
 
 mod app;
 mod copy;
+mod devtools;
 mod display;
 mod mode;
 mod picker;
