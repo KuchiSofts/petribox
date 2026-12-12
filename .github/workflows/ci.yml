@@ -30,7 +30,7 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build the guest agent (static Linux, musl)
+      - name: Build the guest agents (static Linux, musl; Windows .exe)
         run: cargo xtask agent
       - name: Tests (core, engine, network, CLI, app)
         run: cargo test --workspace

@@ -115,6 +115,14 @@ pub struct BootExtras<'a> {
     pub export: Option<&'a Path>,
     /// Kernel, ramdisk and command line, to start the kernel directly.
     pub kernel: Option<(&'a Path, &'a Path, &'a str)>,
+    /// CD images, used when Windows is installed.
+    pub cdroms: &'a [&'a Path],
+    /// The USB stick with Windows' answer file.
+    pub setup_stick: Option<&'a Path>,
+    /// A restart of the guest ends QEMU. WHPX does not reset a Windows
+    /// guest's processors properly, so a Windows build starts a new QEMU
+    /// for each restart instead.
+    pub no_reboot: bool,
 }
 
 impl QemuEngine {
@@ -163,6 +171,9 @@ impl QemuEngine {
             serial_log: &serial_log,
             export: extras.export,
             kernel: extras.kernel,
+            cdroms: extras.cdroms,
+            setup_stick: extras.setup_stick,
+            no_reboot: extras.no_reboot,
         };
         let title = format!("petribox {} {}", spec.os, run.id);
         let log = File::create(&log_path).map_err(|e| Error::io(CONTEXT, e))?;
@@ -358,6 +369,22 @@ impl QemuVm {
     /// Returns within about 100 ms.
     pub fn next_guest_line(&mut self) -> Result<Option<String>> {
         self.port.next_line()
+    }
+
+    /// QEMU's run state of the machine, such as `running`, `paused` or
+    /// `internal-error`.
+    pub fn run_state(&mut self) -> Result<String> {
+        let status = self.qmp.execute("query-status", None)?;
+        status["status"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| Error::Engine("QEMU gave no run state".into()))
+    }
+
+    /// Presses and releases Enter on the guest's keyboard.
+    pub fn press_enter(&mut self) -> Result<()> {
+        let keys = json!({ "keys": [{ "type": "qcode", "data": "ret" }] });
+        self.qmp.execute("send-key", Some(keys)).map(|_| ())
     }
 
     /// Whether QEMU ended within `limit`.

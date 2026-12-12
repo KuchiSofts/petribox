@@ -54,6 +54,34 @@ pub fn proc_cpu_percent(before: u64, after: u64, seconds: f32) -> f32 {
     after.saturating_sub(before) as f32 / TICKS_PER_SECOND / seconds * 100.0
 }
 
+/// Total idle, kernel and user time of all CPUs on Windows, in 100 ns
+/// units, as `GetSystemTimes` gives them. Kernel time includes idle time.
+#[derive(Clone, Copy, Debug)]
+pub struct SystemTimes {
+    pub idle: u64,
+    pub kernel: u64,
+    pub user: u64,
+}
+
+/// Percent of all CPUs busy between two Windows samples.
+pub fn windows_cpu_percent(before: SystemTimes, after: SystemTimes) -> f32 {
+    let idle = after.idle.saturating_sub(before.idle);
+    let total = after.kernel.saturating_sub(before.kernel) + after.user.saturating_sub(before.user);
+    if total == 0 {
+        return 0.0;
+    }
+    (total.saturating_sub(idle) as f64 * 100.0 / total as f64) as f32
+}
+
+/// Percent of one CPU a Windows process used: `before` and `after` are its
+/// kernel plus user time in 100 ns units, `seconds` apart.
+pub fn windows_proc_cpu_percent(before: u64, after: u64, seconds: f32) -> f32 {
+    if seconds <= 0.0 {
+        return 0.0;
+    }
+    after.saturating_sub(before) as f32 / 10_000_000.0 / seconds * 100.0
+}
+
 /// Resident memory in KiB from `/proc/<pid>/status`. A process that has
 /// ended but not been reaped has no `VmRSS` line.
 pub fn proc_rss_kb(status: &str) -> Option<u64> {
@@ -75,7 +103,37 @@ pub fn parse_meminfo(text: &str) -> (u64, u64) {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    #[test]
+    fn windows_cpu_counts_kernel_time_without_idle() {
+        // Kernel time on Windows includes idle time.
+        let before = SystemTimes {
+            idle: 1000,
+            kernel: 1500,
+            user: 500,
+        };
+        // 400 more of each kind of time on 1 CPU's worth: 100 idle, 300
+        // kernel of which 100 idle, 200 user, so 400 busy out of 500.
+        let after = SystemTimes {
+            idle: 1100,
+            kernel: 1800,
+            user: 700,
+        };
+        assert_eq!(windows_cpu_percent(before, after), 80.0);
+        assert_eq!(windows_cpu_percent(after, after), 0.0);
+        // Counters that go backwards give 0, not a panic.
+        assert_eq!(windows_cpu_percent(after, before), 0.0);
+    }
+
+    #[test]
+    fn windows_process_cpu_is_in_100_ns_units() {
+        // 0.1 s of CPU in 0.2 s is half a core.
+        assert_eq!(windows_proc_cpu_percent(0, 1_000_000, 0.2), 50.0);
+        assert_eq!(windows_proc_cpu_percent(5, 1, 0.2), 0.0);
+        assert_eq!(windows_proc_cpu_percent(0, 1, 0.0), 0.0);
+    }
 
     #[test]
     fn a_process_cpu_time_is_read_past_a_name_with_spaces() {

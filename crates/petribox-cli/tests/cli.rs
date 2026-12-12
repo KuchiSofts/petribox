@@ -101,12 +101,12 @@ fn run_without_engine_points_to_setup() {
 fn other_os_says_not_yet() {
     let d = tempfile::tempdir().unwrap();
     let run = petri(d.path())
-        .args(["run", "windows11", "--json"])
+        .args(["run", "windowsxp", "--json"])
         .assert()
         .code(1);
     let v = json(&run.get_output().stdout);
     assert_eq!(v["error"]["code"], "unsupported");
-    assert_eq!(v["error"]["message"], "windows11 is not supported yet");
+    assert_eq!(v["error"]["message"], "windowsxp is not supported yet");
 }
 
 #[test]
@@ -374,10 +374,31 @@ fn image_list_is_empty_json_array() {
 }
 
 #[test]
+fn a_windows_build_needs_the_license_accepted_first() {
+    let d = tempfile::tempdir().unwrap();
+    // Not a terminal, so nobody can be asked: nothing is downloaded and the
+    // error says how to accept.
+    let run = petri(d.path())
+        .args(["image", "build", "windows11", "--json"])
+        .assert()
+        .code(1);
+    let v = json(&run.get_output().stdout);
+    assert_eq!(v["error"]["code"], "license_not_accepted");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--accept-license"),
+        "{v}"
+    );
+    assert!(!d.path().join("images").exists(), "nothing was started");
+}
+
+#[test]
 fn image_build_for_another_system_says_not_yet() {
     let d = tempfile::tempdir().unwrap();
     let run = petri(d.path())
-        .args(["image", "build", "windows11", "--json"])
+        .args(["image", "build", "windowsxp", "--json"])
         .assert()
         .code(1);
     assert_eq!(

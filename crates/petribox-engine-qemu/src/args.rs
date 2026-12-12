@@ -5,7 +5,7 @@
 //! only makes outgoing connections.
 
 use crate::locate::QemuInstall;
-use petribox_core::spec::{NetworkMode, VmSpec};
+use petribox_core::spec::{GuestOs, NetworkMode, VmSpec};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -57,6 +57,13 @@ pub struct VmFiles<'a> {
     /// Kernel, initial ramdisk and kernel command line. QEMU then starts
     /// the kernel itself, with no firmware menu or boot loader.
     pub kernel: Option<(&'a Path, &'a Path, &'a str)>,
+    /// Read-only CD images, used when Windows is installed.
+    pub cdroms: &'a [&'a Path],
+    /// A read-only USB stick with Windows' answer file, which Windows setup
+    /// only looks for on removable media.
+    pub setup_stick: Option<&'a Path>,
+    /// A restart of the guest ends QEMU in place of resetting the machine.
+    pub no_reboot: bool,
 }
 
 /// QEMU splits option values at commas. A doubled comma stands for one.
@@ -82,11 +89,22 @@ pub fn build_args(
     add("-name", escape_opt(title));
     add("-machine", "q35".into());
     add("-accel", tuning.accel.clone());
+    // Windows 11 Enterprise starts its own hypervisor for virtualization-
+    // based security when the CPU shows VMX. Under WHPX, which has no nested
+    // virtualization, the guest then stops with an unrecoverable exception
+    // as soon as the installed system starts. XSAVE is hidden too: with it,
+    // QEMU logs "failed to get xsave state" and the guest dies the same way
+    // on its first start after setup.
+    let cpu = if spec.os == GuestOs::Windows11 && tuning.accel == "whpx" {
+        format!("{},-vmx,-xsave", tuning.cpu_base)
+    } else {
+        tuning.cpu_base.clone()
+    };
     add(
         "-cpu",
         match &hardware.cpu_name {
-            Some(name) => format!("{},model-id={}", tuning.cpu_base, escape_opt(name)),
-            None => tuning.cpu_base.clone(),
+            Some(name) => format!("{cpu},model-id={}", escape_opt(name)),
+            None => cpu,
         },
     );
     add("-smp", hardware.cpus.to_string());
@@ -138,6 +156,16 @@ pub fn build_args(
             format!("if=virtio,format=raw,file={}", escape_path(export)),
         );
     }
+    for (index, cd) in files.cdroms.iter().enumerate() {
+        add(
+            "-drive",
+            format!(
+                "if=none,id=cd{index},media=cdrom,readonly=on,file={}",
+                escape_path(cd)
+            ),
+        );
+        add("-device", format!("ide-cd,drive=cd{index},bus=ide.{index}"));
+    }
     match spec.network {
         NetworkMode::Internet => {
             add(
@@ -174,6 +202,16 @@ pub fn build_args(
     }
     add("-device", "qemu-xhci".into());
     add("-device", "usb-tablet".into());
+    if let Some(stick) = files.setup_stick {
+        add(
+            "-drive",
+            format!(
+                "if=none,id=stick,format=raw,readonly=on,file={}",
+                escape_path(stick)
+            ),
+        );
+        add("-device", "usb-storage,drive=stick,removable=on".into());
+    }
     add("-device", "virtio-serial-pci".into());
     add(
         "-chardev",
@@ -191,6 +229,10 @@ pub fn build_args(
         format!("unix:{},server=on,wait=off", escape_path(files.qmp_sock)),
     );
     add("-serial", format!("file:{}", escape_path(files.serial_log)));
+
+    if files.no_reboot {
+        args.push("-no-reboot".to_string());
+    }
 
     // `-nodefaults` takes no value. It goes right after the name.
     args.insert(2, "-nodefaults".to_string());
@@ -235,6 +277,9 @@ mod tests {
             serial_log: Path::new("R/serial.log"),
             export: None,
             kernel: None,
+            cdroms: &[],
+            setup_stick: None,
+            no_reboot: false,
         }
     }
 
@@ -264,6 +309,80 @@ mod tests {
         let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
         assert!(!plain.iter().any(|x| x.contains("export")));
         assert!(!plain.iter().any(|x| x == "-kernel" || x == "-append"));
+    }
+
+    #[test]
+    fn a_guest_reboot_can_end_qemu() {
+        let f = VmFiles {
+            no_reboot: true,
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(a.iter().any(|x| x == "-no-reboot"));
+        let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
+        assert!(!plain.iter().any(|x| x == "-no-reboot"));
+    }
+
+    #[test]
+    fn windows_under_whpx_gets_no_vmx() {
+        let windows = petribox_core::config::resolve("windows11", &Default::default(), 16).unwrap();
+        let a = build_args(&q(), &windows, &files(), &tuning(), "t");
+        assert!(has(&a, "-cpu", "host,-vmx,-xsave"), "{a:?}");
+        let mut named = windows.clone();
+        named.hardware.cpu_name = Some("Test CPU".into());
+        let a = build_args(&q(), &named, &files(), &tuning(), "t");
+        assert!(
+            has(&a, "-cpu", "host,-vmx,-xsave,model-id=Test CPU"),
+            "{a:?}"
+        );
+        // Ubuntu never starts a hypervisor, and another accelerator is left alone.
+        assert!(has(&args(&spec(), &tuning()), "-cpu", "host"));
+        let tcg = Tuning {
+            accel: "tcg".into(),
+            cpu_base: "max".into(),
+            ..tuning()
+        };
+        let a = build_args(&q(), &windows, &files(), &tcg, "t");
+        assert!(has(&a, "-cpu", "max"), "{a:?}");
+    }
+
+    #[test]
+    fn windows_setup_gets_its_cds_and_a_usb_stick() {
+        let cds = [Path::new("D/win11.iso"), Path::new("D/virtio-win.iso")];
+        let f = VmFiles {
+            cdroms: &cds,
+            setup_stick: Some(Path::new("R/setup.img")),
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(has(
+            &a,
+            "-drive",
+            "if=none,id=cd0,media=cdrom,readonly=on,file=D/win11.iso"
+        ));
+        assert!(has(&a, "-device", "ide-cd,drive=cd0,bus=ide.0"));
+        assert!(has(
+            &a,
+            "-drive",
+            "if=none,id=cd1,media=cdrom,readonly=on,file=D/virtio-win.iso"
+        ));
+        assert!(has(&a, "-device", "ide-cd,drive=cd1,bus=ide.1"));
+        assert!(has(
+            &a,
+            "-drive",
+            "if=none,id=stick,format=raw,readonly=on,file=R/setup.img"
+        ));
+        assert!(has(&a, "-device", "usb-storage,drive=stick,removable=on"));
+        // The stick sits on the USB controller, so that comes first.
+        let xhci = a.iter().position(|x| x == "qemu-xhci").unwrap();
+        let stick = a.iter().position(|x| x.starts_with("usb-storage")).unwrap();
+        assert!(xhci < stick);
+        let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
+        assert!(
+            !plain
+                .iter()
+                .any(|x| x.contains("cdrom") || x.contains("usb-storage"))
+        );
     }
 
     fn args(spec: &VmSpec, t: &Tuning) -> Vec<String> {
@@ -499,13 +618,18 @@ mod tests {
             serial_log: Path::new("a,b/serial"),
             export: Some(Path::new("a,b/export")),
             kernel: None,
+            cdroms: &[Path::new("a,b/cd")],
+            setup_stick: Some(Path::new("a,b/stick")),
+            no_reboot: false,
         };
         let install = QemuInstall {
             dir: "q,q".into(),
             version: (11, 1, 0),
         };
         let a = build_args(&install, &spec(), &f, &tuning(), "t");
-        for name in ["disk", "seed", "vars", "qmp", "agent", "serial", "export"] {
+        for name in [
+            "disk", "seed", "vars", "qmp", "agent", "serial", "export", "cd", "stick",
+        ] {
             let arg = a.iter().find(|x| x.contains(&format!("/{name}"))).unwrap();
             assert!(arg.contains(&format!("a,,b/{name}")), "{arg}");
         }
@@ -581,8 +705,12 @@ mod tests {
             .unwrap();
         assert!(made.success());
         std::fs::copy(qemu.firmware_vars_template(), at("vars.fd")).unwrap();
-        std::fs::write(at("seed.img"), vec![0u8; 1024 * 1024]).unwrap();
+        for name in ["seed.img", "cd0.iso", "cd1.iso", "stick.img"] {
+            std::fs::write(at(name), vec![0u8; 1024 * 1024]).unwrap();
+        }
         let (disk, seed, vars) = (at("disk.qcow2"), at("seed.img"), at("vars.fd"));
+        let (cd0, cd1, stick) = (at("cd0.iso"), at("cd1.iso"), at("stick.img"));
+        let cdroms = [cd0.as_path(), cd1.as_path()];
         let (qmp_sock, agent_sock, serial_log) =
             (at("qmp.sock"), at("agent.sock"), at("serial.log"));
         let f = VmFiles {
@@ -596,6 +724,9 @@ mod tests {
             serial_log: &serial_log,
             export: None,
             kernel: None,
+            cdroms: &cdroms,
+            setup_stick: Some(&stick),
+            no_reboot: true,
         };
         let mut s = spec();
         s.headless = true;

@@ -84,7 +84,7 @@ fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSp
         .os
         .parse()
         .map_err(|()| Error::config("os", "expected ubuntu, windows11, windowsxp or android"))?;
-    if os != GuestOs::Ubuntu {
+    if !matches!(os, GuestOs::Ubuntu | GuestOs::Windows11) {
         return Err(Error::Unsupported(os.to_string()));
     }
 
@@ -443,9 +443,17 @@ mode = \"host\"",
     }
 
     #[test]
+    fn windows11_resolves_with_the_usual_hardware() {
+        let spec = resolve("windows11", &ov(), 16).unwrap();
+        assert_eq!(spec.os, GuestOs::Windows11);
+        assert_eq!(spec.hardware.cpus, 4);
+        assert_eq!(spec.hardware.memory_mib, 4096);
+    }
+
+    #[test]
     fn other_systems_are_not_built_yet() {
         assert!(
-            matches!(resolve("windows11", &ov(), 16), Err(Error::Unsupported(s)) if s == "windows11")
+            matches!(resolve("windowsxp", &ov(), 16), Err(Error::Unsupported(s)) if s == "windowsxp")
         );
     }
 

@@ -48,6 +48,12 @@ pub enum Error {
          `petri image remove ubuntu` and `petri image build ubuntu`."
     )]
     OldAgent,
+    /// The person did not accept the license terms of the system to build.
+    #[error(
+        "The license terms of {0} were not accepted, so nothing was downloaded. Run \
+         `petri image build {0}` in a terminal to read and accept them, or pass --accept-license."
+    )]
+    LicenseNotAccepted(String),
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -62,7 +68,7 @@ pub enum Error {
 }
 
 /// Every value `Error::code` can give.
-const CODES: [&str; 18] = [
+const CODES: [&str; 19] = [
     "config",
     "unsupported",
     "missing_engine",
@@ -81,6 +87,7 @@ const CODES: [&str; 18] = [
     "old_agent",
     "cannot_start",
     "copy_out",
+    "license_not_accepted",
 ];
 
 impl Error {
@@ -104,6 +111,7 @@ impl Error {
             Error::OldAgent => "old_agent",
             Error::CannotStart(_) => "cannot_start",
             Error::CopyOut(_) => "copy_out",
+            Error::LicenseNotAccepted(_) => "license_not_accepted",
             Error::Io { .. } => "io",
             Error::Remote { code, .. } => code,
         }
@@ -153,6 +161,7 @@ mod remote_tests {
             Error::NoSpace("needs 2 GB".into()),
             Error::CannotStart("no program named x".into()),
             Error::CopyOut("nothing was kept".into()),
+            Error::LicenseNotAccepted("windows11".into()),
         ] {
             let back = Error::remote(error.code(), error.to_string());
             assert_eq!(

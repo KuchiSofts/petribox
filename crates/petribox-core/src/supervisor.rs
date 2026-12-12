@@ -55,6 +55,7 @@ pub fn supervise(job: Supervise, on_change: &mut dyn FnMut(&Status)) -> Result<S
     if !image.is_file() {
         return Err(Error::MissingImage(job.spec.os));
     }
+    let _single = single_copy_lock(job.paths, job.spec.os)?;
     let run = RunDir::create(job.paths)?;
     let outcome = run_sandbox(&job, &run, &image, on_change);
     // Everything that had a file open in the run folder is gone by now.
@@ -116,6 +117,20 @@ fn keep_start_logs(paths: &DataPaths, run: &Path, id: &str) {
     for (_, old) in kept.into_iter().take(extra) {
         let _ = fs::remove_dir_all(old);
     }
+}
+
+/// For a system whose license allows one running copy, takes a lock on its
+/// image folder for as long as the returned file lives. Windows 11 is the
+/// Enterprise Evaluation, whose license allows one instance per license.
+fn single_copy_lock(paths: &DataPaths, os: GuestOs) -> Result<Option<File>> {
+    if os != GuestOs::Windows11 {
+        return Ok(None);
+    }
+    let dir = paths.image_dir(os);
+    fs::create_dir_all(&dir).map_err(|e| Error::io("opening the image folder", e))?;
+    let reason = "the windows11 image (one Windows 11 sandbox runs at a time, as its \
+                  evaluation license allows one copy; close the other one first)";
+    lock_sandbox(&dir, reason).map(Some)
 }
 
 /// Takes the lock of a sandbox that keeps its data, so that one process at a
@@ -551,6 +566,39 @@ fn shut_down(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_windows11_sandbox_runs_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: dir.path().into(),
+        };
+        let first = single_copy_lock(&paths, GuestOs::Windows11).unwrap();
+        assert!(first.is_some());
+        let second = single_copy_lock(&paths, GuestOs::Windows11).unwrap_err();
+        assert!(matches!(second, Error::Busy(_)), "{second}");
+        assert!(
+            second.to_string().contains("one Windows 11 sandbox"),
+            "{second}"
+        );
+        drop(first);
+        assert!(
+            single_copy_lock(&paths, GuestOs::Windows11)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ubuntu_sandboxes_have_no_such_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: dir.path().into(),
+        };
+        let first = single_copy_lock(&paths, GuestOs::Ubuntu).unwrap();
+        assert!(first.is_none());
+        assert!(single_copy_lock(&paths, GuestOs::Ubuntu).unwrap().is_none());
+    }
 
     #[test]
     fn a_slow_or_failed_start_keeps_its_logs() {
