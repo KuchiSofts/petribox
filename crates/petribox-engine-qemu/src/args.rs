@@ -5,7 +5,7 @@
 //! only makes outgoing connections.
 
 use crate::locate::QemuInstall;
-use petribox_core::spec::{NetworkMode, VmSpec};
+use petribox_core::spec::{GuestOs, NetworkMode, VmSpec};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -87,11 +87,20 @@ pub fn build_args(
     add("-name", escape_opt(title));
     add("-machine", "q35".into());
     add("-accel", tuning.accel.clone());
+    // Windows 11 Enterprise starts its own hypervisor for virtualization-
+    // based security when the CPU shows VMX. Under WHPX, which has no nested
+    // virtualization, the guest then stops with an unrecoverable exception
+    // as soon as the installed system starts. So VMX is hidden.
+    let cpu = if spec.os == GuestOs::Windows11 && tuning.accel == "whpx" {
+        format!("{},-vmx", tuning.cpu_base)
+    } else {
+        tuning.cpu_base.clone()
+    };
     add(
         "-cpu",
         match &hardware.cpu_name {
-            Some(name) => format!("{},model-id={}", tuning.cpu_base, escape_opt(name)),
-            None => tuning.cpu_base.clone(),
+            Some(name) => format!("{cpu},model-id={}", escape_opt(name)),
+            None => cpu,
         },
     );
     add("-smp", hardware.cpus.to_string());
@@ -291,6 +300,26 @@ mod tests {
         let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
         assert!(!plain.iter().any(|x| x.contains("export")));
         assert!(!plain.iter().any(|x| x == "-kernel" || x == "-append"));
+    }
+
+    #[test]
+    fn windows_under_whpx_gets_no_vmx() {
+        let windows = petribox_core::config::resolve("windows11", &Default::default(), 16).unwrap();
+        let a = build_args(&q(), &windows, &files(), &tuning(), "t");
+        assert!(has(&a, "-cpu", "host,-vmx"), "{a:?}");
+        let mut named = windows.clone();
+        named.hardware.cpu_name = Some("Test CPU".into());
+        let a = build_args(&q(), &named, &files(), &tuning(), "t");
+        assert!(has(&a, "-cpu", "host,-vmx,model-id=Test CPU"), "{a:?}");
+        // Ubuntu never starts a hypervisor, and another accelerator is left alone.
+        assert!(has(&args(&spec(), &tuning()), "-cpu", "host"));
+        let tcg = Tuning {
+            accel: "tcg".into(),
+            cpu_base: "max".into(),
+            ..tuning()
+        };
+        let a = build_args(&q(), &windows, &files(), &tcg, "t");
+        assert!(has(&a, "-cpu", "max"), "{a:?}");
     }
 
     #[test]
