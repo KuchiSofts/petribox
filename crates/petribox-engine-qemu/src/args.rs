@@ -90,9 +90,11 @@ pub fn build_args(
     // Windows 11 Enterprise starts its own hypervisor for virtualization-
     // based security when the CPU shows VMX. Under WHPX, which has no nested
     // virtualization, the guest then stops with an unrecoverable exception
-    // as soon as the installed system starts. So VMX is hidden.
+    // as soon as the installed system starts. XSAVE is hidden too: with it,
+    // QEMU logs "failed to get xsave state" and the guest dies the same way
+    // on its first start after setup.
     let cpu = if spec.os == GuestOs::Windows11 && tuning.accel == "whpx" {
-        format!("{},-vmx", tuning.cpu_base)
+        format!("{},-vmx,-xsave", tuning.cpu_base)
     } else {
         tuning.cpu_base.clone()
     };
@@ -306,11 +308,14 @@ mod tests {
     fn windows_under_whpx_gets_no_vmx() {
         let windows = petribox_core::config::resolve("windows11", &Default::default(), 16).unwrap();
         let a = build_args(&q(), &windows, &files(), &tuning(), "t");
-        assert!(has(&a, "-cpu", "host,-vmx"), "{a:?}");
+        assert!(has(&a, "-cpu", "host,-vmx,-xsave"), "{a:?}");
         let mut named = windows.clone();
         named.hardware.cpu_name = Some("Test CPU".into());
         let a = build_args(&q(), &named, &files(), &tuning(), "t");
-        assert!(has(&a, "-cpu", "host,-vmx,model-id=Test CPU"), "{a:?}");
+        assert!(
+            has(&a, "-cpu", "host,-vmx,-xsave,model-id=Test CPU"),
+            "{a:?}"
+        );
         // Ubuntu never starts a hypervisor, and another accelerator is left alone.
         assert!(has(&args(&spec(), &tuning()), "-cpu", "host"));
         let tcg = Tuning {
