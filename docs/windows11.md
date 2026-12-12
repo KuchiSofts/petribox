@@ -29,9 +29,13 @@ Read the full terms at <https://aka.ms/useterms>, or in a sandbox under Settings
 1. A 64 GB virtual disk is created.
 2. A small USB stick image, `PETRISETUP`, gets the answer file, two scripts and the guest agent.
 3. QEMU starts with the Windows ISO, the virtio-win ISO and the stick, and no network, so setup cannot download updates or ask for an online account.
-4. Windows installs itself. The answer file makes the local account `tester` (no password, signs in by itself) and the computer name `SANDBOX`.
-5. At the first sign-in, a script installs the virtio drivers and the guest agent, applies the trim below and shuts down.
-6. Windows starts once more, the idle memory use is measured, and the disk is packed into the image.
+4. Windows installs itself. The answer file makes the local account `tester` (no password, signs in by itself) and the computer name `SANDBOX`. Setup restarts the machine about four times. Petribox runs QEMU with `-no-reboot` and starts a new QEMU on the same disk for each restart, because QEMU's WHPX support does not reset a Windows guest's processors properly and the guest crashes after a reset.
+5. At the first sign-in, a script installs the virtio drivers and the guest agent, applies the trim below, waits 45 seconds, notes the idle memory use on the serial console and shuts down.
+6. The disk is packed into the image.
+
+On a Ryzen 9 7950X with an NVMe disk, a build after the downloads took about 14 minutes. The image was 10 GB, and an idle desktop used about 2.7 GB of the 4 GB of memory. A sandbox from it was ready in 30 seconds.
+
+When the agent in a Windows sandbox stops, it is started again, and its exit code and message go to the sandbox's `serial.log`.
 
 ### Skipped setup checks
 
