@@ -280,12 +280,14 @@ pub fn agent_binary_near(exe: &Path, agent: &AgentBuild) -> Result<PathBuf> {
     let beside = exe.with_file_name(agent.name);
     // A development build and its tests sit somewhere under cargo's `target`
     // folder, where `cargo xtask agent` puts the agent. Only that folder is
-    // searched, never any other parent.
+    // searched, never any other parent. It comes first: cargo also puts a
+    // host build of the agent beside the program there, and that build is
+    // not the one for a guest.
     let dev = exe
         .ancestors()
         .find(|dir| dir.file_name().is_some_and(|name| name == "target"))
         .map(|target| target.join(agent.target).join("release").join(agent.name));
-    [Some(beside), dev]
+    [dev, Some(beside)]
         .into_iter()
         .flatten()
         .find(|path| path.is_file())
@@ -302,17 +304,27 @@ pub fn agent_binary_near(exe: &Path, agent: &AgentBuild) -> Result<PathBuf> {
 mod tests {
 
     #[test]
-    fn the_agent_next_to_the_program_comes_first() {
+    fn a_development_build_takes_the_cross_built_agent() {
+        // Cargo puts a host build of the agent beside petri.exe. It is not
+        // the static guest build and must not end up in an image.
         let d = tempfile::tempdir().unwrap();
         let exe = d.path().join("target").join("debug").join("petri.exe");
-        let dev = d.path().join("target/x86_64-unknown-linux-musl/release");
+        let dev = d.path().join("target/x86_64-pc-windows-msvc/release");
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::create_dir_all(&dev).unwrap();
-        fs::write(dev.join(AGENT_FILE), b"dev").unwrap();
+        fs::write(dev.join(WINDOWS_AGENT.name), b"guest").unwrap();
+        fs::write(exe.with_file_name(WINDOWS_AGENT.name), b"host").unwrap();
         assert_eq!(
-            agent_binary_near(&exe, &LINUX_AGENT).unwrap(),
-            dev.join(AGENT_FILE)
+            agent_binary_near(&exe, &WINDOWS_AGENT).unwrap(),
+            dev.join(WINDOWS_AGENT.name)
         );
+    }
+
+    #[test]
+    fn an_installed_program_takes_the_agent_beside_it() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("Petribox").join("petri.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(exe.with_file_name(AGENT_FILE), b"release").unwrap();
         assert_eq!(
             agent_binary_near(&exe, &LINUX_AGENT).unwrap(),
@@ -373,11 +385,6 @@ mod tests {
         assert_eq!(
             agent_binary_near(&exe, &WINDOWS_AGENT).unwrap(),
             dev.join("petribox-agent.exe")
-        );
-        fs::write(exe.with_file_name("petribox-agent.exe"), b"release").unwrap();
-        assert_eq!(
-            agent_binary_near(&exe, &WINDOWS_AGENT).unwrap(),
-            exe.with_file_name("petribox-agent.exe")
         );
     }
 
