@@ -138,8 +138,11 @@ fn result_json(image: &ImageManifest) -> Value {
     value
 }
 
-fn stage_title(stage: &BuildStage) -> &'static str {
+fn stage_title(os: GuestOs, stage: &BuildStage) -> &'static str {
     match stage {
+        BuildStage::Download(..) if os == GuestOs::Windows11 => {
+            "Downloading Windows 11 and its drivers"
+        }
         BuildStage::Download(..) => {
             const { assert!(matches!(UBUNTU_RELEASE.as_bytes(), b"26.04")) };
             "Downloading Ubuntu 26.04"
@@ -187,11 +190,14 @@ struct Progress {
     title: Option<&'static str>,
     /// A redrawn line is on screen and has no line end yet.
     open: bool,
+    /// The system being built.
+    os: GuestOs,
 }
 
 impl Progress {
-    fn new(quiet: bool) -> Progress {
+    fn new(os: GuestOs, quiet: bool) -> Progress {
         Progress {
+            os,
             watching: std::io::stderr().is_terminal(),
             quiet,
             title: None,
@@ -208,7 +214,7 @@ impl Progress {
         if self.quiet {
             return;
         }
-        let title = stage_title(stage);
+        let title = stage_title(self.os, stage);
         let new_step = self.title != Some(title);
         if new_step {
             self.end_line_to(out);
@@ -281,7 +287,7 @@ fn build(os: GuestOs, accept_license: bool, json: bool, quiet: bool) -> Result<b
     paths.create_root()?;
     check_not_built(&paths, os)?;
     let engine = engine(&paths)?;
-    let mut progress = Progress::new(quiet || json);
+    let mut progress = Progress::new(os, quiet || json);
     if !json && !quiet {
         output::say(&format!(
             "Building the {os} image. This takes {minutes}. Ctrl+C stops it.\n"
@@ -436,7 +442,14 @@ mod tests {
     #[test]
     fn progress_says_which_step_runs_and_how_far_it_is() {
         let download = BuildStage::Download(50, Some(200));
-        assert_eq!(stage_title(&download), "Downloading Ubuntu 26.04");
+        assert_eq!(
+            stage_title(GuestOs::Ubuntu, &download),
+            "Downloading Ubuntu 26.04"
+        );
+        assert_eq!(
+            stage_title(GuestOs::Windows11, &download),
+            "Downloading Windows 11 and its drivers"
+        );
         assert_eq!(detail(&download).as_deref(), Some("25%"));
         let no_size = BuildStage::Download(300 * 1024 * 1024, None);
         assert_eq!(detail(&no_size).as_deref(), Some("300 MB"));
@@ -449,7 +462,10 @@ mod tests {
             elapsed_s: 185,
             last_line: "Setting up gdm3".into(),
         };
-        assert_eq!(stage_title(&install), "Installing the system");
+        assert_eq!(
+            stage_title(GuestOs::Ubuntu, &install),
+            "Installing the system"
+        );
         assert_eq!(detail(&install).as_deref(), Some("3 min, Setting up gdm3"));
         let quiet = BuildStage::Install {
             elapsed_s: 59,
@@ -458,10 +474,13 @@ mod tests {
         assert_eq!(detail(&quiet).as_deref(), Some("0 min"));
 
         assert_eq!(
-            stage_title(&BuildStage::Settle),
+            stage_title(GuestOs::Ubuntu, &BuildStage::Settle),
             "Starting the new system once to measure it"
         );
-        assert_eq!(stage_title(&BuildStage::Seal), "Packing the image");
+        assert_eq!(
+            stage_title(GuestOs::Ubuntu, &BuildStage::Seal),
+            "Packing the image"
+        );
         assert_eq!(detail(&BuildStage::Settle), None);
         assert_eq!(detail(&BuildStage::Seal), None);
     }
@@ -486,6 +505,7 @@ mod tests {
     #[test]
     fn quiet_progress_writes_nothing_and_non_tty_writes_one_line_per_step() {
         let mut quiet = Progress {
+            os: GuestOs::Ubuntu,
             watching: false,
             quiet: true,
             title: None,
@@ -498,6 +518,7 @@ mod tests {
         assert!(buf.is_empty(), "quiet mode must not write progress lines");
 
         let mut noisy = Progress {
+            os: GuestOs::Ubuntu,
             watching: false,
             quiet: false,
             title: None,
