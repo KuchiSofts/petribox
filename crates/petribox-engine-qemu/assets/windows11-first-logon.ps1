@@ -100,10 +100,11 @@ try {
         Say "PETRI-NOTE retrim skipped: $($_.Exception.Message)"
     }
 
-    # The next start measures the idle desktop, then shuts down for sealing.
-    # start.ps1 removes the mark when it is done.
-    New-Item -ItemType File -Force "$home_dir\seal-pending" | Out-Null
-    & icacls.exe "$home_dir\seal-pending" /grant 'tester:M' | Out-Null
+    # The memory in use once the desktop has sat idle for a while, for the
+    # image's notes.
+    Start-Sleep -Seconds 45
+    $os = Get-CimInstance Win32_OperatingSystem
+    Say "PETRI-IDLE used_kb=$($os.TotalVisibleMemorySize - $os.FreePhysicalMemory)"
     Say 'PETRI-BUILD-OK'
 } catch {
     Say "PETRI-BUILD-FAIL $($_.Exception.Message)"
