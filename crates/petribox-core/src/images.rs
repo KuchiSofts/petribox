@@ -295,7 +295,7 @@ pub fn reset_sandbox(paths: &DataPaths, name: &str) -> Result<()> {
     crate::config::check_sandbox_name(name)?;
     let dir = paths.sandbox_dir(name);
     if !dir.is_dir() {
-        return Err(Error::NoSuchSandbox(name.to_string()));
+        return Err(Error::NoSuchSavedSandbox(name.to_string()));
     }
     drop(lock_sandbox(&dir, name)?);
     fs::remove_dir_all(&dir).map_err(|e| Error::io("deleting the sandbox", e))
@@ -716,7 +716,7 @@ mod tests {
         assert!(!alpha.exists());
         assert!(matches!(
             reset_sandbox(&paths, "alpha"),
-            Err(Error::NoSuchSandbox(_))
+            Err(Error::NoSuchSavedSandbox(_))
         ));
         assert!(matches!(
             reset_sandbox(&paths, "../escape"),

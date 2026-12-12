@@ -222,7 +222,7 @@ impl Progress {
 
 fn build(os: GuestOs, json: bool, quiet: bool) -> Result<bool> {
     if os != GuestOs::Ubuntu {
-        return Err(Error::Unsupported(format!("building a {os} image")));
+        return Err(Error::UnsupportedImage(os));
     }
     let paths = data_paths()?;
     paths.create_root()?;
