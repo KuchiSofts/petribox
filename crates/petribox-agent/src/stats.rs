@@ -101,8 +101,21 @@ pub fn parse_meminfo(text: &str) -> (u64, u64) {
     }
 }
 
+/// The line a Windows image build's measuring start sends on the agent
+/// port once the desktop has settled: memory in use, in KiB.
+pub fn idle_line(used_kb: u64) -> String {
+    format!("IDLE used_kb={used_kb}\n")
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_idle_line_is_what_the_image_build_reads() {
+        // petribox-engine-qemu's `ready::parse_idle` reads exactly this.
+        assert_eq!(idle_line(1_234_567), "IDLE used_kb=1234567\n");
+    }
+
     use super::*;
 
     #[test]
