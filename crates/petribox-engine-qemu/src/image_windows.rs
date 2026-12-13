@@ -40,6 +40,9 @@ pub const WINDOWS_ISO_SHA256: &str =
     "bc3f24086ebadc94489066b5ad78089e2cf5c3491e90e790bb81a2b199c10e38";
 pub const WINDOWS_RELEASE: &str = "11 Enterprise Evaluation 26H2 (26300.9457)";
 const WINDOWS_ISO_FILE: &str = "windows11-enterprise-eval-26h2-en-us.iso";
+/// The size of the file `WINDOWS_ISO_SHA256` pins, for one progress bar
+/// over both downloads.
+const WINDOWS_ISO_BYTES: u64 = 8_225_329_152;
 /// The edition inside the evaluation ISO; it has only this one.
 const IMAGE_INDEX: u32 = 1;
 
@@ -49,6 +52,7 @@ const IMAGE_INDEX: u32 = 1;
 pub const VIRTIO_URL: &str = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso";
 pub const VIRTIO_SHA256: &str = "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d";
 const VIRTIO_FILE: &str = "virtio-win-0.1.302.iso";
+const VIRTIO_BYTES: u64 = 877_373_440;
 
 const OS: GuestOs = GuestOs::Windows11;
 const AUTOUNATTEND: &str = include_str!("../assets/windows11-autounattend.xml");
@@ -95,6 +99,12 @@ pub fn autounattend(image_index: u32) -> String {
     AUTOUNATTEND
         .replace("@@DRIVER_PATHS@@", &paths.join("\n"))
         .replace("@@IMAGE_INDEX@@", &image_index.to_string())
+}
+
+/// Progress over both downloads: `before` bytes of the earlier file and
+/// `received` of this one.
+fn download_stage(before: u64, received: u64) -> BuildStage {
+    BuildStage::Download(before + received, Some(WINDOWS_ISO_BYTES + VIRTIO_BYTES))
 }
 
 /// What the first-logon script reported on the serial console.
@@ -337,16 +347,16 @@ pub fn build_windows11(
     let downloads = dir.join("download");
     let windows_iso = downloads.join(WINDOWS_ISO_FILE);
     let virtio_iso = downloads.join(VIRTIO_FILE);
-    for (url, sha256, dest) in [
-        (WINDOWS_ISO_URL, WINDOWS_ISO_SHA256, &windows_iso),
-        (VIRTIO_URL, VIRTIO_SHA256, &virtio_iso),
+    for (url, sha256, dest, before) in [
+        (WINDOWS_ISO_URL, WINDOWS_ISO_SHA256, &windows_iso, 0),
+        (VIRTIO_URL, VIRTIO_SHA256, &virtio_iso, WINDOWS_ISO_BYTES),
     ] {
         let digest = Digest::Sha256(sha256.to_string());
         download_verified_until(
             url,
             &digest,
             dest,
-            &mut |received, total| progress(BuildStage::Download(received, total)),
+            &mut |received, _| progress(download_stage(before, received)),
             cancel,
         )
         .map_err(|error| match error {
@@ -530,6 +540,21 @@ mod tests {
         for (name, text) in [("first-logon", FIRST_LOGON), ("start", START)] {
             assert!(text.is_ascii(), "{name}");
         }
+    }
+
+    #[test]
+    fn both_downloads_fill_one_progress_bar() {
+        let all = Some(WINDOWS_ISO_BYTES + VIRTIO_BYTES);
+        assert_eq!(download_stage(0, 0), BuildStage::Download(0, all));
+        assert_eq!(
+            download_stage(WINDOWS_ISO_BYTES, 0),
+            BuildStage::Download(WINDOWS_ISO_BYTES, all),
+            "the drivers start where Windows ended"
+        );
+        assert_eq!(
+            download_stage(WINDOWS_ISO_BYTES, VIRTIO_BYTES),
+            BuildStage::Download(WINDOWS_ISO_BYTES + VIRTIO_BYTES, all)
+        );
     }
 
     #[test]
