@@ -10,8 +10,9 @@ use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use petribox_core::config::MAX_CPU_NAME;
 use petribox_core::control::{State, Status};
 use petribox_core::images::KeptSandbox;
-use petribox_core::spec::NetworkMode;
+use petribox_core::spec::{GuestOs, NetworkMode};
 use petribox_engine_qemu::host_check::QEMU_DOWNLOAD_MB;
+use petribox_engine_qemu::image_windows::LICENSE_NOTICE;
 
 const CARD_WIDTH: f32 = 216.0;
 const CARD_HEIGHT: f32 = 128.0;
@@ -87,14 +88,22 @@ pub enum Host {
     Problem(String),
 }
 
-/// Confirmation dialog for destructive actions in the picker.
+/// Confirmation dialog for destructive or license-gated actions in the picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Confirm {
     RemoveImage { key: String, title: String },
     RebuildImage { key: String, title: String },
+    AcceptLicense { kind: JobKind, title: String },
     ResetSandbox { name: String },
     StopAll { count: usize },
 }
+
+fn requires_license(key: &str) -> bool {
+    key == "windows11"
+}
+
+const ONE_WINDOWS11_HINT: &str =
+    "One Windows 11 sandbox runs at a time (evaluation license). Close the running one first.";
 
 pub struct Picker {
     pub cards: Vec<SystemCard>,
@@ -161,9 +170,18 @@ impl Picker {
             .then_some(trimmed)
     }
 
+    fn windows11_running(&self) -> bool {
+        self.running.iter().any(|s| s.os == GuestOs::Windows11)
+    }
+
+    fn blocked_by_single_copy(&self, key: &str) -> bool {
+        key == "windows11" && self.windows11_running()
+    }
+
     fn can_start(&self) -> bool {
         self.host == Host::Ready
             && matches!(self.cards[self.selected].state, CardState::Ready { .. })
+            && !self.blocked_by_single_copy(self.cards[self.selected].key)
             && (!self.keep_files || self.valid_keep_name().is_some())
     }
 
@@ -485,7 +503,7 @@ impl Picker {
                         ui.label(RichText::new(note).size(12.0).color(p.text_muted));
                     }
                     ui.add_space(6.0);
-                    card_body(ui, card, busy, host_ready, p, action);
+                    card_body(ui, card, busy, host_ready, p, action, &mut confirm);
                 });
             })
             .response;
@@ -503,6 +521,7 @@ impl Picker {
                     .button_double_clicked(egui::PointerButton::Primary)
             }) && host_ready
                 && matches!(self.cards[index].state, CardState::Ready { .. })
+                && !self.blocked_by_single_copy(self.cards[index].key)
                 && (!self.keep_files || self.valid_keep_name().is_some())
             {
                 picked = true;
@@ -511,15 +530,17 @@ impl Picker {
                 picked = true;
             }
         }
+        let started_license = matches!(confirm, Some(Confirm::AcceptLicense { .. }));
         if let Some(c) = confirm {
             self.confirm = Some(c);
         }
         if picked
             || (!selected
-                && matches!(
-                    action,
-                    Some(Action::Setup(JobKind::Image(_) | JobKind::RebuildImage(_)))
-                ))
+                && (started_license
+                    || matches!(
+                        action,
+                        Some(Action::Setup(JobKind::Image(_) | JobKind::RebuildImage(_)))
+                    )))
         {
             self.selected = index;
         }
@@ -992,6 +1013,9 @@ impl Picker {
                         }
                         CardState::SettingUp(_) => Some("Wait for setup to finish"),
                         CardState::ComingSoon => Some("Not available yet"),
+                        CardState::Ready { .. } if self.blocked_by_single_copy(card.key) => {
+                            Some(ONE_WINDOWS11_HINT)
+                        }
                         CardState::Ready { .. } if self.keep_files => {
                             Some("Enter a valid saved sandbox name above")
                         }
@@ -1145,13 +1169,19 @@ impl Picker {
                                             *action = Some(Action::OpenWindow(id));
                                         }
                                     } else if let Some(os) = kept.os {
+                                        let blocked = self.blocked_by_single_copy(os.as_str());
                                         let can_run = host_ready
                                             && !self.busy
-                                            && self.is_image_ready(os.as_str());
-                                        if ui
-                                            .add_enabled(can_run, egui::Button::new("Start"))
-                                            .clicked()
-                                        {
+                                            && self.is_image_ready(os.as_str())
+                                            && !blocked;
+                                        let start =
+                                            ui.add_enabled(can_run, egui::Button::new("Start"));
+                                        let start = if blocked {
+                                            start.on_disabled_hover_text(ONE_WINDOWS11_HINT)
+                                        } else {
+                                            start
+                                        };
+                                        if start.clicked() {
                                             *action = Some(Action::StartKept {
                                                 os: os.as_str().to_string(),
                                                 name: kept.name.clone(),
@@ -1296,9 +1326,14 @@ impl Picker {
         let Some(confirm) = self.confirm.clone() else {
             return;
         };
-        let mut done = false;
+        let mut next: Option<Option<Confirm>> = None;
         egui::Modal::new(egui::Id::unique("picker confirm")).show(ctx, |ui| {
-            ui.set_max_width(380.0);
+            let max_w = if matches!(confirm, Confirm::AcceptLicense { .. }) {
+                540.0
+            } else {
+                380.0
+            };
+            ui.set_max_width(max_w);
             match &confirm {
                 Confirm::RemoveImage { key, title } => {
                     ui.label(RichText::new(format!("Remove {title}?")).strong().size(15.0));
@@ -1311,10 +1346,10 @@ impl Picker {
                     ui.horizontal(|ui| {
                         if ui.add(theme::danger_button("Remove", p)).clicked() {
                             *action = Some(Action::Setup(JobKind::RemoveImage(key.clone())));
-                            done = true;
+                            next = Some(None);
                         }
                         if ui.button("Cancel").clicked() {
-                            done = true;
+                            next = Some(None);
                         }
                     });
                 }
@@ -1335,11 +1370,53 @@ impl Picker {
                             .add(theme::primary_button("Rebuild", egui::vec2(0.0, 30.0), p))
                             .clicked()
                         {
-                            *action = Some(Action::Setup(JobKind::RebuildImage(key.clone())));
-                            done = true;
+                            let kind = JobKind::RebuildImage(key.clone());
+                            if requires_license(key) {
+                                next = Some(Some(Confirm::AcceptLicense {
+                                    kind,
+                                    title: title.clone(),
+                                }));
+                            } else {
+                                *action = Some(Action::Setup(kind));
+                                next = Some(None);
+                            }
                         }
                         if ui.button("Cancel").clicked() {
-                            done = true;
+                            next = Some(None);
+                        }
+                    });
+                }
+                Confirm::AcceptLicense { kind, title } => {
+                    ui.label(
+                        RichText::new(format!("{title} license terms"))
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(8.0);
+                    egui::Frame::NONE
+                        .fill(p.surface_alt)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(LICENSE_NOTICE).size(12.5));
+                        });
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(theme::primary_button(
+                                "Accept and build",
+                                egui::vec2(0.0, 32.0),
+                                p,
+                            ))
+                            .clicked()
+                        {
+                            *action = Some(Action::Setup(kind.clone()));
+                            next = Some(None);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            next = Some(None);
                         }
                     });
                 }
@@ -1358,10 +1435,10 @@ impl Picker {
                     ui.horizontal(|ui| {
                         if ui.add(theme::danger_button("Delete", p)).clicked() {
                             *action = Some(Action::Setup(JobKind::ResetSandbox(name.clone())));
-                            done = true;
+                            next = Some(None);
                         }
                         if ui.button("Cancel").clicked() {
-                            done = true;
+                            next = Some(None);
                         }
                     });
                 }
@@ -1382,17 +1459,17 @@ impl Picker {
                     ui.horizontal(|ui| {
                         if ui.add(theme::danger_button("Stop all", p)).clicked() {
                             *action = Some(Action::StopAllSandboxes);
-                            done = true;
+                            next = Some(None);
                         }
                         if ui.button("Cancel").clicked() {
-                            done = true;
+                            next = Some(None);
                         }
                     });
                 }
             }
         });
-        if done {
-            self.confirm = None;
+        if let Some(updated) = next {
+            self.confirm = updated;
         }
     }
 
@@ -1458,6 +1535,32 @@ impl Picker {
     }
 }
 
+fn setup_size_and_time(download_mb: u64, minutes: u64) -> String {
+    let size = if download_mb >= 1000 {
+        format!("{} GB", (download_mb + 500) / 1000)
+    } else {
+        format!("{download_mb} MB")
+    };
+    let time = if minutes >= 60 {
+        "about an hour".to_string()
+    } else {
+        format!("about {minutes} minutes")
+    };
+    format!("Download and set up ({size}, {time})")
+}
+
+fn request_setup(card: &SystemCard, action: &mut Option<Action>, confirm: &mut Option<Confirm>) {
+    let kind = JobKind::Image(card.key.to_string());
+    if requires_license(card.key) {
+        *confirm = Some(Confirm::AcceptLicense {
+            kind,
+            title: card.title.to_string(),
+        });
+    } else {
+        *action = Some(Action::Setup(kind));
+    }
+}
+
 fn card_body(
     ui: &mut egui::Ui,
     card: &SystemCard,
@@ -1465,11 +1568,16 @@ fn card_body(
     host_ready: bool,
     p: Palette,
     action: &mut Option<Action>,
+    confirm: &mut Option<Confirm>,
 ) {
-    let setup = || Action::Setup(JobKind::Image(card.key.to_string()));
     match &card.state {
         CardState::Ready { disk_gb, idle_mb } => {
-            theme::pill(ui, "Ready", p.accent, p.accent_bg, Some(p.accent));
+            ui.horizontal(|ui| {
+                theme::pill(ui, "Ready", p.accent, p.accent_bg, Some(p.accent));
+                if requires_license(card.key) {
+                    theme::pill(ui, "Evaluation", p.text_muted, p.pill_bg, None);
+                }
+            });
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("{disk_gb:.1} GB, {idle_mb} MB when idle"))
@@ -1481,12 +1589,17 @@ fn card_body(
             download_mb,
             minutes,
         } => {
-            theme::pill(ui, "Not set up", p.text_muted, p.pill_bg, None);
+            ui.horizontal(|ui| {
+                theme::pill(ui, "Not set up", p.text_muted, p.pill_bg, None);
+                if requires_license(card.key) {
+                    theme::pill(ui, "Evaluation", p.text_muted, p.pill_bg, None);
+                }
+            });
             ui.add_space(6.0);
-            let text = format!("Download and set up ({download_mb} MB, about {minutes} minutes)");
+            let text = setup_size_and_time(*download_mb, *minutes);
             let button = egui::Button::new(text).wrap();
             if ui.add_enabled(!busy && host_ready, button).clicked() {
-                *action = Some(setup());
+                request_setup(card, action, confirm);
             }
         }
         CardState::SettingUp(progress) => {
@@ -1541,7 +1654,7 @@ fn card_body(
                     .add_enabled(!busy && host_ready, egui::Button::new("Try again"))
                     .clicked()
                 {
-                    *action = Some(setup());
+                    request_setup(card, action, confirm);
                 }
                 if ui.small_button("Log").clicked() {
                     *action = Some(Action::ViewBuildLog(card.key.to_string()));
@@ -1703,11 +1816,11 @@ mod tests {
     #[test]
     fn coming_soon_cards_link_their_issue() {
         let mut h = harness(picker(ready_ubuntu()));
-        assert_eq!(h.query_all_by_label("Coming soon").count(), 4);
+        assert_eq!(h.query_all_by_label("Coming soon").count(), 3);
         h.get_by_label("Your own media");
-        h.get_by_label("Issue #4").click();
+        h.get_by_label("Issue #5").click();
         h.run();
-        assert_eq!(h.state().2, Some(Action::OpenIssue(4)));
+        assert_eq!(h.state().2, Some(Action::OpenIssue(5)));
     }
 
     #[test]
@@ -2082,6 +2195,137 @@ mod tests {
                 id: "ee55ff66".into(),
                 force: true,
             })
+        );
+    }
+
+    #[test]
+    fn windows11_setup_requires_explicit_license_acceptance_each_time() {
+        use petribox_engine_qemu::image_windows::LICENSE_NOTICE;
+
+        let mut h = harness(picker(catalog(&[])));
+        h.get_by_label("Download and set up (9 GB, about an hour)")
+            .click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            None,
+            "nothing downloads before the license is accepted"
+        );
+        h.get_by_label(LICENSE_NOTICE);
+
+        // Cancel downloads nothing.
+        h.get_by_label("Cancel").click();
+        h.run();
+        assert_eq!(h.state().2, None);
+        assert!(h.query_by_label(LICENSE_NOTICE).is_none());
+
+        // Clicking again asks again; acceptance is never remembered.
+        h.get_by_label("Download and set up (9 GB, about an hour)")
+            .click();
+        h.run();
+        h.get_by_label(LICENSE_NOTICE);
+        h.get_by_label("Accept and build").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::Setup(JobKind::Image("windows11".into())))
+        );
+
+        // Retrying a failed Windows 11 build also requires explicit acceptance.
+        let mut cards = catalog(&[]);
+        cards[1].state = CardState::Failed {
+            message: "timed out".into(),
+            log_tail: vec![],
+        };
+        let mut h = harness(picker(cards));
+        h.get_by_label("Try again").click();
+        h.run();
+        assert_eq!(h.state().2, None);
+        h.get_by_label(LICENSE_NOTICE);
+        h.get_by_label("Accept and build").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::Setup(JobKind::Image("windows11".into())))
+        );
+
+        // Rebuilding a ready Windows 11 image also requires explicit license acceptance.
+        let mut cards = catalog(&[]);
+        cards[1].state = CardState::Ready {
+            disk_gb: 10.0,
+            idle_mb: 2700,
+        };
+        let mut h = harness(picker(cards));
+        h.get_by_label("...").click();
+        h.run();
+        h.get_by_label("Rebuild image").click();
+        h.run();
+        h.get_by_label("Rebuild Windows 11?");
+        h.get_by_label("Rebuild").click();
+        h.run();
+        assert_eq!(h.state().2, None, "rebuild waits for license acceptance");
+        h.get_by_label(LICENSE_NOTICE);
+        h.get_by_label("Accept and build").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::Setup(JobKind::RebuildImage("windows11".into())))
+        );
+    }
+
+    #[test]
+    fn windows11_allows_only_one_running_sandbox_at_a_time() {
+        let mut cards = ready_ubuntu();
+        cards[1].state = CardState::Ready {
+            disk_gb: 10.0,
+            idle_mb: 2700,
+        };
+        let mut p = Picker::new(cards, Some("windows11"));
+        p.host = Host::Ready;
+        p.host_cpus = 8;
+        p.kept = vec![KeptSandbox {
+            name: "win-lab".into(),
+            os: Some(petribox_core::spec::GuestOs::Windows11),
+        }];
+        p.running = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "aa11bb22",
+                "os": "windows11",
+                "state": "ready",
+                "persist": null,
+                "pid": 1,
+                "supervisor_pid": 2,
+                "headless": false,
+                "start_ms": 30000,
+                "facts": null,
+                "uptime_s": 90
+            }))
+            .unwrap(),
+        ];
+
+        let mut h = harness(p);
+        assert!(
+            h.get_by_label("Start Windows 11")
+                .accesskit_node()
+                .is_disabled(),
+            "cannot start a second Windows 11 sandbox"
+        );
+        h.get_by_label_contains("One Windows 11 sandbox runs at a time");
+        assert!(
+            h.get_by_label("Start").accesskit_node().is_disabled(),
+            "a saved Windows 11 sandbox cannot start while another runs"
+        );
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().2, None);
+
+        // Ubuntu can still start while Windows 11 is running.
+        h.state_mut().0.selected = 0;
+        h.run();
+        assert!(
+            !h.get_by_label("Start Ubuntu 26.04")
+                .accesskit_node()
+                .is_disabled()
         );
     }
 }

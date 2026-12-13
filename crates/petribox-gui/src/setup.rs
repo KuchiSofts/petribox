@@ -6,8 +6,10 @@
 use eframe::egui;
 use petribox_core::Error;
 use petribox_core::paths::{DataPaths, scrub};
+use petribox_core::spec::GuestOs;
 use petribox_engine_qemu::host_check;
 use petribox_engine_qemu::image_ubuntu::{BuildStage, build_ubuntu};
+use petribox_engine_qemu::image_windows::build_windows11;
 use petribox_engine_qemu::locate;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -245,15 +247,16 @@ pub fn clean_setup_leftovers(paths: &DataPaths) {
     use petribox_core::spec::GuestOs;
     use petribox_core::supervisor::lock_sandbox;
 
-    const TEMP_FILES: [&str; 4] = [
+    const TEMP_FILES: [&str; 5] = [
         "disk.partial.qcow2",
         "seed.img",
+        "setup.img",
         "disk.sealed.qcow2",
         "export.img",
     ];
     const UNCOMMITTED_FILES: [&str; 2] = ["vmlinuz", "initrd.img"];
 
-    for os in [GuestOs::Ubuntu] {
+    for os in [GuestOs::Ubuntu, GuestOs::Windows11] {
         let dir = paths.image_dir(os);
         if !dir.is_dir() {
             continue;
@@ -319,47 +322,81 @@ fn work(kind: &JobKind, paths: &DataPaths, report: &mut Reporter, cancel: &Atomi
             Ok(()) => Outcome::Done(format!("Deleted saved sandbox '{name}'.")),
             Err(e) => failed(&e),
         },
-        JobKind::RebuildImage(key) if key == "ubuntu" => {
+        JobKind::RebuildImage(key) => {
+            let Ok(os) = key.parse::<GuestOs>() else {
+                return Outcome::Failed(format!("{key} cannot be set up yet."));
+            };
+            if !matches!(os, GuestOs::Ubuntu | GuestOs::Windows11) {
+                return Outcome::Failed(format!("{key} cannot be set up yet."));
+            }
             report.report("Removing old image", "", None);
-            if let Err(e) =
-                petribox_core::images::remove_image(paths, petribox_core::spec::GuestOs::Ubuntu)
+            if let Err(e) = petribox_core::images::remove_image(paths, os)
                 && !matches!(e, Error::MissingImage(_))
             {
                 return failed(&e);
             }
-            build_ubuntu_job(paths, report, cancel)
+            build_image_job(os, paths, report, cancel)
         }
-        JobKind::Image(key) if key == "ubuntu" => build_ubuntu_job(paths, report, cancel),
-        JobKind::Image(key) | JobKind::RebuildImage(key) => {
-            Outcome::Failed(format!("{key} cannot be set up yet."))
-        }
+        JobKind::Image(key) => match key.parse::<GuestOs>() {
+            Ok(os @ (GuestOs::Ubuntu | GuestOs::Windows11)) => {
+                build_image_job(os, paths, report, cancel)
+            }
+            _ => Outcome::Failed(format!("{key} cannot be set up yet.")),
+        },
     }
 }
 
-fn build_ubuntu_job(paths: &DataPaths, report: &mut Reporter, cancel: &AtomicBool) -> Outcome {
+fn build_image_job(
+    os: GuestOs,
+    paths: &DataPaths,
+    report: &mut Reporter,
+    cancel: &AtomicBool,
+) -> Outcome {
     let engine = match host_check::engine(paths, &|k| std::env::var(k).ok()) {
         Ok(engine) => engine,
         Err(e) => return failed(&e),
     };
     let mut progress = |stage: BuildStage| {
-        let (name, detail, fraction) = describe(&stage);
-        report.report_with(name, &detail, fraction, stage.expected());
+        let (name, detail, fraction) = describe_for(os, &stage);
+        let expected = (os == GuestOs::Ubuntu).then(|| stage.expected()).flatten();
+        report.report_with(name, &detail, fraction, expected);
     };
-    match build_ubuntu(
-        &engine.install,
-        &engine.tuning,
-        paths,
-        &mut progress,
-        cancel,
-    ) {
-        Ok(_) => Outcome::Done("Ubuntu is ready.".into()),
+    let result = match os {
+        GuestOs::Ubuntu => build_ubuntu(
+            &engine.install,
+            &engine.tuning,
+            paths,
+            &mut progress,
+            cancel,
+        ),
+        GuestOs::Windows11 => build_windows11(
+            &engine.install,
+            &engine.tuning,
+            paths,
+            &mut progress,
+            cancel,
+        ),
+        _ => return Outcome::Failed(format!("{os} cannot be set up yet.")),
+    };
+    match result {
+        Ok(_) => Outcome::Done(match os {
+            GuestOs::Ubuntu => "Ubuntu is ready.".into(),
+            GuestOs::Windows11 => "Windows 11 is ready.".into(),
+            _ => format!("{os} is ready."),
+        }),
         Err(Error::Cancelled) => Outcome::Cancelled,
         Err(e) => failed(&e),
     }
 }
 
-/// A build stage as the card shows it.
+/// A build stage for Ubuntu as the card shows it.
+#[cfg(test)]
 pub fn describe(stage: &BuildStage) -> (&'static str, String, Option<f32>) {
+    describe_for(GuestOs::Ubuntu, stage)
+}
+
+/// A build stage for `os` as the card shows it.
+pub fn describe_for(os: GuestOs, stage: &BuildStage) -> (&'static str, String, Option<f32>) {
     match stage {
         BuildStage::Download(done, total) => {
             let fraction = total.filter(|t| *t > 0).map(|t| *done as f32 / t as f32);
@@ -367,7 +404,11 @@ pub fn describe(stage: &BuildStage) -> (&'static str, String, Option<f32>) {
                 Some(t) => format!("{} / {} MB", done / 1_000_000, t / 1_000_000),
                 None => format!("{} MB", done / 1_000_000),
             };
-            ("Downloading Ubuntu", detail, fraction)
+            let title = match os {
+                GuestOs::Windows11 => "Downloading Windows 11 and its drivers",
+                _ => "Downloading Ubuntu",
+            };
+            (title, detail, fraction)
         }
         BuildStage::Install { last_line, .. } => ("Installing the system", last_line.clone(), None),
         BuildStage::Settle => ("Starting it once to measure it", String::new(), None),
@@ -453,6 +494,28 @@ mod tests {
         assert!(frac.unwrap() > 0.49 && frac.unwrap() < 0.50);
         assert_eq!(elapsed_text(45), "45 s");
         assert_eq!(elapsed_text(75), "1 min 15 s");
+    }
+
+    #[test]
+    fn windows11_stages_read_plainly() {
+        use petribox_core::spec::GuestOs;
+        let (stage, detail, frac) = describe_for(
+            GuestOs::Windows11,
+            &BuildStage::Download(4_500_000_000, Some(9_000_000_000)),
+        );
+        assert_eq!(stage, "Downloading Windows 11 and its drivers");
+        assert_eq!(detail, "4500 / 9000 MB");
+        assert!(frac.unwrap() > 0.49 && frac.unwrap() < 0.51);
+        let (stage, detail, frac) = describe_for(
+            GuestOs::Windows11,
+            &BuildStage::Install {
+                elapsed_s: 300,
+                last_line: "PETRI-STEP drivers".into(),
+            },
+        );
+        assert_eq!(stage, "Installing the system");
+        assert_eq!(detail, "PETRI-STEP drivers");
+        assert_eq!(frac, None);
     }
 
     #[test]
