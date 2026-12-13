@@ -1,5 +1,6 @@
 //! Turns a sandbox config file and command-line flags into a `VmSpec`.
 
+use crate::paths::DataPaths;
 use crate::spec::{GuestOs, Hardware, NetworkMode, VmSpec};
 use crate::{Error, Result};
 use serde::Deserialize;
@@ -54,6 +55,23 @@ struct FileHardware {
 #[serde(deny_unknown_fields)]
 struct FileNetwork {
     mode: Option<String>,
+}
+
+/// The settings file the app writes, in the data folder.
+pub const SETTINGS_FILE: &str = "settings.toml";
+
+/// The system `petri run` starts when none is named: `default_system` in
+/// the app's settings, or Ubuntu when it is missing or not a system.
+pub fn default_system(paths: &DataPaths) -> GuestOs {
+    #[derive(Deserialize)]
+    struct Settings {
+        default_system: Option<String>,
+    }
+    std::fs::read_to_string(paths.root.join(SETTINGS_FILE))
+        .ok()
+        .and_then(|text| toml::from_str::<Settings>(&text).ok())
+        .and_then(|settings| settings.default_system?.parse().ok())
+        .unwrap_or(GuestOs::Ubuntu)
 }
 
 /// `target` is an OS name such as `ubuntu`, or the path of a `.toml` config file.
@@ -439,6 +457,43 @@ mode = \"host\"",
                 resolve("ubuntu", &o, 16),
                 Err(Error::Config { field, .. }) if field == "hardware.cpu_name"
             ));
+        }
+    }
+
+    fn home_with(settings: Option<&str>) -> (tempfile::TempDir, DataPaths) {
+        let d = tempfile::tempdir().unwrap();
+        if let Some(text) = settings {
+            std::fs::write(d.path().join("settings.toml"), text).unwrap();
+        }
+        let paths = DataPaths {
+            root: d.path().to_path_buf(),
+        };
+        (d, paths)
+    }
+
+    #[test]
+    fn the_default_system_is_ubuntu_without_a_setting() {
+        let (_d, paths) = home_with(None);
+        assert_eq!(default_system(&paths), GuestOs::Ubuntu);
+        let (_d, paths) = home_with(Some("theme = \"dark\"\n"));
+        assert_eq!(default_system(&paths), GuestOs::Ubuntu);
+    }
+
+    #[test]
+    fn the_default_system_comes_from_settings() {
+        let (_d, paths) = home_with(Some("default_system = \"custom\"\n"));
+        assert_eq!(default_system(&paths), GuestOs::Custom);
+    }
+
+    #[test]
+    fn an_unknown_default_falls_back_to_ubuntu() {
+        for text in [
+            "default_system = \"solaris\"",
+            "default_system = 3",
+            "not toml [",
+        ] {
+            let (_d, paths) = home_with(Some(text));
+            assert_eq!(default_system(&paths), GuestOs::Ubuntu, "{text}");
         }
     }
 

@@ -19,8 +19,9 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// A system name such as ubuntu, or a config file
-    target: String,
+    /// A system name such as ubuntu or custom, or a config file. Without
+    /// one, the default system from the app's settings (ubuntu at first)
+    target: Option<String>,
     /// How many CPUs the guest gets
     #[arg(long)]
     cpus: Option<u32>,
@@ -203,8 +204,12 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
             .and_then(|text| NetworkMode::ALL.into_iter().find(|m| m.as_str() == text)),
         headless: window.headless,
     };
-    let spec = config::resolve(&args.target, &overrides, os::host_cpus())?;
     let paths = data_paths()?;
+    let target = match &args.target {
+        Some(target) => target.clone(),
+        None => config::default_system(&paths).to_string(),
+    };
+    let spec = config::resolve(&target, &overrides, os::host_cpus())?;
     let engine = engine(&paths)?;
     if spec.hardware.cpu_name.is_some() && !engine.capabilities().cpu_name {
         return Err(Error::Unsupported("a CPU name on this engine".into()));
