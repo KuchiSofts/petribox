@@ -52,6 +52,10 @@ CLI: `petri image build custom --iso <file> [--kind windows|other] [--firmware u
 
 Manifest: `os = custom`, `release` = the ISO's file name (control characters removed, at most 64 characters), `source_url` = `file:` plus the file name only (never the full path, which may hold the user name), `source_sha256`, `firmware`, `disk_bytes`, `idle_used_kb = 0`, `agent = None`, and a new field `kind`.
 
+### Firmware settings travel with the image
+
+Firmware is one engine-wide setting today, and a UEFI run starts from a fresh copy of the firmware's settings file, so the boot entry an installer writes is lost. For a custom image the firmware comes from its manifest, and the install's UEFI settings file is sealed into the image folder (`vars.fd`, read-only). Each sandbox starts from a copy of it.
+
 ### Running without an agent
 
 Today a sandbox is ready when the agent reports in. A system without an agent is ready when QEMU has started and its display answers. The status has no facts and no agent. Commands that need the agent return a new error `no_agent`: "This system has no Petribox agent, so <command> cannot reach it." The app's toolbar hides the CPU and memory figures.
@@ -71,6 +75,11 @@ Today a sandbox is ready when the agent reports in. A system without an agent is
 
 - Unit: argument parsing and checks (`--iso` missing, not a file, wrong extension); QEMU arguments for an install (empty disk written directly, CD read-only, boot order, CPU flags per kind); manifest from an install, including a hostile file name; readiness without an agent; `no_agent` errors; `default_system` resolution.
 - On a real host: install a small Linux ISO by hand (Alpine, about 200 MB) with BIOS and with UEFI, seal it, start two sandboxes from it, check the overlay is discarded.
+
+## Who builds what
+
+- Claude: engine, supervisor, CLI and docs (`petribox-core`, `petribox-engine-qemu`, `petribox-cli`).
+- Antigravity: the app (`petribox-gui`): the "Your own system" card, the display reconnect after a QEMU restart, the "Installing" line, and the "Default system" setting.
 
 ## Left to the builder
 
