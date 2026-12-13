@@ -1,0 +1,319 @@
+//! Updates from GitHub releases. Only the Petribox repository is asked, only
+//! a newer plain `vX.Y.Z` release is taken, and every file is checked against
+//! the release's `SHA256SUMS` before it is used. Nothing is unpacked: the
+//! release has each program as its own file.
+
+use crate::fetch::{self, Digest};
+use crate::{Error, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+pub const REPO: &str = "KuchiSofts/petribox";
+/// The latest published release. Drafts and pre-releases are never here.
+pub const LATEST_URL: &str = "https://api.github.com/repos/KuchiSofts/petribox/releases/latest";
+/// The workflow that builds and attests releases.
+pub const SIGNER_WORKFLOW: &str = "KuchiSofts/petribox/.github/workflows/release.yml";
+const DOWNLOADS: &str = "https://github.com/KuchiSofts/petribox/releases/download/";
+/// The programs an update replaces, all next to `petri.exe`.
+pub const FILES: [&str; 4] = [
+    "Petribox.exe",
+    "petri.exe",
+    "petribox-agent",
+    "petribox-agent.exe",
+];
+const OLD: &str = ".old";
+
+/// `x.y.z`, with an optional leading `v`; nothing else.
+pub fn version(text: &str) -> Option<(u64, u64, u64)> {
+    let text = text.strip_prefix('v').unwrap_or(text);
+    let mut parts = text.split('.').map(|p| {
+        (!p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse::<u64>().ok())
+            .flatten()
+    });
+    let v = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(v)
+}
+
+/// `latest_tag` (with or without a leading `v`) is a newer version than
+/// `current`. A tag that is not plain `x.y.z` never is.
+pub fn newer(current: &str, latest_tag: &str) -> bool {
+    match (version(current), version(latest_tag)) {
+        (Some(now), Some(latest)) => latest > now,
+        _ => false,
+    }
+}
+
+/// The tag of GitHub's answer for the latest release, or `None` for a draft,
+/// a pre-release or anything unexpected.
+pub fn parse_latest_tag(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let flag = |key: &str| value.get(key).and_then(serde_json::Value::as_bool);
+    if flag("draft") == Some(true) || flag("prerelease") == Some(true) {
+        return None;
+    }
+    let tag = value.get("tag_name")?.as_str()?;
+    version(tag)?;
+    Some(tag.to_string())
+}
+
+/// Where a release file is downloaded from. `None` unless `tag` is a plain
+/// version and `name` is one of [`FILES`] or `SHA256SUMS`.
+pub fn asset_url(tag: &str, name: &str) -> Option<String> {
+    version(tag)?;
+    (name == "SHA256SUMS" || FILES.contains(&name)).then(|| format!("{DOWNLOADS}{tag}/{name}"))
+}
+
+/// The SHA-256 of every program in [`FILES`], from a release's `SHA256SUMS`.
+/// A missing program or a checksum that is not 64 hex digits is an error.
+pub fn release_sums(text: &str) -> Result<Vec<(&'static str, String)>> {
+    FILES
+        .iter()
+        .map(|&name| {
+            fetch::parse_sums(text, name)
+                .filter(|hex| hex.len() == 64)
+                .map(|hex| (name, hex))
+                .ok_or_else(|| {
+                    Error::Engine(format!(
+                        "the release's checksum list has no valid entry for {name}"
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// A program built by cargo, somewhere under a `target` folder. It never
+/// replaces itself with a release.
+pub fn is_dev_build(exe: &Path) -> bool {
+    exe.ancestors()
+        .skip(1)
+        .any(|dir| dir.file_name().is_some_and(|name| name == "target"))
+}
+
+fn old_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{OLD}"))
+}
+
+/// Removes the programs the last update set aside. One that is still running
+/// stays until the next time.
+pub fn clean_old(dir: &Path) {
+    for name in FILES {
+        let _ = fs::remove_file(old_path(dir, name));
+    }
+}
+
+/// The folder an update downloads into, next to the programs.
+pub fn staging_dir(install: &Path, tag: &str) -> PathBuf {
+    install.join(format!(".update-{tag}"))
+}
+
+/// Downloads every program of `tag` into `staging`, each checked against
+/// `sums` before it is kept.
+pub fn stage(
+    tag: &str,
+    sums: &[(&'static str, String)],
+    staging: &Path,
+    progress: &mut dyn FnMut(&str, u64, Option<u64>),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    fs::create_dir_all(staging).map_err(|e| Error::io("making the update folder", e))?;
+    for (name, hex) in sums {
+        let url = asset_url(tag, name)
+            .ok_or_else(|| Error::Engine(format!("{tag} is not a release version")))?;
+        fetch::download_verified_until(
+            &url,
+            &Digest::Sha256(hex.clone()),
+            &staging.join(name),
+            &mut |done, total| progress(name, done, total),
+            cancel,
+        )?;
+    }
+    Ok(())
+}
+
+/// Puts the programs in `staging` in place of those in `install`. Each
+/// current program is renamed to `<name>.old` first, which Windows allows
+/// while it runs. If any step fails, every file moved so far goes back.
+pub fn swap(staging: &Path, install: &Path) -> Result<()> {
+    clean_old(install);
+    let mut done: Vec<(&str, bool)> = Vec::new();
+    for name in FILES {
+        let target = install.join(name);
+        let had_old = target.exists();
+        let step = (|| {
+            if had_old {
+                fs::rename(&target, old_path(install, name))?;
+            }
+            fs::rename(staging.join(name), &target).inspect_err(|_| {
+                if had_old {
+                    let _ = fs::rename(old_path(install, name), &target);
+                }
+            })
+        })();
+        if let Err(e) = step {
+            roll_back(staging, install, &done);
+            return Err(Error::io(format!("putting the new {name} in place"), e));
+        }
+        done.push((name, had_old));
+    }
+    Ok(())
+}
+
+fn roll_back(staging: &Path, install: &Path, done: &[(&str, bool)]) {
+    for &(name, had_old) in done.iter().rev() {
+        let target = install.join(name);
+        let _ = fs::rename(&target, staging.join(name));
+        if had_old {
+            let _ = fs::rename(old_path(install, name), &target);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sums_text() -> String {
+        FILES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("{}  {name}\n", format!("{i:x}").repeat(64)))
+            .collect()
+    }
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(newer("0.1.9", "v0.1.10"));
+        assert!(newer("0.9.3", "1.0.0"));
+        assert!(!newer("0.2.0", "v0.2.0"));
+        assert!(!newer("1.0.0", "v0.9.9"));
+        assert!(!newer("0.1.0", "v0.2.0-rc1"));
+        assert!(!newer("0.1.0", "v0.2"));
+        assert!(!newer("0.1.0", &"9".repeat(12)));
+    }
+
+    #[test]
+    fn only_a_published_plain_tag_is_taken() {
+        let reply = |tag: &str, draft: bool, pre: bool| {
+            serde_json::json!({ "tag_name": tag, "draft": draft, "prerelease": pre }).to_string()
+        };
+        assert_eq!(
+            parse_latest_tag(&reply("v0.2.0", false, false)),
+            Some("v0.2.0".into())
+        );
+        assert_eq!(parse_latest_tag(&reply("v0.2.0", true, false)), None);
+        assert_eq!(parse_latest_tag(&reply("v0.2.0", false, true)), None);
+        assert_eq!(parse_latest_tag(&reply("v0.2.0/../x", false, false)), None);
+        assert_eq!(parse_latest_tag("{"), None);
+    }
+
+    #[test]
+    fn downloads_come_only_from_the_petribox_releases() {
+        assert_eq!(
+            asset_url("v0.2.0", "petri.exe").as_deref(),
+            Some("https://github.com/KuchiSofts/petribox/releases/download/v0.2.0/petri.exe")
+        );
+        assert!(asset_url("v0.2.0", "SHA256SUMS").is_some());
+        assert_eq!(asset_url("v0.2.0/../../evil", "petri.exe"), None);
+        assert_eq!(asset_url("v0.2.0", "evil.exe"), None);
+        assert_eq!(asset_url("v0.2.0", "../petri.exe"), None);
+    }
+
+    #[test]
+    fn every_program_needs_a_checksum() {
+        let sums = release_sums(&sums_text()).unwrap();
+        assert_eq!(sums.len(), FILES.len());
+        assert_eq!(sums[1], ("petri.exe", "1".repeat(64)));
+
+        let missing: String = sums_text()
+            .lines()
+            .filter(|line| !line.ends_with(" petri.exe"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(release_sums(&missing).is_err());
+        let windows = format!(
+            "{}  petribox-v0.2.0-windows-x64.zip\r\n{}",
+            "f".repeat(64),
+            sums_text().replace('\n', "\r\n")
+        );
+        assert_eq!(release_sums(&windows).unwrap(), sums, "the release list");
+        let short = sums_text().replace(&"1".repeat(64), "11");
+        assert!(release_sums(&short).is_err(), "not a SHA-256");
+    }
+
+    #[test]
+    fn a_cargo_build_never_updates_itself() {
+        assert!(is_dev_build(Path::new(
+            r"J:\src\petribox\target\release\petri.exe"
+        )));
+        assert!(is_dev_build(Path::new(
+            r"J:\src\petribox\target\debug\deps\petri.exe"
+        )));
+        assert!(!is_dev_build(Path::new(r"D:\Tools\Petribox\petri.exe")));
+        assert!(!is_dev_build(Path::new(r"D:\target-practice\petri.exe")));
+    }
+
+    fn write_all(dir: &Path, text: &str) {
+        fs::create_dir_all(dir).unwrap();
+        for name in FILES {
+            fs::write(dir.join(name), format!("{text} {name}")).unwrap();
+        }
+    }
+
+    fn read(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn a_swap_puts_the_new_programs_in_place_and_keeps_the_old_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("app");
+        let staging = staging_dir(&install, "v0.2.0");
+        write_all(&install, "old");
+        write_all(&staging, "new");
+
+        swap(&staging, &install).unwrap();
+
+        for name in FILES {
+            assert_eq!(read(&install.join(name)), format!("new {name}"));
+            assert_eq!(read(&old_path(&install, name)), format!("old {name}"));
+        }
+        clean_old(&install);
+        assert!(FILES.iter().all(|name| !old_path(&install, name).exists()));
+    }
+
+    #[test]
+    fn a_failed_swap_leaves_the_old_programs_working() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("app");
+        let staging = staging_dir(&install, "v0.2.0");
+        write_all(&install, "old");
+        write_all(&staging, "new");
+        // The third program never arrived.
+        fs::remove_file(staging.join(FILES[2])).unwrap();
+
+        assert!(swap(&staging, &install).is_err());
+
+        for name in FILES {
+            assert_eq!(read(&install.join(name)), format!("old {name}"), "{name}");
+            assert!(!old_path(&install, name).exists(), "{name}");
+        }
+        assert_eq!(read(&staging.join(FILES[0])), format!("new {}", FILES[0]));
+    }
+
+    #[test]
+    fn a_program_that_was_not_installed_yet_is_added() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("app");
+        let staging = staging_dir(&install, "v0.2.0");
+        write_all(&install, "old");
+        fs::remove_file(install.join("petribox-agent")).unwrap();
+        write_all(&staging, "new");
+
+        swap(&staging, &install).unwrap();
+
+        assert_eq!(read(&install.join("petribox-agent")), "new petribox-agent");
+        assert!(!old_path(&install, "petribox-agent").exists());
+    }
+}

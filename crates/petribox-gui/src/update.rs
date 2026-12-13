@@ -7,7 +7,7 @@ use eframe::egui;
 use std::sync::mpsc::{Receiver, channel};
 
 /// The latest published release. Drafts and pre-releases are never here.
-pub const LATEST_URL: &str = "https://api.github.com/repos/KuchiSofts/petribox/releases/latest";
+pub use petribox_core::update::LATEST_URL;
 /// Release pages are only ever opened from here.
 pub const RELEASES: &str = "https://github.com/KuchiSofts/petribox/releases/";
 const DAY_S: u64 = 24 * 60 * 60;
@@ -21,26 +21,7 @@ pub struct Release {
     pub url: String,
 }
 
-/// `latest_tag` (with or without a leading `v`) is a newer version than
-/// `current`. A tag that is not plain `x.y.z` never is.
-pub fn newer(current: &str, latest_tag: &str) -> bool {
-    match (version(current), version(latest_tag)) {
-        (Some(now), Some(latest)) => latest > now,
-        _ => false,
-    }
-}
-
-/// `x.y.z`, with an optional leading `v`; nothing else.
-fn version(text: &str) -> Option<(u64, u64, u64)> {
-    let text = text.strip_prefix('v').unwrap_or(text);
-    let mut parts = text.split('.').map(|p| {
-        (!p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| p.parse::<u64>().ok())
-            .flatten()
-    });
-    let v = (parts.next()??, parts.next()??, parts.next()??);
-    parts.next().is_none().then_some(v)
-}
+pub use petribox_core::update::newer;
 
 /// A check is due: none yet, or the last one was a day ago or more.
 pub fn due(last: Option<u64>, now: u64) -> bool {
@@ -56,16 +37,9 @@ pub fn due(last: Option<u64>, now: u64) -> bool {
 /// unexpected. The URL is always built from the validated `tag_name` rather
 /// than trusting `html_url` from the network response.
 pub fn parse_latest(json: &str) -> Option<(String, String)> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let flag = |key: &str| value.get(key).and_then(serde_json::Value::as_bool);
-    if flag("draft") == Some(true) || flag("prerelease") == Some(true) {
-        return None;
-    }
-    let tag = value.get("tag_name")?.as_str()?;
-    // The tag is shown as text and used in the URL: plain `v?x.y.z`, nothing more.
-    version(tag)?;
+    let tag = petribox_core::update::parse_latest_tag(json)?;
     let url = format!("{RELEASES}tag/{tag}");
-    Some((tag.to_string(), url))
+    Some((tag, url))
 }
 
 /// The settings allow a check and one is due.
