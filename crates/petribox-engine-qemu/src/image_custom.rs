@@ -132,6 +132,33 @@ pub struct Prepared {
 /// Checks the ISO, notes its SHA-256, and makes the empty disk the system
 /// is installed on. Holds the image folder's build lock until the install
 /// is finished or dropped.
+/// Removes what an install that never finished left in the image folder.
+/// Only called under the build lock when no image is kept, so a `vars.fd`
+/// there is an orphan of an install stopped while it was being kept.
+fn remove_leftovers(dir: &Path, files: &InstallFiles) -> Result<()> {
+    let orphan = dir.join(VARS_FILE);
+    for file in files.all().into_iter().chain([&orphan]) {
+        match fs::remove_file(file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io("removing what an earlier install left", e)),
+        }
+    }
+    Ok(())
+}
+
+/// Whether an install that has ended is kept. Only a power-off from inside
+/// keeps it; a stop from here is a cancel, and any other end is a failure.
+pub fn install_outcome(powered_off: bool, stopped: bool) -> Result<()> {
+    match (powered_off, stopped) {
+        (true, _) => Ok(()),
+        (false, true) => Err(Error::Cancelled),
+        (false, false) => Err(Error::Engine(
+            "the install ended before the system shut itself down, so nothing was kept".into(),
+        )),
+    }
+}
+
 pub fn prepare(q: &QemuInstall, paths: &DataPaths, build: CustomBuild) -> Result<Prepared> {
     check_iso(&build.iso)?;
     let dir = paths.image_dir(OS);
@@ -140,13 +167,7 @@ pub fn prepare(q: &QemuInstall, paths: &DataPaths, build: CustomBuild) -> Result
     let lock = lock_sandbox(&dir, BUILD_LOCK)?;
     check_not_built(paths, OS)?;
     let files = InstallFiles::new(&dir);
-    for file in files.all() {
-        match fs::remove_file(file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::io("removing what an earlier install left", e)),
-        }
-    }
+    remove_leftovers(&dir, &files)?;
     let mut partial = PartialImage::new(&dir);
     for file in files.all() {
         partial.track(file);
@@ -224,6 +245,36 @@ fn keep_read_only(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_power_off_keeps_an_install() {
+        install_outcome(true, false).unwrap();
+        install_outcome(true, true).unwrap();
+        assert_eq!(
+            install_outcome(false, true).unwrap_err().code(),
+            "cancelled"
+        );
+        let ended = install_outcome(false, false).unwrap_err();
+        assert_eq!(ended.code(), "engine");
+        assert!(ended.to_string().contains("nothing was kept"), "{ended}");
+    }
+
+    #[test]
+    fn firmware_settings_left_by_an_unkept_install_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = InstallFiles::new(dir.path());
+        let orphan = dir.path().join(VARS_FILE);
+        fs::write(&orphan, b"settings").unwrap();
+        let mut read_only = fs::metadata(&orphan).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&orphan, read_only).unwrap();
+        fs::write(&files.disk, b"disk").unwrap();
+
+        remove_leftovers(dir.path(), &files).unwrap();
+
+        assert!(!orphan.exists());
+        assert!(!files.disk.exists());
+    }
 
     fn build(iso: &str) -> CustomBuild {
         CustomBuild {

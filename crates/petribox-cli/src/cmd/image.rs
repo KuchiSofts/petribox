@@ -383,18 +383,6 @@ fn confirm_license(os: GuestOs, accepted: bool, json: bool) -> Result<()> {
     }
 }
 
-/// Whether an install that has ended is kept. Only a power-off from inside
-/// keeps it; a stop from here is a cancel, and any other end is a failure.
-fn install_outcome(powered_off: bool, stopped: bool) -> Result<()> {
-    match (powered_off, stopped) {
-        (true, _) => Ok(()),
-        (false, true) => Err(Error::Cancelled),
-        (false, false) => Err(Error::Engine(
-            "the install ended before the system shut itself down, so nothing was kept".into(),
-        )),
-    }
-}
-
 /// Installs the user's own system by hand in a window, then keeps it once
 /// the guest has shut down by itself.
 fn build_custom(build: CustomBuild, net: Option<&str>, json: bool) -> Result<bool> {
@@ -439,7 +427,7 @@ fn build_custom(build: CustomBuild, net: Option<&str>, json: bool) -> Result<boo
         Some(prepared.install.clone()),
         stop.clone(),
     )?;
-    if let Err(error) = install_outcome(powered_off, stop.load(Ordering::SeqCst)) {
+    if let Err(error) = image_custom::install_outcome(powered_off, stop.load(Ordering::SeqCst)) {
         drop(prepared);
         if !json && error.code() == "cancelled" {
             output::say("The install was not saved. To keep a system, shut it down from inside.\n");
@@ -622,18 +610,6 @@ mod tests {
             disk: None,
             net: None,
         }
-    }
-
-    #[test]
-    fn only_a_power_off_keeps_an_install() {
-        install_outcome(true, false).unwrap();
-        assert_eq!(
-            install_outcome(false, true).unwrap_err().code(),
-            "cancelled"
-        );
-        let ended = install_outcome(false, false).unwrap_err();
-        assert_eq!(ended.code(), "engine");
-        assert!(ended.to_string().contains("nothing was kept"), "{ended}");
     }
 
     #[test]
