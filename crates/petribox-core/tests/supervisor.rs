@@ -7,14 +7,14 @@ use petribox_core::control::{
 };
 use petribox_core::dropplan::{CopyReport, DropPlan};
 use petribox_core::engine::{
-    AgentHandle, Capabilities, CopyOutRequest, Engine, GuestFacts, Landed, RunEvent, RunReport,
-    RunRequest, ShutdownMode, Vm,
+    AgentHandle, Capabilities, CopyOutRequest, EndReason, Engine, GuestFacts, Install, Landed,
+    RunEvent, RunReport, RunRequest, ShutdownMode, Vm,
 };
 use petribox_core::landing::Landing;
 use petribox_core::os::UnixStream;
 use petribox_core::paths::DataPaths;
 use petribox_core::rundir::{RunDir, list_ids};
-use petribox_core::spec::{GuestOs, VmSpec};
+use petribox_core::spec::{GuestOs, SystemKind, VmSpec};
 use petribox_core::supervisor::{GRACEFUL_WAIT, Supervise, supervise};
 use petribox_core::{Error, Result};
 use petribox_proto::{GuestStats, ProcSample};
@@ -52,6 +52,10 @@ struct FakeEngine {
     vms_alive: Arc<AtomicUsize>,
     /// The guest never reports in: a system without the Petribox agent.
     silent: bool,
+    /// Why each machine started so far ends, in order; a power-off after.
+    ends: Arc<Mutex<Vec<EndReason>>>,
+    /// The disks installs were launched on.
+    installs: Arc<Mutex<Vec<std::path::PathBuf>>>,
 }
 
 impl FakeEngine {
@@ -87,6 +91,32 @@ impl FakeEngine {
 }
 
 impl Engine for FakeEngine {
+    fn launch_install(
+        &self,
+        _spec: &VmSpec,
+        run: &RunDir,
+        install: &Install,
+    ) -> Result<Box<dyn Vm>> {
+        assert!(install.disk.is_file(), "the install disk exists first");
+        assert!(run.path.is_dir());
+        self.installs.lock().unwrap().push(install.disk.clone());
+        let mut ends = self.ends.lock().unwrap();
+        let ending = if ends.is_empty() {
+            EndReason::PowerOff
+        } else {
+            ends.remove(0)
+        };
+        self.vms_alive.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeVm {
+            ending,
+            engine: self.clone(),
+            born: Instant::now(),
+            reported: false,
+            stopped: false,
+            cut_short: Arc::new(AtomicBool::new(false)),
+        }))
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             cpu_name: true,
@@ -114,6 +144,7 @@ impl Engine for FakeEngine {
         }
         self.vms_alive.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeVm {
+            ending: EndReason::PowerOff,
             engine: self.clone(),
             born: Instant::now(),
             reported: false,
@@ -124,6 +155,7 @@ impl Engine for FakeEngine {
 }
 
 struct FakeVm {
+    ending: EndReason,
     engine: FakeEngine,
     born: Instant,
     reported: bool,
@@ -175,6 +207,10 @@ impl Vm for FakeVm {
             stats_waiting: self.engine.stats_waiting.clone(),
             stats_most_waiting: self.engine.stats_most_waiting.clone(),
         }))
+    }
+
+    fn end_reason(&mut self) -> EndReason {
+        self.ending
     }
 
     fn try_wait_exit(&mut self) -> Result<Option<i32>> {
@@ -356,7 +392,105 @@ fn job<'a>(paths: &'a DataPaths, engine: &'a FakeEngine, spec: VmSpec) -> Superv
         started: Instant::now(),
         ready_timeout: Duration::from_millis(300),
         stop: Arc::new(AtomicBool::new(false)),
+        install: None,
+        powered_off: Arc::new(AtomicBool::new(false)),
     }
+}
+
+/// An install of the user's own system onto a new disk in the data folder.
+fn install_job<'a>(paths: &'a DataPaths, engine: &'a FakeEngine) -> Supervise<'a> {
+    let disk = paths.root.join("install.qcow2");
+    fs::write(&disk, "").unwrap();
+    Supervise {
+        install: Some(Install {
+            iso: paths.root.join("my.iso"),
+            disk,
+            vars: paths.root.join("install-vars.fd"),
+            kind: SystemKind::Windows,
+            firmware: "uefi".into(),
+        }),
+        ..job(
+            paths,
+            engine,
+            resolve("custom", &Default::default(), 16).unwrap(),
+        )
+    }
+}
+
+#[test]
+fn an_install_runs_on_the_given_disk() {
+    let paths = setup();
+    let eng = FakeEngine {
+        silent: true,
+        exit_after: Some(Duration::from_millis(300)),
+        ..Default::default()
+    };
+    let job = install_job(&paths, &eng);
+    let powered_off = job.powered_off.clone();
+    let status = supervise(job, &mut |_| {}).unwrap();
+    assert_eq!(status.os, GuestOs::Custom);
+    assert_eq!(
+        *eng.installs.lock().unwrap(),
+        [paths.root.join("install.qcow2")]
+    );
+    assert_eq!(eng.overlays.load(Ordering::SeqCst), 0, "no disk on top");
+    assert!(powered_off.load(Ordering::SeqCst));
+    assert!(run_ids(&paths).is_empty());
+}
+
+#[test]
+fn an_install_restarts_after_a_guest_reset() {
+    let paths = setup();
+    let eng = FakeEngine {
+        silent: true,
+        exit_after: Some(Duration::from_millis(200)),
+        ends: Arc::new(Mutex::new(vec![EndReason::Reset, EndReason::Reset])),
+        ..Default::default()
+    };
+    let job = install_job(&paths, &eng);
+    let powered_off = job.powered_off.clone();
+    supervise(job, &mut |_| {}).unwrap();
+    assert_eq!(
+        eng.installs.lock().unwrap().len(),
+        3,
+        "two restarts, then off"
+    );
+    assert!(powered_off.load(Ordering::SeqCst));
+    assert_eq!(eng.vms_alive.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_install_that_crashes_is_not_a_power_off() {
+    let paths = setup();
+    let eng = FakeEngine {
+        silent: true,
+        exit_after: Some(Duration::from_millis(200)),
+        ends: Arc::new(Mutex::new(vec![EndReason::Unknown])),
+        ..Default::default()
+    };
+    let job = install_job(&paths, &eng);
+    let powered_off = job.powered_off.clone();
+    supervise(job, &mut |_| {}).unwrap();
+    assert_eq!(eng.installs.lock().unwrap().len(), 1);
+    assert!(!powered_off.load(Ordering::SeqCst));
+}
+
+#[test]
+fn closing_an_install_is_not_a_power_off() {
+    let paths = setup();
+    let eng = FakeEngine {
+        silent: true,
+        ..Default::default()
+    };
+    let job = install_job(&paths, &eng);
+    let (stop, powered_off) = (job.stop.clone(), job.powered_off.clone());
+    thread::scope(|scope| {
+        let sandbox = scope.spawn(move || supervise(job, &mut |_| {}));
+        wait_for_state(&paths, State::Ready);
+        stop.store(true, Ordering::SeqCst);
+        sandbox.join().unwrap().unwrap();
+    });
+    assert!(!powered_off.load(Ordering::SeqCst));
 }
 
 /// Everything in the run folder, whatever its name.

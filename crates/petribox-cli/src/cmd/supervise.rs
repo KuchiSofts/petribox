@@ -42,6 +42,8 @@ fn supervise_from_stdin(started: Instant) -> Result<Status> {
         ready_timeout: READY_TIMEOUT,
         // This process has no terminal. It is stopped through its socket.
         stop: Arc::new(AtomicBool::new(false)),
+        install: None,
+        powered_off: Arc::new(AtomicBool::new(false)),
     };
     supervise(job, &mut |status| {
         if status.state == State::Starting {

@@ -67,6 +67,9 @@ pub struct VmFiles<'a> {
     /// The guest is Windows, whatever `spec.os` says: the user's own
     /// Windows image.
     pub windows_cpu: bool,
+    /// The firmware tries the disk before the CDs: an install, whose
+    /// installer restarts into the system it put on the disk.
+    pub disk_first: bool,
 }
 
 /// QEMU splits option values at commas. A doubled comma stands for one.
@@ -138,13 +141,24 @@ pub fn build_args(
             );
         }
     }
-    add(
-        "-drive",
-        format!(
-            "if=virtio,format=qcow2,discard=unmap,file={}",
-            escape_path(files.disk)
-        ),
-    );
+    if files.disk_first {
+        add(
+            "-drive",
+            format!(
+                "if=none,id=hd0,format=qcow2,discard=unmap,file={}",
+                escape_path(files.disk)
+            ),
+        );
+        add("-device", "virtio-blk-pci,drive=hd0,bootindex=0".into());
+    } else {
+        add(
+            "-drive",
+            format!(
+                "if=virtio,format=qcow2,discard=unmap,file={}",
+                escape_path(files.disk)
+            ),
+        );
+    }
     if let Some(seed) = files.seed {
         add(
             "-drive",
@@ -168,7 +182,15 @@ pub fn build_args(
                 escape_path(cd)
             ),
         );
-        add("-device", format!("ide-cd,drive=cd{index},bus=ide.{index}"));
+        let boot = if files.disk_first {
+            format!(",bootindex={}", index + 1)
+        } else {
+            String::new()
+        };
+        add(
+            "-device",
+            format!("ide-cd,drive=cd{index},bus=ide.{index}{boot}"),
+        );
     }
     match spec.network {
         NetworkMode::Internet => {
@@ -285,6 +307,7 @@ mod tests {
             setup_stick: None,
             no_reboot: false,
             windows_cpu: false,
+            disk_first: false,
         }
     }
 
@@ -326,6 +349,51 @@ mod tests {
         assert!(a.iter().any(|x| x == "-no-reboot"));
         let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
         assert!(!plain.iter().any(|x| x == "-no-reboot"));
+    }
+
+    #[test]
+    fn an_install_boots_the_disk_before_the_cd() {
+        let iso = Path::new("C:/isos/my.iso");
+        let cds = [iso];
+        let f = VmFiles {
+            cdroms: &cds,
+            disk_first: true,
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        let disk = escape_path(files().disk);
+        assert!(
+            has(
+                &a,
+                "-drive",
+                &format!("if=none,id=hd0,format=qcow2,discard=unmap,file={disk}")
+            ),
+            "{a:?}"
+        );
+        assert!(
+            has(&a, "-device", "virtio-blk-pci,drive=hd0,bootindex=0"),
+            "{a:?}"
+        );
+        assert!(
+            has(&a, "-device", "ide-cd,drive=cd0,bus=ide.0,bootindex=1"),
+            "{a:?}"
+        );
+        // Without it, nothing changes for the Windows 11 build.
+        let plain = build_args(
+            &q(),
+            &spec(),
+            &VmFiles {
+                cdroms: &cds,
+                ..files()
+            },
+            &tuning(),
+            "t",
+        );
+        assert!(
+            has(&plain, "-device", "ide-cd,drive=cd0,bus=ide.0"),
+            "{plain:?}"
+        );
+        assert!(!plain.iter().any(|x| x.contains("bootindex")), "{plain:?}");
     }
 
     #[test]
@@ -639,6 +707,7 @@ mod tests {
             setup_stick: Some(Path::new("a,b/stick")),
             no_reboot: false,
             windows_cpu: false,
+            disk_first: false,
         };
         let install = QemuInstall {
             dir: "q,q".into(),
@@ -746,6 +815,7 @@ mod tests {
             setup_stick: Some(&stick),
             no_reboot: true,
             windows_cpu: false,
+            disk_first: false,
         };
         let mut s = spec();
         s.headless = true;

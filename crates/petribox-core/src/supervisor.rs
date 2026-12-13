@@ -7,7 +7,9 @@
 use crate::config::check_sandbox_name;
 use crate::control::{self, Caller, Listener, Request, State, Status};
 use crate::dropplan::{self, CopyReport};
-use crate::engine::{AgentHandle, Engine, RunEvent, RunReport, RunRequest, ShutdownMode, Vm};
+use crate::engine::{
+    AgentHandle, EndReason, Engine, Install, RunEvent, RunReport, RunRequest, ShutdownMode, Vm,
+};
 use crate::images::{SandboxInfo, load_sandbox_info, save_sandbox_info};
 use crate::os;
 use crate::paths::{DataPaths, scrub};
@@ -42,7 +44,16 @@ pub struct Supervise<'a> {
     pub ready_timeout: Duration,
     /// Set this to close the sandbox, for example from a Ctrl+C handler.
     pub stop: Arc<AtomicBool>,
+    /// Install the user's own system instead of running an image.
+    pub install: Option<Install>,
+    /// Set when the machine ended because the guest powered off, which for
+    /// an install means the system is ready to be kept.
+    pub powered_off: Arc<AtomicBool>,
 }
+
+/// How often an install may restart the machine. Setups restart a few
+/// times; far more means one is going round in circles.
+const MAX_INSTALL_RESTARTS: u32 = 20;
 
 /// Runs the sandbox `job` describes and returns when it has closed and its
 /// run folder is gone. `on_change` is called each time the state changes.
@@ -52,7 +63,7 @@ pub fn supervise(job: Supervise, on_change: &mut dyn FnMut(&Status)) -> Result<S
     }
     sweep(job.paths, LOCKLESS_GRACE)?;
     let image = job.paths.golden_disk(job.spec.os);
-    if !image.is_file() {
+    if job.install.is_none() && !image.is_file() {
         return Err(Error::MissingImage(job.spec.os));
     }
     let _single = single_copy_lock(job.paths, job.spec.os)?;
@@ -240,11 +251,18 @@ fn run_sandbox(
         Some(name) => Some(open_kept(job.paths, name, job.spec.os)?),
         None => None,
     };
-    let disk = match &kept {
-        Some((dir, _lock)) => dir.join(DISK_FILE),
-        None => run.path.join(DISK_FILE),
+    let disk = match (&job.install, &kept) {
+        (Some(install), _) => install.disk.clone(),
+        (None, Some((dir, _lock))) => dir.join(DISK_FILE),
+        (None, None) => run.path.join(DISK_FILE),
     };
-    ensure_disk(job.engine, image, &disk)?;
+    if job.install.is_none() {
+        ensure_disk(job.engine, image, &disk)?;
+    }
+    let launch = || match &job.install {
+        Some(install) => job.engine.launch_install(&job.spec, run, install),
+        None => job.engine.launch(&job.spec, run, &disk),
+    };
 
     let mut log = Log::open(&run.path, job.started);
     let listener = Listener::start(&run.socket(control::SOCKET_NAME)?)?;
@@ -254,7 +272,7 @@ fn run_sandbox(
         job.spec.os,
         disk.display()
     ));
-    let mut vm = match job.engine.launch(&job.spec, run, &disk) {
+    let mut vm = match launch() {
         Ok(vm) => vm,
         Err(error) => {
             log.line(&format!("the engine did not start: {error}"));
@@ -316,6 +334,7 @@ fn run_sandbox(
         session.enter(State::Ready);
         |what| Error::NoAgent(what.into())
     };
+    let mut restarts = 0;
     let ended_by_itself = loop {
         let tick = Instant::now();
         if session.status.facts.is_none() && port_works {
@@ -338,9 +357,25 @@ fn run_sandbox(
             session.enter(State::Unresponsive);
         }
         if let Some(code) = vm.try_wait_exit()? {
+            let reason = vm.end_reason();
             session
                 .log
-                .line(&format!("the engine ended with code {code}"));
+                .line(&format!("the engine ended with code {code} ({reason:?})"));
+            if job.install.is_some()
+                && reason == EndReason::Reset
+                && restarts < MAX_INSTALL_RESTARTS
+            {
+                restarts += 1;
+                session
+                    .log
+                    .line("the guest restarted; starting the engine again");
+                vm = launch()?;
+                session.status.pid = vm.pid();
+                continue;
+            }
+            if reason == EndReason::PowerOff {
+                job.powered_off.store(true, Ordering::SeqCst);
+            }
             break true;
         }
 

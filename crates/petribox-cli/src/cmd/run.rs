@@ -245,6 +245,8 @@ fn run_attached(
         started,
         ready_timeout: READY_TIMEOUT,
         stop,
+        install: None,
+        powered_off: Arc::new(AtomicBool::new(false)),
     };
     // The window opens as soon as the sandbox has an id, so the guest is
     // seen booting. It closes itself when the sandbox ends.

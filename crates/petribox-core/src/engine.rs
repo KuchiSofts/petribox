@@ -4,11 +4,11 @@
 use crate::dropplan::{CopyReport, DropPlan};
 pub use crate::landing::Landed;
 use crate::rundir::RunDir;
-use crate::spec::VmSpec;
+use crate::spec::{SystemKind, VmSpec};
 use crate::{Error, Result};
 pub use petribox_proto::{GuestStats, ProcSample};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -55,6 +55,45 @@ pub trait Engine: Send + Sync {
 
     /// Starts a virtual machine on `disk`. Its sockets and logs go into `run`.
     fn launch(&self, spec: &VmSpec, run: &RunDir, disk: &Path) -> Result<Box<dyn Vm>>;
+
+    /// Starts a machine that installs the user's own system from an ISO
+    /// onto `install.disk`, which it writes directly.
+    fn launch_install(
+        &self,
+        _spec: &VmSpec,
+        _run: &RunDir,
+        _install: &Install,
+    ) -> Result<Box<dyn Vm>> {
+        Err(Error::Unsupported(
+            "installing from an ISO on this engine".into(),
+        ))
+    }
+}
+
+/// An install of the user's own system from their ISO.
+#[derive(Clone, Debug)]
+pub struct Install {
+    /// The installer, opened read-only.
+    pub iso: PathBuf,
+    /// The new, empty disk the system is installed on.
+    pub disk: PathBuf,
+    /// The UEFI settings the install keeps, across restarts and into the
+    /// image. Made on the first start.
+    pub vars: PathBuf,
+    pub kind: SystemKind,
+    /// `uefi` or `bios`, as in an image's manifest.
+    pub firmware: String,
+}
+
+/// Why a machine ended by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// The guest restarted, and the engine ended in place of resetting.
+    Reset,
+    /// The guest powered off.
+    PowerOff,
+    /// A crash, or no word from the engine.
+    Unknown,
 }
 
 /// A running virtual machine. Dropping it ends the machine.
@@ -86,6 +125,11 @@ pub trait Vm: Send {
 
     /// The engine's exit code if it has ended.
     fn try_wait_exit(&mut self) -> Result<Option<i32>>;
+
+    /// Why the engine ended, once `try_wait_exit` has said it did.
+    fn end_reason(&mut self) -> EndReason {
+        EndReason::Unknown
+    }
 
     /// Saves what the guest's screen shows as a PNG file.
     fn screenshot(&mut self, dest: &Path) -> Result<()>;
