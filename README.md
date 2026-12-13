@@ -4,14 +4,14 @@
 
 # Petribox
 
-Sealed, throwaway test machines for your software.
+Sealed, throwaway virtual machines for testing software on Windows 11.
 
 [![CI](https://github.com/KuchiSofts/petribox/actions/workflows/ci.yml/badge.svg)](https://github.com/KuchiSofts/petribox/actions/workflows/ci.yml)
 [![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-14b8a6)](#license)
 [![Host: Windows 11](https://img.shields.io/badge/host-Windows%2011-0891b2)](#what-you-need)
 [![Made with Rust](https://img.shields.io/badge/made%20with-Rust-0e7490)](https://www.rust-lang.org)
 
-[Quick start](#quick-start) · [Wiki](https://github.com/KuchiSofts/petribox/wiki) · [Roadmap](#roadmap) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Quick start](#quick-start) · [The Petribox app](#the-petribox-app) · [Commands](#commands) · [Security](#what-a-sandbox-can-reach) · [Wiki](https://github.com/KuchiSofts/petribox/wiki) · [Roadmap](#roadmap) · [Changelog](CHANGELOG.md)
 
 <img src="docs/media/quick-start.gif" width="860" alt="A terminal runs petri run ubuntu --detach; the sandbox is ready in about 15 seconds, then petri list and petri stop">
 
@@ -19,26 +19,26 @@ Sealed, throwaway test machines for your software.
 
 </div>
 
-Petribox starts a clean virtual machine of the system you pick, from its own window or with one command. Install your app in it, try it, watch how it behaves, then close it. The machine's disk goes away with it, and nothing on your PC was shared with it in the first place.
+Petribox starts a clean virtual machine of the system you pick, from its own window or with one command. Install your app in it, run programs, watch CPU and memory, copy test output back out, then close it. The temporary disk goes away with the sandbox, and no folder of your PC is shared with the guest.
 
-It is made for developers who need to know how their software behaves on a fresh system: does it install, does it start, does it leak memory, does it pin a CPU core. Every command can answer in JSON, so scripts, CI jobs and AI coding agents such as Claude Code can drive it too.
+It is made for developers who need to know how their software behaves on a fresh system: does it install, does it start, does it leak memory, does it pin a CPU core. Every command can answer in JSON, so scripts, CI jobs and AI coding agents can drive it too.
 
 > [!NOTE]
-> Petribox is young. Ubuntu 26.04 and Windows 11 (evaluation, for testing) work today on Windows 11 hosts. Windows XP, Android, macOS and your own installer images are on the [roadmap](#roadmap).
+> Ubuntu 26.04 and Windows 11 (90-day evaluation, for testing) work today on Windows 11 hosts. Windows XP, Android, macOS and your own installer images are on the [roadmap](#roadmap).
 
 ## Highlights
 
 | | |
 |---|---|
-| Clean every time | Each sandbox writes to its own temporary disk on top of a read-only image. Closing it deletes that disk. Set `persist = true` in a config file (see "Config files" below) only when you want a machine that remembers. |
-| Fast | Measured on a desktop PC, a sandbox shows a ready Ubuntu desktop in about 15 seconds (median 16.1 s over 10 windowed starts). The kernel boots directly, without firmware menus or a boot loader. |
-| Light | The Ubuntu image is built and trimmed on your PC: about 2.1 GB on disk, and the desktop uses about 690 MB of memory when idle. |
-| A window of its own | Open Petribox, pick a system, and the sandbox runs in the Petribox window. Drop files and folders on it to copy them onto the guest's Desktop. Close the window and the sandbox is gone. |
-| Safe network by default | The guest reaches the internet, never your PC or your local network. |
-| Scriptable | `--json` on every command, stable error codes, `petri run --detach` returns once the desktop is on screen, and `petri screenshot` saves the screen as PNG. |
-| Hardware you choose | Pick the CPU count, memory, screen size and even the CPU name that programs in the guest see. |
-| Private | No telemetry, no accounts. Paths that `petri` prints show your home folder as `~`. |
-| Light on your PC | Over a 30-minute test, the Petribox window used 0.18% of one CPU core while the guest was idle, at most 127 MB of memory, and its memory did not grow. |
+| Clean every time | Each sandbox writes to a temporary copy-on-write disk on top of a read-only image. Closing it deletes that disk. Set `persist = true` in a config file (or turn on "Keep my files" in the app) only when you want a sandbox that remembers. |
+| Fast startup | Measured on a desktop PC, Ubuntu reaches a ready desktop in about 15 seconds (median 16.1 s over 10 windowed starts) using direct kernel boot, and Windows 11 reaches a ready desktop in about 30 seconds. |
+| Trimmed images | Built locally on your PC: Ubuntu is about 2.1 GB on disk and uses about 690 MB of RAM when idle; Windows 11 is about 10 to 11 GB on disk and uses about 2.7 GB of RAM when idle. |
+| Desktop app and CLI | Open `Petribox.exe` for a native Rust window, or automate everything with `petri.exe` and `--json`. |
+| Safe network by default | `internet` mode lets the guest reach public internet addresses only, blocking your PC, `localhost`, and your local network. |
+| Guest control and file transfer | Copy files in by drag-and-drop or `petri copy`, run commands with `petri exec`, track a process with `petri watch`, and pull artifacts out safely with `petri copy-out`. |
+| Custom hardware | Pick CPU count, memory, screen resolution, and even the CPU name that guest software sees. |
+| Private by design | No telemetry and no accounts. Paths printed by `petri` replace your home folder with `~`. |
+| Light when idle | Over a 30-minute test, the Petribox window used 0.18% of one CPU core while the guest was idle, stayed at or below 127 MB of memory, and did not leak memory. |
 
 <div align="center">
 <img src="docs/media/desktop.gif" width="760" alt="The Petribox window boots straight into a clean Ubuntu desktop">
@@ -46,26 +46,39 @@ It is made for developers who need to know how their software behaves on a fresh
 
 ## What you need
 
-- Windows 11, 64-bit, with hardware virtualization turned on in the firmware settings. `petri setup` checks that QEMU can use the Windows hypervisor and offers to turn on the Windows feature "Windows Hypervisor Platform" if it is off.
-- About 6 GB of free disk space: 1.2 GB for the QEMU engine and 3.6 GB for the Ubuntu image and its download.
-- 8 GB of RAM or more. A sandbox takes 4 GB by default.
-- An internet connection for the first setup and for building an image. Starting a sandbox needs none.
+- Windows 11 (64-bit) with hardware virtualization turned on in firmware. `petri setup` and the Petribox app check the Windows Hypervisor Platform and offer to turn it on if it is off.
+- Free disk space: about 1.2 GB for QEMU, about 3.6 GB for the Ubuntu image and its cached download, and about 20 GB if you also build Windows 11 (9 GB download plus a 10 to 11 GB image).
+- 8 GB of RAM or more (sandboxes use 4 GB by default).
+- An internet connection for first-time setup and building images. Starting a sandbox needs none.
 
-Linux and macOS hosts are planned. The code builds on them, but it is not tested there yet.
+Linux and macOS hosts are planned. The workspace compiles on them, but host support is not tested there yet.
 
 ## Quick start
 
-Download the zip from the [latest release](https://github.com/KuchiSofts/petribox/releases/latest) and unpack it anywhere. It holds `Petribox.exe` (the app), `petri.exe` (the command line) and `petribox-agent` (the small helper that runs inside the guest). Keep the three files together.
+Download the zip from the [latest release](https://github.com/KuchiSofts/petribox/releases/latest) and unpack it anywhere. It holds four files: `Petribox.exe` (the desktop app), `petri.exe` (the command line), `petribox-agent` (the static Linux guest agent), and `petribox-agent.exe` (the static Windows guest agent). Keep the four files together.
 
 With the app:
 
 1. Open `Petribox.exe`. It checks this PC. If QEMU is missing, click "Download and install QEMU"; nothing is downloaded before you click.
-2. Click "Download and set up" on the Ubuntu card. Petribox downloads the official Ubuntu 26.04 cloud image, checks it against Ubuntu's published SHA-256 sums, and turns it into a small desktop system. It takes 5 to 15 minutes, once.
-3. Click "Start Ubuntu 26.04". The sandbox opens in the Petribox window. Drop files on it to copy them in. Close the window and the sandbox and everything in it are gone.
+2. Click "Download and set up" on the Ubuntu card. Petribox downloads the official Ubuntu 26.04 cloud image, checks it against Ubuntu's published SHA-256 sums, and builds a small desktop image (5 to 15 minutes, once).
+3. Click "Start Ubuntu 26.04". The sandbox opens in its own window. Drop files or folders onto the screen to copy them onto the guest's Desktop. Close the window to throw the sandbox away.
 
-From the command line, the same steps are `petri setup`, `petri image build ubuntu` and `petri run ubuntu`.
+From a terminal:
 
-To build from source, install Rust (the version is pinned in `rust-toolchain.toml`), then:
+```powershell
+.\petri.exe setup
+.\petri.exe image build ubuntu
+.\petri.exe run ubuntu
+```
+
+To build a Windows 11 evaluation image for testing (see [docs/windows11.md](docs/windows11.md) for license terms and details):
+
+```powershell
+.\petri.exe image build windows11
+.\petri.exe run windows11
+```
+
+To build from source, install Rust (the version is pinned in `rust-toolchain.toml`), then run:
 
 ```powershell
 git clone https://github.com/KuchiSofts/petribox
@@ -74,26 +87,35 @@ cargo build --release
 cargo xtask agent
 ```
 
-The programs land in `target\release`, and the agent in `target\x86_64-unknown-linux-musl\release`.
+The host binaries land in `target\release`, the Linux guest agent in `target\x86_64-unknown-linux-musl\release\petribox-agent`, and the Windows guest agent in `target\x86_64-pc-windows-msvc\release\petribox-agent.exe`.
 
-Inside the sandbox you are logged in as `tester` (password `tester`), and `sudo` works without a password.
+Inside Ubuntu you are logged in as `tester` (password `tester`), with passwordless `sudo`. Inside Windows 11 you are logged in as `tester` (no password, administrator).
 
 <div align="center">
 <img src="docs/media/fake-cpu.gif" width="860" alt="petri run ubuntu with a custom CPU name; the guest reports the new name back">
 </div>
 
+## The Petribox app
+
+`Petribox.exe` is built in Rust with `eframe` and `egui`, and talks to the sandbox display over a local VNC socket and to the supervisor over a local control socket.
+
+- Pick a system from the home view, inspect disk and idle-memory size, view full build logs, or rebuild and remove images.
+- Configure CPUs, memory, screen resolution, CPU name presets, network mode, and throwaway vs. saved storage per system. Settings save automatically and follow your Windows Light or Dark theme.
+- Manage running and saved sandboxes from the home view: open a window onto any running sandbox, stop one or all sandboxes, start saved sandboxes, or reset their disks.
+- Inside a running sandbox window, use the top bar to copy files or folders in (or drag and drop onto the screen), take PNG screenshots, send special keys (such as `Ctrl+Alt+Del` or `Super`), toggle fit-to-window vs. 1:1 pixels, switch fullscreen, and read live guest CPU, RAM, and disk-free stats.
+
 ## Supported systems
 
-Petribox never ships or hosts operating system images. Each system is downloaded from its official source on your own PC, checked, and trimmed there.
+Petribox never ships or hosts operating system images. Each system is downloaded from its official source on your PC, verified by SHA-256, and prepared locally.
 
 | System | Status | Where it comes from |
 |---|---|---|
-| Ubuntu 26.04 desktop | Works | The official cloud image from cloud-images.ubuntu.com, checked against Ubuntu's SHA256SUMS |
-| Windows 11 | Works (test use) | Microsoft's official evaluation ISO, 90-day evaluation license, built on your PC with `petri image build windows11`; see [docs/windows11.md](docs/windows11.md). Your own ISO is planned |
-| Windows XP | Planned | Your own installation media and license (there is no legal download) |
-| Android | Planned | Official open-source builds |
-| macOS | Planned, Mac hosts only | Apple's license allows macOS virtual machines only on Apple hardware |
-| Your own image | Planned | Any installer ISO you provide, kept exactly as you set it up |
+| Ubuntu 26.04 desktop | Works | Official cloud image from `cloud-images.ubuntu.com`, checked against Ubuntu's `SHA256SUMS` |
+| Windows 11 | Works (test use) | Microsoft's official 90-day Enterprise Evaluation ISO, checked against Microsoft's published SHA-256, built locally with `petri image build windows11`; see [docs/windows11.md](docs/windows11.md). Your own ISO is planned |
+| Windows XP | Planned ([#5](https://github.com/KuchiSofts/petribox/issues/5)) | Your own installation media and license (there is no legal download) |
+| Android | Planned ([#7](https://github.com/KuchiSofts/petribox/issues/7)) | Official open-source builds |
+| macOS | Planned | Mac hosts only; Apple's license allows macOS virtual machines only on Apple hardware |
+| Your own image | Planned ([#6](https://github.com/KuchiSofts/petribox/issues/6)) | Any installer ISO you provide, kept as you set it up |
 
 ## How it works
 
@@ -103,13 +125,29 @@ flowchart LR
     sup -- "QMP" --> qemu["QEMU + Windows Hypervisor Platform"]
     qemu --> agent
     app["Petribox window"] -- "screen, keys, mouse<br/>(VNC on a local socket)" --> qemu
-    agent["agent in the guest"] -- "ready report, CPU and memory,<br/>copied files (virtio serial)" --> sup
+    agent["agent in the guest"] -- "ready report, stats, exec,<br/>copy in and out (virtio serial)" --> sup
     sup -- "internet only" --> net(("internet"))
     img[("read-only image")] --> overlay[("temporary disk<br/>deleted on close")]
     overlay --> qemu
 ```
 
-`petri run` starts a small supervisor process that owns the sandbox. The supervisor launches QEMU in a Windows job object, so QEMU cannot outlive it, and talks to it over local sockets in a run folder that only your account can open. A small agent inside the guest tells the supervisor when its desktop is on screen, reports CPU and memory use, and writes the files you copy in. The supervisor also runs the guest's network, which lets it reach only public internet addresses. When the sandbox closes, the supervisor deletes the run folder and the temporary disk. If anything crashes, the next `petri list` or `petri stop` cleans up what was left.
+`petri run` starts a supervisor process that owns the sandbox. The supervisor launches QEMU inside a Windows job object so QEMU cannot outlive it, and talks to QEMU over local sockets in a run folder only your Windows account can open. A small guest agent reports when the desktop is ready, serves CPU and memory readings, executes requested programs, and handles file copies over a virtio serial port. The supervisor runs the guest network so default traffic reaches public internet addresses only. When the sandbox closes, the supervisor deletes the run folder and temporary disk. If anything crashes, the next `petri list` or `petri stop` cleans up leftovers.
+
+<details>
+<summary>Workspace crates</summary>
+
+| Crate | Purpose |
+|---|---|
+| `crates/petribox-core` | Config resolution, data paths, run folders, supervisor, control protocol, copy-in planning, and safe copy-out landing |
+| `crates/petribox-engine-qemu` | QEMU arguments, QMP client, host checks, pinned QEMU installer, Ubuntu and Windows 11 image builders |
+| `crates/petribox-net` | User-space TCP/UDP/DNS/DHCP network stack enforcing `internet`-only filtering |
+| `crates/petribox-proto` | Framed wire protocol shared between the host supervisor and guest agent |
+| `crates/petribox-agent` | Static Linux and Windows guest agent for readiness, stats, `exec`, `watch`, copy-in, and copy-out |
+| `crates/petribox-cli` | The `petri` command-line tool (`setup`, `image`, `run`, `list`, `stop`, `screenshot`, `copy`, `exec`, `watch`, `copy-out`, `reset`) |
+| `crates/petribox-gui` | The `Petribox.exe` desktop app (`eframe`/`egui`) and local VNC client |
+| `xtask` | Helper tasks for building guest agents (`cargo xtask agent`), privacy checks, and startup benchmarks |
+
+</details>
 
 ## What a sandbox can reach
 
@@ -117,41 +155,58 @@ A sandbox is a full virtual machine under the Windows hypervisor, with its own k
 
 It cannot reach:
 
-- Your files. No host folder is shared with it. Files you drop on the window are copied in, one way; the guest cannot ask for a file.
-- Your clipboard, microphone, camera, printers and USB devices.
-- Your PC and your local network, with the default network.
-- The base image. It is read-only, and each sandbox writes to its own temporary disk.
-- The controls of the virtual machine. They sit on local sockets in a folder only your account can open, never on a network port.
+- Your files. No folder of your PC is shared with the guest. Files you drop on the window or pass to `petri copy` are copied in one way; the guest cannot ask for a host file.
+- Your clipboard, microphone, camera, printers, and USB devices.
+- Your PC and your local network under the default `internet` network mode.
+- The base image. It stays read-only while each sandbox writes to a temporary overlay disk.
+- The virtual machine controls. They live on local sockets inside a folder restricted to your Windows account, never on a network port.
+
+When you explicitly pull files back with `petri copy-out`, Petribox writes into a brand-new host folder only (never overwriting existing files), enforces a size cap (`1G` by default), ignores symlinks and junctions inside the guest, checks SHA-256 on every file, stamps Windows' Mark-of-the-Web on every landed file, and appends `.txt` to files Windows Explorer would open or execute on its own (`.lnk`, `.url`, `.scf`, `.library-ms`, `.searchconnector-ms`, `desktop.ini`). If a transfer fails or is cancelled, the staging folder is deleted and nothing is kept.
 
 There are three network modes:
 
 | Mode | The guest reaches |
 |---|---|
-| `internet` (the default) | Public internet addresses only. Petribox's own network code refuses your PC, `localhost`, your local network and every private or special address range, also when a DNS name points at one. |
+| `internet` (default) | Public internet addresses only. Petribox's network stack refuses your PC, `localhost`, your local network, and private or special address ranges, even when a DNS name resolves to one. |
 | `none` | Nothing. The guest has no network card. |
-| `host` | The internet, your PC including services bound to `localhost`, and your local network. Use it only when you need the guest to talk to something on your PC. The app shows it in amber. |
+| `host` | The internet, your PC (including services bound to `localhost`), and your local network. Use it only for trusted software that needs to talk to your PC. The app highlights it in amber. |
 
-A virtual machine is a strong wall, and it is not a proof: a bug in QEMU or in the hypervisor could let a program out. Keep Windows and the QEMU engine up to date. See [SECURITY.md](SECURITY.md) for how to report a problem.
+A virtual machine is a strong boundary, not a mathematical proof: a bug in QEMU or in the hypervisor could let guest code escape. Keep Windows and the QEMU engine up to date. See [SECURITY.md](SECURITY.md) for how to report a security issue.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `petri setup` | Checks the PC and installs QEMU. `--yes` skips the question. |
-| `petri image build ubuntu` | Builds the Ubuntu image. |
-| `petri image list` | Shows the built images, their size and their memory use when idle. |
-| `petri image remove ubuntu` | Deletes an image. |
-| `petri run ubuntu` | Starts a sandbox. |
-| `petri list` | Shows the running sandboxes. |
-| `petri stop <id>` | Closes one sandbox. `petri stop --all` closes all of them. |
-| `petri screenshot <id> shot.png` | Saves a picture of a sandbox's screen. |
+| `petri image build ubuntu` | Builds the Ubuntu 26.04 image. Add `--quiet` to suppress progress lines. |
+| `petri image build windows11` | Builds the Windows 11 evaluation image after showing the license terms. `--accept-license` accepts for scripts. |
+| `petri image list` | Lists built images, their disk size, and idle memory use. |
+| `petri image remove <os>` | Deletes a built image (`ubuntu` or `windows11`). |
+| `petri run <os or file.toml>` | Starts a sandbox (`ubuntu`, `windows11`, or a TOML config file). |
+| `petri list` | Lists running sandboxes. |
+| `petri stop <id>` | Stops one sandbox. `petri stop --all` stops all of them. |
+| `petri screenshot <id> shot.png` | Saves the guest screen as a PNG file. |
 | `petri copy <id> <files or folders>` | Copies files and folders onto the guest's Desktop. Links inside folders are skipped and listed. |
-| `petri exec <id> -- <program> [args]` | Runs a program in the guest as the desktop user, prints its output and exits with its exit code. `--cwd Desktop` picks the folder, `--timeout` (600 s) and `--max-output` (16M) end it early, `--json` prints JSON lines with its process id. Terminal control codes in its output are removed. Exit codes 124 (time limit), 125 (`petri` failed), 128+n (signal n) and 130 (Ctrl+C) are its own. |
-| `petri copy-out <id> <guest path> <new folder>` | Copies a file or folder from the guest user's home (such as `Desktop/report`) into a folder on this PC that does not exist yet. Links are not followed. Each file gets the Windows "downloaded from the internet" mark. `--max` (1G) limits the size. |
+| `petri exec <id> -- <program> [args]` | Runs a program in the guest, prints sanitized output, and exits with its exit code. Supports `--cwd`, `--timeout` (600 s), `--max-output` (16M), and `--json`. Exit codes 124 (time limit), 125 (`petri` failed), 128+n (signal n), and 130 (Ctrl+C) come from `petri`. |
 | `petri watch <id> <pid>` | Records a guest process's CPU and memory every second (`--every`) until it ends or for `--for` seconds. |
-| `petri reset <name>` | Deletes the disk of a sandbox that keeps its data. |
+| `petri copy-out <id> <guest path> <new folder>` | Copies a file or folder from the guest user's home (such as `Desktop/report`) into a new folder on this PC, with Mark-of-the-Web and `--max` (1G). |
+| `petri reset <name>` | Deletes the saved disk of a persistent sandbox. |
 
-Every command takes `--json` and then prints one JSON value. On failure it prints `{"error":{"code":"...","message":"..."}}` and exits with 1.
+Every command accepts `--json` and prints JSON output. On failure it prints `{"error":{"code":"...","message":"..."}}` and exits with 1.
+
+<details>
+<summary>Automation example (PowerShell + JSON)</summary>
+
+```powershell
+$sb = .\petri.exe run ubuntu --detach --headless --cpus 2 --memory 2G --json | ConvertFrom-Json
+.\petri.exe copy $sb.id .\dist\my-app.deb --json | Out-Null
+.\petri.exe exec $sb.id -- sh -c "uname -a > ~/Desktop/report.txt"
+.\petri.exe copy-out $sb.id Desktop/report.txt .\out-report --json | Out-Null
+.\petri.exe screenshot $sb.id .\screen.png --json | Out-Null
+.\petri.exe stop $sb.id --json | Out-Null
+```
+
+</details>
 
 <details>
 <summary>Options of <code>petri run</code></summary>
@@ -163,18 +218,18 @@ Every command takes `--json` and then prints one JSON value. On failure it print
 | `--display 1280x720` | Screen size, from 640x480 to 7680x4320 | 1920x1080 |
 | `--cpu-name "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"` | The CPU name programs in the guest see, up to 47 characters | the host's CPU name |
 | `--net internet` | `internet`, `none` or `host` (see "What a sandbox can reach") | `internet` |
-| `--no-net` | The same as `--net none` | |
+| `--no-net` | Same as `--net none` | |
 | `--headless` | No window | the Petribox window, when `Petribox.exe` is next to `petri.exe` |
 | `--detach` | Return once the desktop is up and leave the sandbox running | wait until it closes |
 
-`petri run ubuntu --detach --json` returns once the guest's desktop is on screen. The JSON holds the sandbox id, the CPU count, memory and CPU name the guest itself reported, and `start_ms`, the time from start to desktop.
+`petri run ubuntu --detach --json` returns once the guest's desktop is on screen. The JSON holds the sandbox id, the CPU count, memory and CPU name the guest reported, and `start_ms`, the time from start to desktop.
 
 </details>
 
 <details>
 <summary>Config files</summary>
 
-`petri run` also takes the path of a TOML file in place of the system name:
+`petri run` also accepts the path of a TOML file in place of the system name:
 
 ```toml
 os = "ubuntu"
@@ -191,43 +246,44 @@ cpu_name = "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"
 mode = "internet"     # or "none" or "host"; the old "nat" means "internet"
 ```
 
-Flags on the command line win over the file. With `persist = true` the sandbox's disk is kept under its name until you run `petri reset <name>`.
+Command-line flags override the file. With `persist = true`, the sandbox's disk is kept under its name until you run `petri reset <name>`.
 
 </details>
 
 <details>
 <summary>Privacy and where files go</summary>
 
-`petri` connects to the internet only in `petri setup` (to download QEMU) and `petri image build` (to download the Ubuntu image and its checksums). The app does the same, and once a day at most it asks GitHub for the newest Petribox version, sending only `Petribox/<version>` as its name. It downloads and installs nothing; a newer version shows a link to its release page. Turn the check off with `check_updates = false` in `settings.toml`. The Ubuntu image has no crash reporting, no usage statistics and no update checks, and it holds no account or data of yours. With networking on, the guest still makes the normal background connections of a Linux system, such as setting its clock; `--no-net` stops those too.
+`petri` connects to the internet only in `petri setup` (to download QEMU) and `petri image build` (to download the OS image, drivers, and checksums). The app does the same, and at most once a day it checks GitHub for the newest Petribox version, sending only `Petribox/<version>` as its user agent. It downloads and installs nothing; a newer version shows a link to its release page. Turn the check off in Settings or with `check_updates = false` in `settings.toml`. The Ubuntu image has no crash reporting, usage statistics, or update checks, and holds no account or personal data. With networking on, a guest still makes normal OS background connections such as clock sync; `--no-net` stops those too.
 
-Everything lives in one folder: `%LOCALAPPDATA%\petribox`. It holds the engine, the images, the disks of sandboxes that keep their data, the app's `settings.toml`, a `run` folder for the sandboxes that are running, and a `logs` folder. When a start takes more than 30 seconds or fails, its logs are copied to `logs\<id>` so the delay can be explained later; the last five are kept, and they never leave your PC. Set `PETRIBOX_HOME` to use another folder. When `petri` creates the folder, only your Windows account can open it, so other accounts on the PC cannot read your sandboxes or swap the engine or images. QEMU on Windows cannot open files whose path has letters outside the PC's language settings, so `petri` refuses such a folder and asks for one with plain letters. Delete the folder to remove everything.
+Everything lives in one folder: `%LOCALAPPDATA%\petribox`. It holds the engine, images, persistent sandbox disks, `settings.toml`, a `run` folder for active sandboxes, and a `logs` folder. When a start takes more than 30 seconds or fails, its logs are copied to `logs\<id>` (the last five are kept, locally only). Set `PETRIBOX_HOME` to use another folder. When `petri` creates the folder, only your Windows account can open it. QEMU on Windows cannot open paths with characters outside the PC's system code page, so `petri` refuses such folders and asks for plain ASCII paths. Delete the folder to remove everything.
 
 </details>
 
 ## Roadmap
 
-- [x] Ubuntu desktop sandboxes from the command line, on Windows 11
-- [x] The Petribox window: pick the system (the last choice is remembered), drag files and folders in, close to throw it away
-- [x] Guest agent with copy-in and CPU and memory readings, and a default network that blocks the host and the local network
-- [x] Run commands in the guest and record a process's memory and CPU over time
-- [x] Copy files out of the guest
-- [ ] Windows 11 (official evaluation ISO or your own) and Windows XP (your own media)
-- [ ] Android
-- [ ] Your own installer images: install any system once, set it up your way, make it the default
+- [x] Ubuntu 26.04 desktop sandboxes from the command line on Windows 11 ([#1](https://github.com/KuchiSofts/petribox/pull/1))
+- [x] The Petribox window: pick a system, drag files and folders in, close to throw it away ([#28](https://github.com/KuchiSofts/petribox/pull/28))
+- [x] Guest agent with copy-in, CPU and memory readings, and a default network that blocks the host and LAN ([#28](https://github.com/KuchiSofts/petribox/pull/28))
+- [x] Run commands in the guest (`petri exec`) and record a process's CPU and memory over time (`petri watch`) ([#3](https://github.com/KuchiSofts/petribox/issues/3))
+- [x] Safe copy-out of files and folders from the guest (`petri copy-out`) ([#35](https://github.com/KuchiSofts/petribox/pull/35))
+- [x] Windows 11 guests from Microsoft's evaluation ISO, for testing ([#40](https://github.com/KuchiSofts/petribox/pull/40))
+- [ ] Windows 11 with your own ISO ([#4](https://github.com/KuchiSofts/petribox/issues/4)) and Windows XP with your own media ([#5](https://github.com/KuchiSofts/petribox/issues/5))
+- [ ] Android ([#7](https://github.com/KuchiSofts/petribox/issues/7))
+- [ ] Your own installer images: install any system once, set it up your way, make it the default ([#6](https://github.com/KuchiSofts/petribox/issues/6))
 - [x] A notice when a newer release is out
 - [ ] Signed updates delivered from this repository's releases
 - [ ] macOS hosts, with macOS guests on Apple hardware
 
 ## Documentation
 
-The [wiki](https://github.com/KuchiSofts/petribox/wiki) has the full guide: installation, every command with examples, automation with JSON, the security model, troubleshooting and the FAQ. Design notes and measurements live in [`docs/`](docs).
+The [wiki](https://github.com/KuchiSofts/petribox/wiki) has the full guide: installation, the Petribox app, every command with examples, JSON automation, the security model, troubleshooting, and the FAQ. Design notes, Windows 11 details ([docs/windows11.md](docs/windows11.md)), and measurements live in [`docs/`](docs).
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](SECURITY.md), never in a public issue.
+Bug reports, ideas, and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](SECURITY.md), never in a public issue.
 
 ## License
 
 Petribox is licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. Unless you state otherwise, any contribution you submit for inclusion is dual licensed as above, without any additional terms or conditions.
 
-QEMU, Ubuntu and the other systems Petribox can download are separate projects under their own licenses. Petribox does not include them.
+QEMU, Ubuntu, Windows, and the other systems Petribox can download are separate projects under their own licenses. Petribox does not include them.
