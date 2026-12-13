@@ -280,17 +280,15 @@ pub fn agent_binary_near(exe: &Path, agent: &AgentBuild) -> Result<PathBuf> {
     let beside = exe.with_file_name(agent.name);
     // A development build and its tests sit somewhere under cargo's `target`
     // folder, where `cargo xtask agent` puts the agent. Only that folder is
-    // searched, never any other parent. It comes first: cargo also puts a
-    // host build of the agent beside the program there, and that build is
-    // not the one for a guest.
+    // searched, never any other parent. The file beside the program is not
+    // used there: cargo puts a host build of the agent beside it, and that
+    // build cannot start in a guest.
     let dev = exe
         .ancestors()
         .find(|dir| dir.file_name().is_some_and(|name| name == "target"))
         .map(|target| target.join(agent.target).join("release").join(agent.name));
-    [dev, Some(beside)]
-        .into_iter()
-        .flatten()
-        .find(|path| path.is_file())
+    Some(dev.unwrap_or(beside))
+        .filter(|path| path.is_file())
         .ok_or_else(|| {
             let program = exe.file_name().unwrap_or_default().to_string_lossy();
             Error::Engine(format!(
@@ -318,6 +316,20 @@ mod tests {
             agent_binary_near(&exe, &WINDOWS_AGENT).unwrap(),
             dev.join(WINDOWS_AGENT.name)
         );
+    }
+
+    #[test]
+    fn a_development_build_never_takes_the_host_agent_beside_it() {
+        // Without `cargo xtask agent`, only cargo's host build is there. It
+        // needs the debug runtime DLLs, so a guest could not start it.
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("target").join("debug").join("petri.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(exe.with_file_name(WINDOWS_AGENT.name), b"host").unwrap();
+        let error = agent_binary_near(&exe, &WINDOWS_AGENT)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cargo xtask agent"), "{error}");
     }
 
     #[test]

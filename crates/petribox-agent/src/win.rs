@@ -236,7 +236,7 @@ impl Port {
         &self,
         start: impl FnOnce(HANDLE, *mut windows_sys::Win32::System::IO::OVERLAPPED) -> i32,
     ) -> std::io::Result<usize> {
-        use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GetLastError};
+        use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
         use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
         use windows_sys::Win32::System::Threading::CreateEventW;
         let handle = self.0.as_raw_handle() as HANDLE;
@@ -263,7 +263,23 @@ impl Port {
         };
         // SAFETY: the event belongs to this call, which is over.
         unsafe { CloseHandle(event) };
-        match result {
+        result
+    }
+}
+
+impl std::io::Read for Port {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `buf` is valid for `len` bytes until the call has
+        // finished, which `wait_for` waits for.
+        match self
+            .wait_for(|h, o| unsafe { ReadFile(h, buf.as_mut_ptr(), len, std::ptr::null_mut(), o) })
+        {
             // The other end went away: the end of the stream.
             Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
             other => other,
@@ -271,19 +287,12 @@ impl Port {
     }
 }
 
-impl std::io::Read for Port {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use windows_sys::Win32::Storage::FileSystem::ReadFile;
-        let len = buf.len().min(u32::MAX as usize) as u32;
-        // SAFETY: `buf` is valid for `len` bytes until the call has
-        // finished, which `wait_for` waits for.
-        self.wait_for(|h, o| unsafe { ReadFile(h, buf.as_mut_ptr(), len, std::ptr::null_mut(), o) })
-    }
-}
-
 impl std::io::Write for Port {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let len = buf.len().min(u32::MAX as usize) as u32;
         // SAFETY: as for `read`.
         self.wait_for(|h, o| unsafe { WriteFile(h, buf.as_ptr(), len, std::ptr::null_mut(), o) })
@@ -389,6 +398,22 @@ mod tests {
         assert_eq!(&got, b"hello");
         host.write_all(b"world").unwrap();
         assert_eq!(&waiting.join().unwrap(), b"world");
+    }
+
+    #[test]
+    fn a_closed_host_ends_reads_and_fails_writes() {
+        use std::io::{Read, Write};
+        let name = format!(r"\\.\pipe\petribox-port-closed-{}", std::process::id());
+        let host = pipe_server(&name);
+        let mut port = Port::open(&name).unwrap();
+        assert_eq!(port.read(&mut []).unwrap(), 0);
+        assert_eq!(port.write(&[]).unwrap(), 0);
+        drop(host);
+        assert_eq!(port.read(&mut [0u8; 4]).unwrap(), 0, "end of the stream");
+        assert!(
+            port.write(b"lost").is_err(),
+            "a write with no reader is an error, never 0 bytes written"
+        );
     }
 
     #[test]

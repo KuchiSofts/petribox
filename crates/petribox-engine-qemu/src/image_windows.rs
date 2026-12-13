@@ -112,6 +112,7 @@ fn first_logon_report(console: &str) -> Report {
             return Report::Ok;
         }
         if let Some(reason) = line.strip_prefix(BUILD_FAIL) {
+            let reason = petribox_core::text::for_terminal(reason);
             return Report::Failed(reason.trim().to_string());
         }
     }
@@ -192,9 +193,14 @@ struct Phase {
 const MAX_STARTS: usize = 8;
 
 /// Starts the machine with `start_once` until setup is done. Its argument
-/// says whether this is the first start.
-fn install_until_done(start_once: &mut dyn FnMut(bool) -> Result<Finished>) -> Result<()> {
+/// says whether this is the first start. A cancel stops it before the next
+/// start.
+fn install_until_done(
+    cancel: &AtomicBool,
+    start_once: &mut dyn FnMut(bool) -> Result<Finished>,
+) -> Result<()> {
     for start in 0..MAX_STARTS {
+        check_cancel(cancel)?;
         if start_once(start == 0)? == Finished::Done {
             return Ok(());
         }
@@ -405,7 +411,7 @@ pub fn build_windows11(
         ..BootExtras::default()
     };
     let began = Instant::now();
-    install_until_done(&mut |first| {
+    install_until_done(cancel, &mut |first| {
         let phase = Phase {
             began,
             limit: INSTALL_LIMIT,
@@ -510,6 +516,14 @@ mod tests {
     }
 
     #[test]
+    fn the_elevated_task_runs_a_script_only_administrators_can_change() {
+        // ProgramData lets every user add files; Program Files does not.
+        assert!(FIRST_LOGON.contains(r#"Copy-Item "$Stick\start.ps1" "$install\start.ps1""#));
+        assert!(FIRST_LOGON.contains(r#"-File `"$install\start.ps1`""#));
+        assert!(!FIRST_LOGON.contains(r"$home_dir\start.ps1"));
+    }
+
+    #[test]
     fn the_scripts_are_plain_ascii() {
         // Windows PowerShell 5.1 reads a file without a byte order mark in
         // the system code page, so anything but ASCII could change meaning.
@@ -535,6 +549,11 @@ mod tests {
         assert_eq!(
             first_logon_report("PETRI-BUILD-FAIL the virtio-win CD is not in the machine\r\n"),
             Report::Failed("the virtio-win CD is not in the machine".into())
+        );
+        assert_eq!(
+            first_logon_report("PETRI-BUILD-FAIL bad\x1b]0;title\x07 drive\n"),
+            Report::Failed("bad]0;title drive".into()),
+            "the guest's text cannot send terminal commands"
         );
         assert_eq!(first_logon_report("PETRI-STEP drivers\n"), Report::Nothing);
         assert_eq!(first_logon_report(""), Report::Nothing);
@@ -653,7 +672,7 @@ mod tests {
     #[test]
     fn setup_is_started_again_until_it_is_done() {
         let mut starts = Vec::new();
-        install_until_done(&mut |first| {
+        install_until_done(&AtomicBool::new(false), &mut |first| {
             starts.push(first);
             Ok(if starts.len() == 4 {
                 Finished::Done
@@ -666,9 +685,23 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_at_a_restart_starts_no_new_machine() {
+        let cancel = AtomicBool::new(false);
+        let mut starts = 0;
+        let error = install_until_done(&cancel, &mut |_| {
+            starts += 1;
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Finished::Restarted)
+        })
+        .unwrap_err();
+        assert_eq!(starts, 1);
+        assert_eq!(error.code(), "cancelled");
+    }
+
+    #[test]
     fn setup_that_never_finishes_stops_after_a_few_starts() {
         let mut starts = 0;
-        let error = install_until_done(&mut |_| {
+        let error = install_until_done(&AtomicBool::new(false), &mut |_| {
             starts += 1;
             Ok(Finished::Restarted)
         })

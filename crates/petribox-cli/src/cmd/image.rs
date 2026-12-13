@@ -113,8 +113,12 @@ fn summary(image: &ImageManifest) -> String {
 }
 
 /// One sentence, without its full stop, for each budget the image is over.
+/// Only Ubuntu has budgets.
 fn budget_warnings(image: &ImageManifest) -> Vec<String> {
     let mut warnings = Vec::new();
+    if image.os != GuestOs::Ubuntu {
+        return warnings;
+    }
     if image.disk_bytes > UBUNTU_DISK_BUDGET {
         warnings.push(format!(
             "the image takes {} on disk, over the budget of {}",
@@ -312,10 +316,7 @@ fn build(os: GuestOs, accept_license: bool, json: bool, quiet: bool) -> Result<b
         output::print_json(&result_json(&image));
     } else {
         output::say(&summary(&image));
-        for warning in budget_warnings(&image)
-            .into_iter()
-            .filter(|_| os == GuestOs::Ubuntu)
-        {
+        for warning in budget_warnings(&image) {
             output::say(&format!("Warning: {warning}.\n"));
         }
     }
@@ -423,6 +424,14 @@ mod tests {
             ["the idle system uses 1500 MB of memory, over the budget of 1024 MB"]
         );
         assert_eq!(budget_warnings(&manifest(6 * GIB, 1_536_000)).len(), 2);
+    }
+
+    #[test]
+    fn ubuntu_budgets_do_not_apply_to_windows() {
+        let mut windows = manifest(10 * GIB, 2_800_000);
+        windows.os = GuestOs::Windows11;
+        assert!(budget_warnings(&windows).is_empty());
+        assert_eq!(result_json(&windows)["warnings"], json!([]));
     }
 
     #[test]
