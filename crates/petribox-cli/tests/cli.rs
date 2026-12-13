@@ -539,6 +539,26 @@ fn image_build_accepts_quiet_flag() {
 }
 
 #[test]
+fn run_without_a_system_starts_the_default_one() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("settings.toml"),
+        "default_system = \"windowsxp\"\n",
+    )
+    .unwrap();
+    let run = petri(d.path()).args(["run", "--json"]).assert().code(1);
+    let v = json(&run.get_output().stdout);
+    assert_eq!(v["error"]["code"], "unsupported");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("windowsxp"),
+        "{v}"
+    );
+}
+
+#[test]
 fn image_build_other_os_names_next_step() {
     let d = tempfile::tempdir().unwrap();
     petri(d.path())
