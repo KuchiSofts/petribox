@@ -5,7 +5,9 @@ use crate::args::{Firmware, Tuning, VmFiles, build_args};
 use crate::locate::QemuInstall;
 use crate::qmp::QmpClient;
 use crate::ready::GuestPort;
-use petribox_core::engine::{AgentHandle, Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
+use petribox_core::engine::{
+    AgentHandle, Capabilities, EndReason, Engine, GuestFacts, Install, ShutdownMode, Vm,
+};
 use petribox_core::images::{BootFiles, ImageManifest, boot_files, load_manifest};
 use petribox_core::os::{self, KillOnDropJob, UnixStream};
 use petribox_core::paths::DataPaths;
@@ -125,6 +127,11 @@ pub struct BootExtras<'a> {
     pub no_reboot: bool,
     /// What the image itself asks for.
     pub image: ImageBoot,
+    /// UEFI settings used where they are, not copied: an install keeps
+    /// what its installer writes there across restarts.
+    pub vars_in_place: Option<&'a Path>,
+    /// The disk boots before the CDs.
+    pub disk_first: bool,
 }
 
 /// The UEFI settings an install leaves behind, kept beside the user's own
@@ -198,6 +205,9 @@ impl QemuEngine {
             ..self.tuning.clone()
         };
         let vars = match tuning.firmware {
+            Firmware::Uefi if extras.vars_in_place.is_some() => {
+                extras.vars_in_place.map(Path::to_path_buf)
+            }
             Firmware::Uefi if extras.kernel.is_none() => {
                 let vars = at(VARS_FILE);
                 let template = match &extras.image.vars {
@@ -225,6 +235,7 @@ impl QemuEngine {
             setup_stick: extras.setup_stick,
             no_reboot: extras.no_reboot,
             windows_cpu: extras.image.windows_cpu,
+            disk_first: extras.disk_first,
         };
         let title = format!("petribox {} {}", spec.os, run.id);
         let log = File::create(&log_path).map_err(|e| Error::io(CONTEXT, e))?;
@@ -402,6 +413,50 @@ impl Engine for QemuEngine {
         };
         Ok(Box::new(self.start(spec, run, disk, &extras)?))
     }
+
+    fn launch_install(
+        &self,
+        spec: &VmSpec,
+        run: &RunDir,
+        install: &Install,
+    ) -> Result<Box<dyn Vm>> {
+        let firmware = if install.firmware == "bios" {
+            Firmware::Bios
+        } else {
+            Firmware::Uefi
+        };
+        if firmware == Firmware::Uefi && !install.vars.exists() {
+            fs::copy(self.install.firmware_vars_template(), &install.vars)
+                .map_err(|e| Error::io("copying the firmware settings", e))?;
+        }
+        let windows = install.kind == SystemKind::Windows;
+        let cdroms = [install.iso.as_path()];
+        let extras = BootExtras {
+            cdroms: &cdroms,
+            // WHPX does not reset a Windows guest properly; the supervisor
+            // starts a new QEMU for each restart instead.
+            no_reboot: windows,
+            image: ImageBoot {
+                firmware: Some(firmware),
+                windows_cpu: windows,
+                vars: None,
+                no_agent: true,
+            },
+            vars_in_place: (firmware == Firmware::Uefi).then_some(install.vars.as_path()),
+            disk_first: true,
+            ..BootExtras::default()
+        };
+        Ok(Box::new(self.start(spec, run, &install.disk, &extras)?))
+    }
+}
+
+/// What QEMU's last `SHUTDOWN` event said, as an end of the machine.
+fn end_reason(qmp_reason: Option<&str>) -> EndReason {
+    match qmp_reason {
+        Some("guest-reset") => EndReason::Reset,
+        Some("guest-shutdown") => EndReason::PowerOff,
+        _ => EndReason::Unknown,
+    }
 }
 
 pub struct QemuVm {
@@ -480,6 +535,10 @@ impl Vm for QemuVm {
         self.reports_ready
     }
 
+    fn end_reason(&mut self) -> EndReason {
+        end_reason(self.qmp.shutdown_reason().as_deref())
+    }
+
     fn agent(&self) -> Option<Arc<dyn AgentHandle>> {
         self.agent.clone().map(|link| link as Arc<dyn AgentHandle>)
     }
@@ -540,6 +599,14 @@ mod tests {
             value["kind"] = serde_json::to_value(kind).unwrap();
         }
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn only_a_guest_power_off_ends_an_install() {
+        assert_eq!(end_reason(Some("guest-reset")), EndReason::Reset);
+        assert_eq!(end_reason(Some("guest-shutdown")), EndReason::PowerOff);
+        assert_eq!(end_reason(Some("host-signal")), EndReason::Unknown);
+        assert_eq!(end_reason(None), EndReason::Unknown);
     }
 
     #[test]
@@ -851,6 +918,8 @@ mod tests {
             started: Instant::now(),
             ready_timeout: Duration::from_millis(500),
             stop: Arc::new(AtomicBool::new(false)),
+            install: None,
+            powered_off: Arc::new(AtomicBool::new(false)),
         };
         let stop = job.stop.clone();
         let ask = |dir: &Path, req: &Request| request(dir, req, Duration::from_secs(5));
