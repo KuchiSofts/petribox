@@ -24,7 +24,7 @@ Petribox starts a clean virtual machine of the system you pick, from its own win
 It is made for developers who need to know how their software behaves on a fresh system: does it install, does it start, does it leak memory, does it pin a CPU core. Every command can answer in JSON, so scripts, CI jobs and AI coding agents can drive it too.
 
 > [!NOTE]
-> Ubuntu 26.04 and Windows 11 (90-day evaluation, for testing) work today on Windows 11 hosts. Windows XP, Android, macOS and your own installer images are on the [roadmap](#roadmap).
+> Ubuntu 26.04, Windows 11 (90-day evaluation, for testing) and systems you install from your own ISO work today on Windows 11 hosts. Windows XP, Android and macOS are on the [roadmap](#roadmap).
 
 ## Highlights
 
@@ -111,11 +111,11 @@ Petribox never ships or hosts operating system images. Each system is downloaded
 | System | Status | Where it comes from |
 |---|---|---|
 | Ubuntu 26.04 desktop | Works | Official cloud image from `cloud-images.ubuntu.com`, checked against Ubuntu's `SHA256SUMS` |
-| Windows 11 | Works (test use) | Microsoft's official 90-day Enterprise Evaluation ISO, checked against Microsoft's published SHA-256, built locally with `petri image build windows11`; see [docs/windows11.md](docs/windows11.md). Your own ISO is planned |
+| Windows 11 | Works (test use) | Microsoft's official 90-day Enterprise Evaluation ISO, checked against Microsoft's published SHA-256, built locally with `petri image build windows11`; see [docs/windows11.md](docs/windows11.md). Installing your own Windows media as `custom` is not ready yet; see [docs/own-iso.md](docs/own-iso.md#windows-media) |
 | Windows XP | Planned ([#5](https://github.com/KuchiSofts/petribox/issues/5)) | Your own installation media and license (there is no legal download) |
 | Android | Planned ([#7](https://github.com/KuchiSofts/petribox/issues/7)) | Official open-source builds |
 | macOS | Planned | Mac hosts only; Apple's license allows macOS virtual machines only on Apple hardware |
-| Your own image | Planned ([#6](https://github.com/KuchiSofts/petribox/issues/6)) | Any installer ISO you provide, kept as you set it up |
+| Your own image | Works ([#6](https://github.com/KuchiSofts/petribox/issues/6)) | Any installer ISO you provide, installed by hand and kept as you set it up: `petri image build custom --iso <file>`; see [docs/own-iso.md](docs/own-iso.md) |
 
 ## How it works
 
@@ -269,7 +269,7 @@ Everything lives in one folder: `%LOCALAPPDATA%\petribox`. It holds the engine, 
 - [x] Windows 11 guests from Microsoft's evaluation ISO, for testing ([#40](https://github.com/KuchiSofts/petribox/pull/40))
 - [ ] Windows 11 with your own ISO ([#4](https://github.com/KuchiSofts/petribox/issues/4)) and Windows XP with your own media ([#5](https://github.com/KuchiSofts/petribox/issues/5))
 - [ ] Android ([#7](https://github.com/KuchiSofts/petribox/issues/7))
-- [ ] Your own installer images: install any system once, set it up your way, make it the default ([#6](https://github.com/KuchiSofts/petribox/issues/6))
+- [x] Your own installer images: install any system once, set it up your way, make it the default ([#6](https://github.com/KuchiSofts/petribox/issues/6))
 - [x] A notice when a newer release is out
 - [ ] Signed updates delivered from this repository's releases
 - [ ] macOS hosts, with macOS guests on Apple hardware
