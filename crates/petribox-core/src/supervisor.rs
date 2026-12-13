@@ -305,7 +305,17 @@ fn run_sandbox(
     // One stats request reaches the guest at a time. A slow or silent agent
     // must not make this process start a thread for every request.
     let stats_busy = Arc::new(AtomicBool::new(false));
-    let mut port_works = true;
+    let mut port_works = vm.reports_ready();
+    // Without an agent nothing will report in: the guest is as ready as it
+    // gets once the engine runs. `missing` is what agent requests get.
+    let missing: fn(&str) -> Error = if port_works {
+        |_| Error::AgentMissing
+    } else {
+        let since_start = job.started.elapsed().as_millis();
+        session.status.start_ms = Some(since_start.try_into().unwrap_or(u64::MAX));
+        session.enter(State::Ready);
+        |what| Error::NoAgent(what.into())
+    };
     let ended_by_itself = loop {
         let tick = Instant::now();
         if session.status.facts.is_none() && port_works {
@@ -365,7 +375,7 @@ fn run_sandbox(
                             caller.reply(&answer);
                         }))
                     }
-                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                    None => caller.reply::<Status>(&Err(missing("show its memory and CPU use"))),
                 },
                 Request::CopyIn { paths } => match vm.agent() {
                     Some(agent) => {
@@ -379,7 +389,7 @@ fn run_sandbox(
                             caller.reply(&answer);
                         }));
                     }
-                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                    None => caller.reply::<Status>(&Err(missing("take files copied in"))),
                 },
                 Request::Run(run) => match vm.agent() {
                     Some(_) if vm.agent_version() < Some(RUN_VERSION) => {
@@ -396,7 +406,7 @@ fn run_sandbox(
                             caller.reply(&answer);
                         }));
                     }
-                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                    None => caller.reply::<Status>(&Err(missing("run programs for Petribox"))),
                 },
                 Request::CopyOut(copy) => match vm.agent() {
                     Some(_) if vm.agent_version() < Some(FETCH_VERSION) => {
@@ -413,7 +423,7 @@ fn run_sandbox(
                             caller.reply(&answer);
                         }));
                     }
-                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                    None => caller.reply::<Status>(&Err(missing("give files to copy out"))),
                 },
                 Request::ProcStats { pid } => match vm.agent() {
                     Some(_) if vm.agent_version() < Some(RUN_VERSION) => {
@@ -422,7 +432,7 @@ fn run_sandbox(
                     Some(agent) => workers.push(thread::spawn(move || {
                         caller.reply(&agent.proc_stats(pid));
                     })),
-                    None => caller.reply::<Status>(&Err(Error::AgentMissing)),
+                    None => caller.reply::<Status>(&Err(missing("report on a process"))),
                 },
             }
         }
