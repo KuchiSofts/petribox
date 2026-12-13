@@ -103,6 +103,17 @@ pub fn clean_old(dir: &Path) {
     }
 }
 
+/// The GitHub CLI program on `path` (the value of `PATH`). Only absolute
+/// folders count: a relative one points into whatever folder petri was
+/// started from, where anyone could have left a `gh.exe`.
+pub fn find_gh(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let program = if cfg!(windows) { "gh.exe" } else { "gh" };
+    std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
 /// The folder an update downloads into, next to the programs.
 pub fn staging_dir(install: &Path, tag: &str) -> PathBuf {
     install.join(format!(".update-{tag}"))
@@ -245,6 +256,25 @@ mod tests {
         assert_eq!(release_sums(&windows).unwrap(), sums, "the release list");
         let short = sums_text().replace(&"1".repeat(64), "11");
         assert!(release_sums(&short).is_err(), "not a SHA-256");
+    }
+
+    #[test]
+    fn gh_is_found_only_in_absolute_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let program = if cfg!(windows) { "gh.exe" } else { "gh" };
+        let real = root.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join(program), "").unwrap();
+        let path = std::env::join_paths([PathBuf::from("."), real.clone()]).unwrap();
+        assert_eq!(find_gh(Some(&path)), Some(real.join(program)));
+
+        let planted = std::env::join_paths([PathBuf::from("."), PathBuf::from("bin")]).unwrap();
+        assert_eq!(
+            find_gh(Some(&planted)),
+            None,
+            "relative folders are skipped"
+        );
+        assert_eq!(find_gh(None), None);
     }
 
     #[test]

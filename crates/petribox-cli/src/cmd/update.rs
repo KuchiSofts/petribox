@@ -2,6 +2,9 @@
 
 use crate::cmd::setup::confirm;
 use crate::output;
+use petribox_core::paths::scrub;
+use petribox_core::supervisor::lock_sandbox;
+use petribox_core::text::for_terminal;
 use petribox_core::update::{self, FILES, SIGNER_WORKFLOW};
 use petribox_core::{Error, Result, fetch};
 use serde_json::json;
@@ -87,7 +90,7 @@ pub fn run(args: &Args) -> Result<bool> {
         .parent()
         .ok_or_else(|| Error::Engine("petri.exe has no folder".into()))?;
     update::clean_old(install);
-    if !args.no_attestation && !gh_installed() {
+    if !args.no_attestation && gh().is_none() {
         return Err(Error::Engine(format!(
             "the GitHub CLI (gh) is needed to check that Petribox {latest} was built by its release workflow. Install it from https://cli.github.com/ and try again, or add --no-attestation to install with only the checksum check"
         )));
@@ -113,7 +116,12 @@ pub fn run(args: &Args) -> Result<bool> {
         .map_err(|e| Error::Engine(format!("could not watch for Ctrl+C: {e}")))?;
 
     let staging = update::staging_dir(install, &latest);
+    std::fs::create_dir_all(&staging).map_err(|e| Error::io("making the update folder", e))?;
+    // One update at a time. Only the update that holds the lock may remove
+    // the folder.
+    let lock = lock_sandbox(&staging, "Petribox (another `petri update` is running)")?;
     let result = download_and_swap(args, &latest, install, &staging, &stop);
+    drop(lock);
     let _ = std::fs::remove_dir_all(&staging);
     let attestation = result?;
     let mut text =
@@ -149,18 +157,16 @@ fn download_and_swap(
     Ok(attestation)
 }
 
-fn gh_installed() -> bool {
-    Command::new("gh")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
+fn gh() -> Option<std::path::PathBuf> {
+    update::find_gh(std::env::var_os("PATH").as_deref())
 }
 
 /// Asks the GitHub CLI to check that each program was built by the Petribox
 /// release workflow from the tag being installed.
 fn check_attestation(staging: &Path, tag: &str, stop: &AtomicBool) -> Result<Attestation> {
+    let gh = gh().ok_or_else(|| Error::Engine("the GitHub CLI (gh) is not on PATH".into()))?;
     for name in FILES {
-        let output = Command::new("gh")
+        let output = Command::new(&gh)
             .args(attestation_args(&staging.join(name), tag))
             .output()
             .map_err(|e| Error::io("running the GitHub CLI", e))?;
@@ -176,7 +182,7 @@ fn check_attestation(staging: &Path, tag: &str, stop: &AtomicBool) -> Result<Att
                 .unwrap_or("");
             return Err(Error::Engine(format!(
                 "`gh attestation verify` failed for {name}, so nothing was changed: {}. If gh is not signed in, run `gh auth login` and try again.",
-                said.trim()
+                for_terminal(&scrub(said.trim()))
             )));
         }
     }
