@@ -4,7 +4,7 @@ use crate::cmd::{data_paths, engine};
 use crate::output;
 use petribox_core::config::{self, Overrides};
 use petribox_core::control::{State, Status};
-use petribox_core::engine::Engine;
+use petribox_core::engine::{Engine, Install};
 use petribox_core::launch::start_supervisor;
 use petribox_core::paths::DataPaths;
 use petribox_core::spec::{GuestOs, NetworkMode, VmSpec};
@@ -51,12 +51,14 @@ pub struct Args {
     pub json: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// The sandbox lives as long as this command.
     Attached,
     /// The sandbox runs in a background process.
     Detached,
+    /// The user installs their own system in the window.
+    Installing,
 }
 
 fn starting_line(os: GuestOs, id: &str) -> String {
@@ -86,6 +88,16 @@ fn ready_line(status: &Status) -> String {
 /// What a run prints when the sandbox enters a state.
 fn progress_text(status: &Status, mode: Mode) -> String {
     let id = &status.id;
+    if mode == Mode::Installing {
+        return match status.state {
+            State::Starting => format!("Starting the installer in sandbox {id} ...\n"),
+            State::Closing => String::new(),
+            State::Ready | State::Unresponsive => "Installing your own system. Shut it down from \
+                inside when it is set up; Petribox then keeps it.\nClosing the window or pressing \
+                Ctrl+C cancels the install.\n"
+                .to_string(),
+        };
+    }
     let what = match status.state {
         State::Starting => return starting_line(status.os, id),
         State::Closing => return String::new(),
@@ -99,7 +111,10 @@ fn progress_text(status: &Status, mode: Mode) -> String {
     let how_to_end = match (mode, status.headless) {
         (Mode::Detached, _) => format!("It runs in the background. End it with `petri stop {id}`."),
         (Mode::Attached, true) => "Press Ctrl+C to end.".to_string(),
-        (Mode::Attached, false) => "Close the window or press Ctrl+C to end.".to_string(),
+        (Mode::Attached | Mode::Installing, false) => {
+            "Close the window or press Ctrl+C to end.".to_string()
+        }
+        (Mode::Installing, true) => "Press Ctrl+C to end.".to_string(),
     };
     let afterwards = match &status.persist {
         Some(name) => format!("Data is kept in sandbox '{name}'."),
@@ -113,14 +128,14 @@ pub const APP_FILE: &str = "Petribox.exe";
 
 /// Whether a run opens a window, and what to say when it cannot.
 #[derive(Debug, PartialEq, Eq)]
-struct WindowPlan {
+pub struct WindowPlan {
     headless: bool,
     /// The app to open the window with.
-    app: Option<PathBuf>,
+    pub app: Option<PathBuf>,
     note: Option<String>,
 }
 
-fn window_plan(petri: &Path, headless: bool) -> WindowPlan {
+pub fn window_plan(petri: &Path, headless: bool) -> WindowPlan {
     if headless {
         return WindowPlan {
             headless: true,
@@ -197,7 +212,7 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
 
     if !args.detach {
         let app = window.app.as_deref();
-        let last = run_attached(&paths, &engine, spec, started, args.json, app)?;
+        let (last, _) = run_attached(&paths, &engine, spec, started, args.json, app, None)?;
         if args.json {
             output::print_json(&last);
         }
@@ -220,14 +235,22 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
     Ok(status.state == State::Ready)
 }
 
-fn run_attached(
+/// Runs a sandbox, or with `install` an install, in this process until it
+/// closes. Returns its last status and whether the guest powered off.
+pub fn run_attached(
     paths: &DataPaths,
     engine: &dyn Engine,
     spec: VmSpec,
     started: Instant,
     json: bool,
     app: Option<&Path>,
-) -> Result<Status> {
+    install: Option<Install>,
+) -> Result<(Status, bool)> {
+    let mode = if install.is_some() {
+        Mode::Installing
+    } else {
+        Mode::Attached
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     // Ctrl+C, or closing the terminal, asks the sandbox to close. This
@@ -245,15 +268,16 @@ fn run_attached(
         started,
         ready_timeout: READY_TIMEOUT,
         stop,
-        install: None,
+        install,
         powered_off: Arc::new(AtomicBool::new(false)),
     };
+    let powered_off = job.powered_off.clone();
     // The window opens as soon as the sandbox has an id, so the guest is
     // seen booting. It closes itself when the sandbox ends.
     let mut opened = false;
     supervise(job, &mut |status| {
         if !json {
-            output::say(&progress_text(status, Mode::Attached));
+            output::say(&progress_text(status, mode));
         }
         if let Some(app) = app
             && !opened
@@ -263,6 +287,7 @@ fn run_attached(
             open_viewer(app, &status.id, json);
         }
     })
+    .map(|status| (status, powered_off.load(Ordering::SeqCst)))
 }
 
 #[cfg(test)]
@@ -303,6 +328,20 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn an_install_says_how_to_keep_it() {
+        let installing = Status {
+            os: GuestOs::Custom,
+            ..status(State::Ready)
+        };
+        let text = progress_text(&installing, Mode::Installing);
+        assert!(text.contains("Shut it down from inside"), "{text}");
+        assert!(text.contains("cancels the install"), "{text}");
+        assert!(!text.contains("Everything inside is deleted"), "{text}");
+        let starting = progress_text(&status(State::Starting), Mode::Installing);
+        assert_eq!(starting, "Starting the installer in sandbox 3fa9c2d1 ...\n");
     }
 
     fn ready() -> Status {
