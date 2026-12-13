@@ -1327,7 +1327,12 @@ impl Picker {
             return;
         };
         let mut next: Option<Option<Confirm>> = None;
-        egui::Modal::new(egui::Id::unique("picker confirm")).show(ctx, |ui| {
+        let modal_id = if matches!(confirm, Confirm::AcceptLicense { .. }) {
+            egui::Id::unique("picker license")
+        } else {
+            egui::Id::unique("picker confirm")
+        };
+        egui::Modal::new(modal_id).show(ctx, |ui| {
             let max_w = if matches!(confirm, Confirm::AcceptLicense { .. }) {
                 540.0
             } else {
@@ -1372,6 +1377,10 @@ impl Picker {
                         {
                             let kind = JobKind::RebuildImage(key.clone());
                             if requires_license(key) {
+                                // Clear focus so a second Enter cannot accept the license unread.
+                                if let Some(focused) = ctx.memory(|m| m.focused()) {
+                                    ctx.memory_mut(|m| m.surrender_focus(focused));
+                                }
                                 next = Some(Some(Confirm::AcceptLicense {
                                     kind,
                                     title: title.clone(),
@@ -1393,6 +1402,7 @@ impl Picker {
                             .size(15.0),
                     );
                     ui.add_space(8.0);
+                    let notice_max_h = (ctx.content_rect().height() - 160.0).clamp(100.0, 260.0);
                     egui::Frame::NONE
                         .fill(p.surface_alt)
                         .stroke(Stroke::new(1.0, p.border))
@@ -1400,21 +1410,32 @@ impl Picker {
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(LICENSE_NOTICE).size(12.5));
+                            egui::ScrollArea::vertical()
+                                .id_salt("license_notice_scroll")
+                                .max_height(notice_max_h)
+                                .auto_shrink([false, true])
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                )
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(LICENSE_NOTICE).size(12.5));
+                                });
                         });
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(theme::primary_button(
-                                "Accept and build",
-                                egui::vec2(0.0, 32.0),
-                                p,
-                            ))
-                            .clicked()
-                        {
-                            *action = Some(Action::Setup(kind.clone()));
-                            next = Some(None);
-                        }
+                        ui.push_id("accept_license_build", |ui| {
+                            if ui
+                                .add(theme::primary_button(
+                                    "Accept and build",
+                                    egui::vec2(0.0, 32.0),
+                                    p,
+                                ))
+                                .clicked()
+                            {
+                                *action = Some(Action::Setup(kind.clone()));
+                                next = Some(None);
+                            }
+                        });
                         if ui.button("Cancel").clicked() {
                             next = Some(None);
                         }
@@ -2326,6 +2347,66 @@ mod tests {
             !h.get_by_label("Start Ubuntu 26.04")
                 .accesskit_node()
                 .is_disabled()
+        );
+    }
+
+    #[test]
+    fn rebuild_to_license_modal_does_not_carry_focus_to_accept() {
+        let mut cards = catalog(&[]);
+        cards[1].state = CardState::Ready {
+            disk_gb: 10.0,
+            idle_mb: 2700,
+        };
+        let mut h = harness(picker(cards));
+        h.get_by_label("...").click();
+        h.run();
+        h.get_by_label("Rebuild image").click();
+        h.run();
+        h.get_by_label("Rebuild Windows 11?");
+        // Move keyboard focus onto "Rebuild", press Enter to advance to the license
+        // modal, then press Enter a second time: focus must not carry onto "Accept and build".
+        h.get_by_label("Rebuild").focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        h.get_by_label(LICENSE_NOTICE);
+        assert_eq!(h.state().2, None);
+
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        assert_eq!(
+            h.state().2,
+            None,
+            "a second Enter must not accept the license unread"
+        );
+        h.get_by_label(LICENSE_NOTICE);
+    }
+
+    #[test]
+    fn license_modal_keeps_buttons_on_screen_in_a_short_window() {
+        let mut h = Harness::builder()
+            .with_size([800.0, 320.0])
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx);
+                crate::theme::apply(ctx, Theme::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestState| {
+                    if let Some(action) = state.0.ui(ui, &mut state.1) {
+                        state.2 = Some(action);
+                    }
+                },
+                (picker(catalog(&[])), Settings::default(), None),
+            );
+        h.run();
+        h.get_by_label("Download and set up (9 GB, about an hour)")
+            .click();
+        h.run_steps(6);
+        let accept = h.get_by_label("Accept and build");
+        let bounds = accept.accesskit_node().raw_bounds().unwrap();
+        assert!(
+            bounds.y1 <= 320.0,
+            "Accept and build fell off the short window: {bounds:?}"
         );
     }
 }
