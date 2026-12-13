@@ -14,6 +14,8 @@ pub struct QmpClient<S: Read + Write> {
     stream: BufReader<S>,
     /// What has arrived of a line that a read timeout cut off.
     partial: Vec<u8>,
+    /// The `reason` of the last `SHUTDOWN` event seen.
+    shutdown: Option<String>,
 }
 
 impl<S: Read + Write> QmpClient<S> {
@@ -31,6 +33,7 @@ impl<S: Read + Write> QmpClient<S> {
         let mut client = QmpClient {
             stream: BufReader::new(stream),
             partial: Vec::new(),
+            shutdown: None,
         };
         let greeting = loop {
             match client.read_message() {
@@ -71,7 +74,25 @@ impl<S: Read + Write> QmpClient<S> {
                     .unwrap_or("QMP error without a description");
                 return Err(Error::Engine(description.to_string()));
             }
-            // Events, and anything else that is not a reply, are passed over.
+            // Events, and anything else that is not a reply, are passed
+            // over; only why the machine shut down is kept.
+            self.note(&message);
+        }
+    }
+
+    /// Why the machine shut down, once QEMU has ended: `guest-reset` for a
+    /// restart under `-no-reboot`, `guest-shutdown` for a power-off. Reads
+    /// what QEMU sent before it closed the socket.
+    pub fn shutdown_reason(&mut self) -> Option<String> {
+        while let Ok(message) = self.read_message() {
+            self.note(&message);
+        }
+        self.shutdown.clone()
+    }
+
+    fn note(&mut self, message: &Value) {
+        if message["event"] == "SHUTDOWN" {
+            self.shutdown = message["data"]["reason"].as_str().map(str::to_string);
         }
     }
 
@@ -230,6 +251,30 @@ mod tests {
             matches!(&result, Err(Error::Engine(d)) if d == "QMP connection closed"),
             "{result:?}"
         );
+    }
+
+    const RESET: &str = r#"{"event": "SHUTDOWN", "data": {"guest": true, "reason": "guest-reset"}, "timestamp": {}}"#;
+    const POWER_OFF: &str = r#"{"event": "SHUTDOWN", "data": {"guest": true, "reason": "guest-shutdown"}, "timestamp": {}}"#;
+
+    #[test]
+    fn the_shutdown_reason_is_read_after_qemu_ends() {
+        let input = format!("{GREETING}\n{}\n{RESET}\n", r#"{"return": {}}"#);
+        let mut c = QmpClient::handshake(canned(&input, None)).unwrap();
+        assert_eq!(c.shutdown_reason().as_deref(), Some("guest-reset"));
+        let input = format!("{GREETING}\n{}\n", r#"{"return": {}}"#);
+        let mut c = QmpClient::handshake(canned(&input, None)).unwrap();
+        assert_eq!(c.shutdown_reason(), None, "QEMU ended without saying why");
+    }
+
+    #[test]
+    fn a_shutdown_event_passed_over_by_a_command_is_kept() {
+        let input = format!(
+            "{GREETING}\n{}\n{POWER_OFF}\n{}\n",
+            r#"{"return": {}}"#, r#"{"return": {"ok": 1}}"#
+        );
+        let mut c = QmpClient::handshake(canned(&input, None)).unwrap();
+        assert_eq!(c.execute("query-status", None).unwrap(), json!({"ok": 1}));
+        assert_eq!(c.shutdown_reason().as_deref(), Some("guest-shutdown"));
     }
 
     #[test]
