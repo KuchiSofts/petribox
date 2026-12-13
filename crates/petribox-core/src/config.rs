@@ -84,7 +84,7 @@ fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSp
         .os
         .parse()
         .map_err(|()| Error::config("os", "expected ubuntu, windows11, windowsxp or android"))?;
-    if !matches!(os, GuestOs::Ubuntu | GuestOs::Windows11) {
+    if !matches!(os, GuestOs::Ubuntu | GuestOs::Windows11 | GuestOs::Custom) {
         return Err(Error::UnsupportedOs(os));
     }
 
@@ -440,6 +440,13 @@ mode = \"host\"",
                 Err(Error::Config { field, .. }) if field == "hardware.cpu_name"
             ));
         }
+    }
+
+    #[test]
+    fn custom_resolves_with_the_usual_hardware() {
+        let spec = resolve("custom", &ov(), 16).unwrap();
+        assert_eq!(spec.os, GuestOs::Custom);
+        assert_eq!(spec.hardware.cpus, 4);
     }
 
     #[test]

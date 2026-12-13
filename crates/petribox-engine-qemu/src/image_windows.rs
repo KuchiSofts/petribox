@@ -473,6 +473,7 @@ pub fn build_windows11(
         initrd: None,
         root: None,
         agent: Some(petribox_proto::VERSION),
+        kind: None,
     };
     if let Err(error) = partial.commit(&manifest) {
         let _ = fs::remove_file(&golden);

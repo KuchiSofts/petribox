@@ -11,14 +11,17 @@ pub enum GuestOs {
     Windows11,
     WindowsXp,
     Android,
+    /// The user's own system, installed by hand from their own ISO.
+    Custom,
 }
 
 impl GuestOs {
-    pub const ALL: [GuestOs; 4] = [
+    pub const ALL: [GuestOs; 5] = [
         GuestOs::Ubuntu,
         GuestOs::Windows11,
         GuestOs::WindowsXp,
         GuestOs::Android,
+        GuestOs::Custom,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -27,6 +30,7 @@ impl GuestOs {
             GuestOs::Windows11 => "windows11",
             GuestOs::WindowsXp => "windowsxp",
             GuestOs::Android => "android",
+            GuestOs::Custom => "custom",
         }
     }
 }
@@ -45,6 +49,29 @@ impl FromStr for GuestOs {
             .into_iter()
             .find(|os| os.as_str() == s)
             .ok_or(())
+    }
+}
+
+/// What kind of system an image holds, where Petribox cannot tell by
+/// itself. Under WHPX a Windows guest needs a CPU without VMX and XSAVE,
+/// and other systems lose AVX without XSAVE.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemKind {
+    Windows,
+    #[default]
+    Other,
+}
+
+impl FromStr for SystemKind {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "windows" => Ok(SystemKind::Windows),
+            "other" => Ok(SystemKind::Other),
+            _ => Err(()),
+        }
     }
 }
 
@@ -99,4 +126,24 @@ pub struct VmSpec {
     /// a file or the command line.
     #[serde(skip)]
     pub selftest: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_round_trips_as_text() {
+        assert_eq!(GuestOs::Custom.to_string(), "custom");
+        assert_eq!("custom".parse(), Ok(GuestOs::Custom));
+        assert!(GuestOs::ALL.contains(&GuestOs::Custom));
+    }
+
+    #[test]
+    fn a_system_kind_is_windows_or_other() {
+        assert_eq!("windows".parse(), Ok(SystemKind::Windows));
+        assert_eq!("other".parse(), Ok(SystemKind::Other));
+        assert_eq!("Windows".parse::<SystemKind>(), Err(()));
+        assert_eq!(SystemKind::default(), SystemKind::Other);
+    }
 }
