@@ -16,5 +16,6 @@ pub mod rundir;
 pub mod spec;
 pub mod supervisor;
 pub mod text;
+pub mod update;
 
 pub use error::{Error, Result};
