@@ -35,8 +35,6 @@ pub struct Args {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Attestation {
     Verified,
-    /// The GitHub CLI is not installed.
-    NoGh,
     /// The user asked to skip it.
     Skipped,
 }
@@ -45,24 +43,12 @@ impl Attestation {
     fn code(&self) -> &'static str {
         match self {
             Attestation::Verified => "verified",
-            Attestation::NoGh => "not_checked",
             Attestation::Skipped => "skipped",
         }
     }
 }
 
 pub fn run(args: &Args) -> Result<bool> {
-    let exe = std::env::current_exe().map_err(|e| Error::io("finding petri.exe", e))?;
-    if update::is_dev_build(&exe) {
-        return Err(Error::Engine(
-            "this petri.exe was built from source; update it with git and cargo".into(),
-        ));
-    }
-    let install = exe
-        .parent()
-        .ok_or_else(|| Error::Engine("petri.exe has no folder".into()))?;
-    update::clean_old(install);
-
     let reply = fetch::fetch_text_as(update::LATEST_URL, CLIENT).map_err(|e| {
         Error::Engine(format!(
             "could not read the latest release from GitHub ({e}). A 404 means no release is published yet"
@@ -90,6 +76,22 @@ pub fn run(args: &Args) -> Result<bool> {
         report(args.json, &latest, false, None, &text);
         return Ok(true);
     }
+
+    let exe = std::env::current_exe().map_err(|e| Error::io("finding petri.exe", e))?;
+    if update::is_dev_build(&exe) {
+        return Err(Error::Engine(
+            "this petri.exe was built from source; update it with git and cargo".into(),
+        ));
+    }
+    let install = exe
+        .parent()
+        .ok_or_else(|| Error::Engine("petri.exe has no folder".into()))?;
+    update::clean_old(install);
+    if !args.no_attestation && !gh_installed() {
+        return Err(Error::Engine(format!(
+            "the GitHub CLI (gh) is needed to check that Petribox {latest} was built by its release workflow. Install it from https://cli.github.com/ and try again, or add --no-attestation to install with only the checksum check"
+        )));
+    }
     if !args.yes {
         if args.json || !std::io::stdin().is_terminal() {
             return Err(Error::Engine(format!(
@@ -116,12 +118,8 @@ pub fn run(args: &Args) -> Result<bool> {
     let attestation = result?;
     let mut text =
         format!("Updated Petribox to {latest}. Close and reopen the Petribox app if it is open.\n");
-    if attestation == Attestation::NoGh {
-        text.push_str(&format!(
-            "The build attestation was not checked because the GitHub CLI is not installed. To check it yourself: gh attestation verify \"{}\" --repo {} --signer-workflow {SIGNER_WORKFLOW}\n",
-            output::show_path(&install.join("petri.exe")),
-            update::REPO,
-        ));
+    if attestation == Attestation::Skipped {
+        text.push_str("The build attestation was not checked, as asked.\n");
     }
     report(args.json, &latest, true, Some(&attestation), &text);
     Ok(true)
@@ -142,7 +140,7 @@ fn download_and_swap(
     let attestation = if args.no_attestation {
         Attestation::Skipped
     } else {
-        check_attestation(staging)?
+        check_attestation(staging, tag, stop)?
     };
     if stop.load(Ordering::SeqCst) {
         return Err(Error::Cancelled);
@@ -151,18 +149,24 @@ fn download_and_swap(
     Ok(attestation)
 }
 
-/// Asks the GitHub CLI, when it is installed, to check that each program was
-/// built by the Petribox release workflow.
-fn check_attestation(staging: &Path) -> Result<Attestation> {
+fn gh_installed() -> bool {
+    Command::new("gh")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Asks the GitHub CLI to check that each program was built by the Petribox
+/// release workflow from the tag being installed.
+fn check_attestation(staging: &Path, tag: &str, stop: &AtomicBool) -> Result<Attestation> {
     for name in FILES {
-        let output = match Command::new("gh")
-            .args(attestation_args(&staging.join(name)))
+        let output = Command::new("gh")
+            .args(attestation_args(&staging.join(name), tag))
             .output()
-        {
-            Ok(output) => output,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Attestation::NoGh),
-            Err(e) => return Err(Error::io("running the GitHub CLI", e)),
-        };
+            .map_err(|e| Error::io("running the GitHub CLI", e))?;
+        if stop.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
         if !output.status.success() {
             let said = String::from_utf8_lossy(&output.stderr);
             let said = said
@@ -171,7 +175,7 @@ fn check_attestation(staging: &Path) -> Result<Attestation> {
                 .find(|line| !line.trim().is_empty())
                 .unwrap_or("");
             return Err(Error::Engine(format!(
-                "the GitHub CLI could not confirm that {name} was built by Petribox's release workflow, so nothing was changed ({}). If gh is not signed in, run `gh auth login` and try again.",
+                "`gh attestation verify` failed for {name}, so nothing was changed: {}. If gh is not signed in, run `gh auth login` and try again.",
                 said.trim()
             )));
         }
@@ -179,10 +183,19 @@ fn check_attestation(staging: &Path) -> Result<Attestation> {
     Ok(Attestation::Verified)
 }
 
-fn attestation_args(file: &Path) -> Vec<std::ffi::OsString> {
+fn attestation_args(file: &Path, tag: &str) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec!["attestation".into(), "verify".into()];
     args.push(file.into());
-    for arg in ["--repo", update::REPO, "--signer-workflow", SIGNER_WORKFLOW] {
+    let source_ref = format!("refs/tags/{tag}");
+    for arg in [
+        "--repo",
+        update::REPO,
+        "--signer-workflow",
+        SIGNER_WORKFLOW,
+        "--source-ref",
+        &source_ref,
+        "--deny-self-hosted-runners",
+    ] {
         args.push(arg.into());
     }
     args
@@ -226,7 +239,10 @@ mod tests {
 
     #[test]
     fn the_attestation_must_come_from_the_release_workflow() {
-        let args = attestation_args(Path::new(r"D:\Tools\Petribox\.update-v0.2.0\petri.exe"));
+        let args = attestation_args(
+            Path::new(r"D:\Tools\Petribox\.update-v0.2.0\petri.exe"),
+            "v0.2.0",
+        );
         let args: Vec<_> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -241,6 +257,9 @@ mod tests {
                 "KuchiSofts/petribox",
                 "--signer-workflow",
                 "KuchiSofts/petribox/.github/workflows/release.yml",
+                "--source-ref",
+                "refs/tags/v0.2.0",
+                "--deny-self-hosted-runners",
             ]
         );
     }

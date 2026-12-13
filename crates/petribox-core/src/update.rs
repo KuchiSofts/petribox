@@ -137,6 +137,11 @@ pub fn stage(
 /// while it runs. If any step fails, every file moved so far goes back.
 pub fn swap(staging: &Path, install: &Path) -> Result<()> {
     clean_old(install);
+    if let Some(name) = FILES.iter().find(|name| old_path(install, name).exists()) {
+        return Err(Error::Engine(format!(
+            "{name}{OLD} from the last update is still in use. Close the Petribox app and the sandboxes started before that update, then try again"
+        )));
+    }
     let mut done: Vec<(&str, bool)> = Vec::new();
     for name in FILES {
         let target = install.join(name);
@@ -300,6 +305,25 @@ mod tests {
             assert!(!old_path(&install, name).exists(), "{name}");
         }
         assert_eq!(read(&staging.join(FILES[0])), format!("new {}", FILES[0]));
+    }
+
+    #[test]
+    fn a_program_still_running_from_the_last_update_stops_the_swap_first() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("app");
+        let staging = staging_dir(&install, "v0.2.0");
+        write_all(&install, "old");
+        write_all(&staging, "new");
+        // Something that cannot be removed, as a program that still runs.
+        fs::create_dir_all(old_path(&install, "petri.exe").join("busy")).unwrap();
+
+        let error = swap(&staging, &install).unwrap_err().to_string();
+
+        assert!(error.contains("petri.exe.old"), "{error}");
+        for name in FILES {
+            assert_eq!(read(&install.join(name)), format!("old {name}"), "{name}");
+            assert_eq!(read(&staging.join(name)), format!("new {name}"), "{name}");
+        }
     }
 
     #[test]
