@@ -56,7 +56,7 @@ pub struct VmFiles<'a> {
     pub export: Option<&'a Path>,
     /// Kernel, initial ramdisk and kernel command line. QEMU then starts
     /// the kernel itself, with no firmware menu or boot loader.
-    pub kernel: Option<(&'a Path, &'a Path, &'a str)>,
+    pub kernel: Option<(&'a Path, Option<&'a Path>, &'a str)>,
     /// Read-only CD images, used when Windows is installed.
     pub cdroms: &'a [&'a Path],
     /// A read-only USB stick with Windows' answer file, which Windows setup
@@ -124,7 +124,9 @@ pub fn build_args(
     if let Some((kernel, initrd, append)) = files.kernel {
         // These are taken whole: QEMU does not split them at commas.
         add("-kernel", kernel.display().to_string());
-        add("-initrd", initrd.display().to_string());
+        if let Some(initrd) = initrd {
+            add("-initrd", initrd.display().to_string());
+        }
         add(
             "-append",
             match &spec.selftest {
@@ -333,7 +335,11 @@ mod tests {
 
     #[test]
     fn direct_kernel_boot_skips_firmware() {
-        let kernel = (Path::new("K/vmlinuz"), Path::new("K/initrd.img"), APPEND);
+        let kernel = (
+            Path::new("K/vmlinuz"),
+            Some(Path::new("K/initrd.img")),
+            APPEND,
+        );
         let f = VmFiles {
             kernel: Some(kernel),
             ..files()
@@ -342,6 +348,18 @@ mod tests {
         assert!(has(&a, "-kernel", "K/vmlinuz") && has(&a, "-initrd", "K/initrd.img"));
         assert!(has(&a, "-append", APPEND));
         assert!(!a.iter().any(|x| x.contains("pflash")));
+    }
+
+    #[test]
+    fn a_kernel_without_a_ramdisk_gets_no_initrd() {
+        let append = "root=/dev/vda1 ro quiet";
+        let f = VmFiles {
+            kernel: Some((Path::new("K/vmlinuz"), None, append)),
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(has(&a, "-kernel", "K/vmlinuz") && has(&a, "-append", append));
+        assert!(!a.iter().any(|x| x == "-initrd"));
     }
 
     #[test]
@@ -647,7 +665,7 @@ mod tests {
         let f = VmFiles {
             kernel: Some((
                 Path::new("R/vmlinuz"),
-                Path::new("R/initrd"),
+                Some(Path::new("R/initrd")),
                 "root=/dev/vda1 quiet",
             )),
             ..files()

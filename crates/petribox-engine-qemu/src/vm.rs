@@ -116,7 +116,7 @@ pub struct BootExtras<'a> {
     /// A writable disk the guest copies files onto, used when an image is built.
     pub export: Option<&'a Path>,
     /// Kernel, ramdisk and command line, to start the kernel directly.
-    pub kernel: Option<(&'a Path, &'a Path, &'a str)>,
+    pub kernel: Option<(&'a Path, Option<&'a Path>, &'a str)>,
     /// CD images, used when Windows is installed.
     pub cdroms: &'a [&'a Path],
     /// The USB stick with Windows' answer file.
@@ -407,7 +407,7 @@ impl Engine for QemuEngine {
         let boot = self.direct_boot(spec)?;
         let kernel = boot
             .as_ref()
-            .map(|(f, append)| (f.kernel.as_path(), f.initrd.as_path(), append.as_str()));
+            .map(|(f, append)| (f.kernel.as_path(), f.initrd.as_deref(), append.as_str()));
         let image = load_manifest(&self.paths, spec.os)?
             .map(|m| image_boot(&self.paths.image_dir(spec.os), &m))
             .unwrap_or_default();
@@ -853,7 +853,7 @@ mod tests {
         std::fs::write(image.join("manifest.json"), manifest.to_string()).unwrap();
         let (files, append) = engine.direct_boot(&throwaway).unwrap().unwrap();
         assert_eq!(files.kernel, image.join("vmlinuz"));
-        assert_eq!(files.initrd, image.join("initrd.img"));
+        assert_eq!(files.initrd, Some(image.join("initrd.img")));
         assert_eq!(
             append,
             "root=LABEL=cloudimg-rootfs ro quiet console=tty1 console=ttyS0"
