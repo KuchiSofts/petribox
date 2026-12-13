@@ -58,7 +58,8 @@ pub struct ImageManifest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BootFiles {
     pub kernel: PathBuf,
-    pub initrd: PathBuf,
+    /// `None` when the kernel mounts its root file system by itself.
+    pub initrd: Option<PathBuf>,
     pub root: String,
 }
 
@@ -78,7 +79,10 @@ pub fn boot_files(paths: &DataPaths, manifest: &ImageManifest) -> Option<BootFil
     let one_word = !root.is_empty() && !root.chars().any(char::is_whitespace);
     Some(BootFiles {
         kernel: file(&manifest.kernel)?,
-        initrd: file(&manifest.initrd)?,
+        initrd: match &manifest.initrd {
+            None => None,
+            name => Some(file(name)?),
+        },
         root: one_word.then(|| root.to_string())?,
     })
 }
@@ -486,8 +490,27 @@ mod tests {
         let m = with_boot_files("vmlinuz", "initrd.img", "LABEL=cloudimg-rootfs");
         let found = boot_files(&paths, &m).unwrap();
         assert_eq!(found.kernel, image.join("vmlinuz"));
-        assert_eq!(found.initrd, image.join("initrd.img"));
+        assert_eq!(found.initrd, Some(image.join("initrd.img")));
         assert_eq!(found.root, "LABEL=cloudimg-rootfs");
+    }
+
+    #[test]
+    fn a_kernel_can_start_without_a_ramdisk() {
+        let (_dir, paths) = home();
+        let image = paths.image_dir(GuestOs::Ubuntu);
+        fs::create_dir_all(&image).unwrap();
+        fs::write(image.join("vmlinuz"), "k").unwrap();
+        let m = ImageManifest {
+            kernel: Some("vmlinuz".into()),
+            root: Some("/dev/vda1".into()),
+            ..manifest()
+        };
+        let found = boot_files(&paths, &m).unwrap();
+        assert_eq!(found.initrd, None);
+        assert_eq!(found.root, "/dev/vda1");
+        // A ramdisk the manifest names must be there.
+        let missing = with_boot_files("vmlinuz", "initrd.img", "/dev/vda1");
+        assert!(boot_files(&paths, &missing).is_none());
     }
 
     /// The manifest is a file anyone with the user's rights can edit. It

@@ -153,11 +153,11 @@ runcmd:
   - journalctl --vacuum-size=1M
   # Install the guest agent, which the host put on the settings disk.
   - mkdir -p /run/petribox-seed && mount -o ro LABEL=CIDATA /run/petribox-seed && install -m 0755 /run/petribox-seed/petribox-agent /usr/local/bin/petribox-agent; umount /run/petribox-seed
-  # Hand the kernel and its ramdisk to the host, which starts them directly.
+  # Hand the kernel to the host, which starts it directly without a ramdisk.
   - |
     mkdir -p /run/petribox-export
     mount LABEL=PETRIEXPORT /run/petribox-export
-    cp -L /boot/vmlinuz /boot/initrd.img /run/petribox-export/
+    cp -L /boot/vmlinuz /run/petribox-export/
     umount /run/petribox-export
   - touch /etc/cloud/cloud-init.disabled
 power_state:

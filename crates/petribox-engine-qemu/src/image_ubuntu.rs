@@ -48,13 +48,17 @@ const TAIL_BYTES: u64 = 4096;
 const CONSOLE_LINE_CHARS: usize = 100;
 /// Where the console output of the last build is kept, in the image folder.
 pub const LOG_FILE: &str = "last-build.log";
-/// The guest copies its kernel and ramdisk onto this disk, under these
-/// names, and the host keeps them beside the image under the same names.
+/// The guest copies its kernel onto this disk, and the host keeps it beside
+/// the image under the same name.
 const EXPORT_DISK: &str = "export.img";
 const KERNEL_FILE: &str = "vmlinuz";
+/// The ramdisk older builds kept. Sandboxes of new images start without one.
 const INITRD_FILE: &str = "initrd.img";
-/// How the kernel finds the root file system of the cloud image.
-const ROOT: &str = "LABEL=cloudimg-rootfs";
+/// The root file system of the cloud image. The kernel has the virtio disk
+/// and ext4 drivers built in, so it mounts this itself and no ramdisk is
+/// needed, which saves about 2 s per start. The measuring boot of the build
+/// starts the kernel this way, so an image that cannot is never kept.
+const ROOT: &str = "/dev/vda1";
 const BUILD_LOCK: &str = "the ubuntu image (a build of it is running)";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,12 +109,19 @@ impl BuildFiles {
         }
     }
 
-    fn temporary(&self) -> [&PathBuf; 4] {
-        [&self.disk, &self.seed, &self.sealed, &self.export]
+    /// Includes the ramdisk an older build of this image kept.
+    fn temporary(&self) -> [&PathBuf; 5] {
+        [
+            &self.disk,
+            &self.seed,
+            &self.sealed,
+            &self.export,
+            &self.initrd,
+        ]
     }
 
-    fn kept(&self) -> [&PathBuf; 2] {
-        [&self.kernel, &self.initrd]
+    fn kept(&self) -> [&PathBuf; 1] {
+        [&self.kernel]
     }
 
     /// Deletes what an earlier build left when it was killed.
@@ -471,7 +482,7 @@ pub fn build_ubuntu(
         sealed,
         export,
         kernel,
-        initrd,
+        initrd: _,
     } = &files;
     fs::copy(&download, disk).map_err(|e| Error::io("copying the downloaded system", e))?;
     let resize = ["resize", "-q"].map(OsStr::new);
@@ -507,16 +518,14 @@ pub fn build_ubuntu(
     };
     boot.run(&first_boot, install)
         .map_err(|error| with_log(error, &log))?;
-    for (name, to) in [(KERNEL_FILE, &kernel), (INITRD_FILE, &initrd)] {
-        copy_from_volume(export, name, to).map_err(|error| with_log(error, &log))?;
-    }
+    copy_from_volume(export, KERNEL_FILE, kernel).map_err(|error| with_log(error, &log))?;
 
     // The measuring boot starts the kernel the way every sandbox will, so
     // an image whose kernel does not start this way is never built.
     progress(BuildStage::Settle);
     let append = format!("root={ROOT} {}", crate::vm::KERNEL_ARGS);
     let settle_boot = BootExtras {
-        kernel: Some((kernel, initrd, &append)),
+        kernel: Some((kernel, None, &append)),
         ..BootExtras::default()
     };
     check_cancel(cancel)?;
@@ -543,7 +552,7 @@ pub fn build_ubuntu(
         disk_bytes,
         idle_used_kb,
         kernel: Some(KERNEL_FILE.to_string()),
-        initrd: Some(INITRD_FILE.to_string()),
+        initrd: None,
         root: Some(ROOT.to_string()),
         agent: Some(petribox_proto::VERSION),
         kind: None,
@@ -1047,9 +1056,11 @@ mod tests {
         assert!(copy > at("purge --autoremove -y ") && copy > at("update-grub"));
         assert!(copy < at("cloud-init.disabled"));
         let step = &steps[copy];
-        for file in ["/boot/vmlinuz", "/boot/initrd.img"] {
-            assert!(step.contains(file), "{file}");
-        }
+        assert!(step.contains("/boot/vmlinuz"));
+        assert!(
+            !step.contains("initrd"),
+            "sandboxes start without a ramdisk"
+        );
         assert!(step.contains("cp -L "), "the names in /boot are links");
         assert!(step.contains("umount"), "written out before power-off");
     }
