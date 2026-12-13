@@ -548,6 +548,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_build_removes_its_read_only_files_too() {
+        let d = tempfile::tempdir().unwrap();
+        let golden = d.path().join("golden.qcow2");
+        fs::write(&golden, "x").unwrap();
+        let mut read_only = fs::metadata(&golden).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&golden, read_only).unwrap();
+        {
+            let mut g = PartialImage::new(d.path());
+            g.keep(&golden);
+        }
+        assert!(
+            !golden.exists(),
+            "a sealed disk without a manifest stays behind"
+        );
+    }
+
+    #[test]
     fn committed_guard_writes_the_manifest() {
         let (_d, paths) = home();
         let dir = paths.image_dir(GuestOs::Ubuntu);

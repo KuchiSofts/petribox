@@ -275,6 +275,7 @@ impl QemuEngine {
             Ok((qmp, port, net)) => Ok(QemuVm {
                 reports_ready: !extras.image.no_agent,
                 no_shutdown: extras.no_shutdown,
+                found_off: false,
                 child,
                 _job: job,
                 qmp,
@@ -478,8 +479,16 @@ fn copy_writable(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What QEMU's last `SHUTDOWN` event said, as an end of the machine.
-fn end_reason(qmp_reason: Option<&str>) -> EndReason {
+/// QEMU run states after which the machine never runs again.
+pub(crate) const DEAD_STATES: [&str; 3] = ["internal-error", "guest-panicked", "io-error"];
+
+/// How the machine ended. `found_off`: QEMU was found waiting with the
+/// machine off and ended from here; only then does the guest's last
+/// `SHUTDOWN` reason explain the end.
+fn end_reason(found_off: bool, qmp_reason: Option<&str>) -> EndReason {
+    if !found_off {
+        return EndReason::Unknown;
+    }
     match qmp_reason {
         Some("guest-reset") => EndReason::Reset,
         Some("guest-shutdown") => EndReason::PowerOff,
@@ -491,6 +500,8 @@ pub struct QemuVm {
     reports_ready: bool,
     /// QEMU runs with `-no-shutdown`: a machine that is off is ended here.
     no_shutdown: bool,
+    /// The machine was found off, not crashed, before QEMU was ended.
+    found_off: bool,
     child: Child,
     _job: KillOnDropJob,
     qmp: QmpClient<UnixStream>,
@@ -575,7 +586,7 @@ impl Vm for QemuVm {
     }
 
     fn end_reason(&mut self) -> EndReason {
-        end_reason(self.qmp.shutdown_reason().as_deref())
+        end_reason(self.found_off, self.qmp.shutdown_reason().as_deref())
     }
 
     fn agent(&self) -> Option<Arc<dyn AgentHandle>> {
@@ -588,10 +599,15 @@ impl Vm for QemuVm {
             return Ok(ended);
         }
         // Reading the state also reads the SHUTDOWN event that came first.
-        if !self.run_state().is_ok_and(|state| state == "shutdown") {
+        let Ok(state) = self.run_state() else {
+            return Ok(None);
+        };
+        if state == "shutdown" {
+            self.found_off = true;
+        } else if !DEAD_STATES.contains(&state.as_str()) {
             return Ok(None);
         }
-        // The machine is off and nothing more runs in it.
+        // The machine is off or dead, and nothing more runs in it.
         let _ = self.qmp.execute("quit", None);
         let deadline = Instant::now() + QUIT_WAIT;
         while Instant::now() < deadline {
@@ -678,10 +694,20 @@ mod tests {
 
     #[test]
     fn only_a_guest_power_off_ends_an_install() {
-        assert_eq!(end_reason(Some("guest-reset")), EndReason::Reset);
-        assert_eq!(end_reason(Some("guest-shutdown")), EndReason::PowerOff);
-        assert_eq!(end_reason(Some("host-signal")), EndReason::Unknown);
-        assert_eq!(end_reason(None), EndReason::Unknown);
+        assert_eq!(end_reason(true, Some("guest-reset")), EndReason::Reset);
+        assert_eq!(
+            end_reason(true, Some("guest-shutdown")),
+            EndReason::PowerOff
+        );
+        assert_eq!(end_reason(true, Some("host-signal")), EndReason::Unknown);
+        assert_eq!(end_reason(true, None), EndReason::Unknown);
+        // A restart QEMU handled itself earlier does not explain a later
+        // crash: only a machine found off counts.
+        assert_eq!(end_reason(false, Some("guest-reset")), EndReason::Unknown);
+        assert_eq!(
+            end_reason(false, Some("guest-shutdown")),
+            EndReason::Unknown
+        );
     }
 
     #[test]
@@ -985,6 +1011,57 @@ mod tests {
         sleep(Duration::from_secs(2));
         assert_eq!(vm.try_wait_exit().unwrap(), None);
         vm.shutdown(ShutdownMode::Kill).unwrap();
+        run.remove().unwrap();
+    }
+
+    /// Types `line` again and again until QEMU ends, then says why.
+    fn type_until_ended(vm: &mut QemuVm, line: &str) -> EndReason {
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while vm.try_wait_exit().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the guest never ended");
+            sleep(Duration::from_secs(10));
+            if vm.try_wait_exit().unwrap().is_none() {
+                type_text(vm, line);
+            }
+        }
+        vm.end_reason()
+    }
+
+    /// A Windows install restarts by ending QEMU; the next start runs on the
+    /// same disk and firmware settings, and a power-off is still seen.
+    #[test]
+    #[ignore = "needs QEMU"]
+    fn real_windows_install_restart_ends_qemu_as_a_reset() {
+        use crate::image_custom::{self, CustomBuild};
+        let real = real("tcg");
+        let iso = real.paths.root.join("blank.iso");
+        fs::write(&iso, vec![0u8; 1 << 20]).unwrap();
+        let build = CustomBuild {
+            iso,
+            kind: SystemKind::Windows,
+            firmware: "uefi".into(),
+            disk_size: "1G".into(),
+        };
+        let prepared = image_custom::prepare(&real.engine.install, &real.paths, build).unwrap();
+        let overrides = petribox_core::config::Overrides {
+            cpus: Some(1),
+            memory: Some("512M".into()),
+            no_net: true,
+            headless: true,
+            ..Default::default()
+        };
+        let spec = petribox_core::config::resolve("custom", &overrides, 16).unwrap();
+        let run = RunDir::create(&real.paths).unwrap();
+        let install = &prepared.install;
+        let mut vm = real.engine.start_install(&spec, &run, install).unwrap();
+        assert_eq!(type_until_ended(&mut vm, "\nreset\n"), EndReason::Reset);
+        drop(vm);
+        let mut vm = real.engine.start_install(&spec, &run, install).unwrap();
+        assert_eq!(
+            type_until_ended(&mut vm, "\nreset -s\n"),
+            EndReason::PowerOff
+        );
+        drop(vm);
         run.remove().unwrap();
     }
 
