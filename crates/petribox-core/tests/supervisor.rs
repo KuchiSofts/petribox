@@ -50,6 +50,8 @@ struct FakeEngine {
     shutdowns: Arc<Mutex<Vec<ShutdownMode>>>,
     overlays: Arc<AtomicUsize>,
     vms_alive: Arc<AtomicUsize>,
+    /// The guest never reports in: a system without the Petribox agent.
+    silent: bool,
 }
 
 impl FakeEngine {
@@ -158,6 +160,10 @@ impl Vm for FakeVm {
 
     fn agent_version(&self) -> Option<u32> {
         self.reported.then_some(self.engine.agent).flatten()
+    }
+
+    fn reports_ready(&self) -> bool {
+        !self.engine.silent
     }
 
     fn agent(&self) -> Option<Arc<dyn AgentHandle>> {
@@ -711,6 +717,61 @@ fn a_copy_of_a_missing_file_is_an_io_error() {
         let gone = paths.root.join("gone.txt");
         let answer = copy_in(&paths.run().join(&id), &[gone], &mut |_, _| true);
         assert_eq!(answer.unwrap_err().code(), "io");
+    });
+}
+
+#[test]
+fn a_vm_without_an_agent_is_ready_at_once() {
+    let paths = setup();
+    let eng = FakeEngine {
+        silent: true,
+        ..Default::default()
+    };
+    while_running(&paths, &eng, spec(), || {
+        let started = Instant::now();
+        let id = wait_for_state(&paths, State::Ready);
+        assert!(started.elapsed() < 5 * SECOND, "no wait for a report");
+        let status = ask(&paths, &id, &Request::Status).unwrap();
+        assert_eq!(status.facts, None);
+        assert_eq!(status.agent, None);
+        assert!(status.start_ms.is_some());
+    });
+}
+
+#[test]
+fn agent_requests_to_a_vm_without_one_say_no_agent() {
+    let paths = setup();
+    let eng = FakeEngine {
+        silent: true,
+        ..Default::default()
+    };
+    while_running(&paths, &eng, spec(), || {
+        let id = wait_for_state(&paths, State::Ready);
+        let run = paths.run().join(&id);
+        let file = paths.root.join("x.txt");
+        fs::write(&file, "x").unwrap();
+        let req = RunRequest {
+            argv: vec!["true".into()],
+            cwd: None,
+            timeout_s: 60,
+            max_output: 1024,
+        };
+        let out = CopyOutRequest {
+            path: "data.bin".into(),
+            dest: paths.root.join("out"),
+            max_bytes: 1024,
+        };
+        let answers = [
+            stats(&run, SECOND).unwrap_err(),
+            copy_in(&run, &[file], &mut |_, _| true).unwrap_err(),
+            run_program(&run, &req, &mut |_| true).unwrap_err(),
+            copy_out(&run, &out, &mut |_| true).unwrap_err(),
+            proc_stats(&run, 1).unwrap_err(),
+        ];
+        for error in answers {
+            assert_eq!(error.code(), "no_agent", "{error}");
+            assert!(error.to_string().contains("no Petribox agent"), "{error}");
+        }
     });
 }
 

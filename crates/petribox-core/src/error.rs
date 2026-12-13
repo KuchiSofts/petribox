@@ -60,7 +60,7 @@ pub enum Error {
     OldAgent,
     /// The sandbox runs a system without the Petribox agent, such as one
     /// installed by hand from the user's own ISO.
-    #[error("This system has no Petribox agent, so {0} cannot reach it.")]
+    #[error("This system has no Petribox agent, so it cannot {0}.")]
     NoAgent(String),
     /// The person did not accept the license terms of the system to build.
     #[error(

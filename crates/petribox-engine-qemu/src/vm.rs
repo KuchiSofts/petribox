@@ -138,6 +138,8 @@ pub struct ImageBoot {
     pub windows_cpu: bool,
     /// The UEFI settings each sandbox starts from a copy of.
     pub vars: Option<PathBuf>,
+    /// The system has no Petribox agent, so it never reports in.
+    pub no_agent: bool,
 }
 
 /// Only the user's own images carry boot settings; the images Petribox
@@ -156,6 +158,7 @@ pub fn image_boot(image_dir: &Path, manifest: &ImageManifest) -> ImageBoot {
         firmware: Some(firmware),
         windows_cpu: manifest.kind == Some(SystemKind::Windows),
         vars: vars.is_file().then_some(vars),
+        no_agent: true,
     }
 }
 
@@ -256,6 +259,7 @@ impl QemuEngine {
             });
         match connected {
             Ok((qmp, port, net)) => Ok(QemuVm {
+                reports_ready: !extras.image.no_agent,
                 child,
                 _job: job,
                 qmp,
@@ -401,6 +405,7 @@ impl Engine for QemuEngine {
 }
 
 pub struct QemuVm {
+    reports_ready: bool,
     child: Child,
     _job: KillOnDropJob,
     qmp: QmpClient<UnixStream>,
@@ -471,6 +476,10 @@ impl Vm for QemuVm {
         self.port.agent_version()
     }
 
+    fn reports_ready(&self) -> bool {
+        self.reports_ready
+    }
+
     fn agent(&self) -> Option<Arc<dyn AgentHandle>> {
         self.agent.clone().map(|link| link as Arc<dyn AgentHandle>)
     }
@@ -539,6 +548,7 @@ mod tests {
         let boot = image_boot(d.path(), &custom_manifest("bios", None));
         assert_eq!(boot.firmware, Some(Firmware::Bios));
         assert!(!boot.windows_cpu);
+        assert!(boot.no_agent, "nothing in the user's own system reports in");
         assert_eq!(boot.vars, None);
     }
 

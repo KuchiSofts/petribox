@@ -66,6 +66,10 @@ fn starting_line(os: GuestOs, id: &str) -> String {
 fn ready_line(status: &Status) -> String {
     let seconds = status.start_ms.unwrap_or(0) as f64 / 1000.0;
     let Some(facts) = &status.facts else {
+        if status.os == GuestOs::Custom {
+            return "Started. This system has no Petribox agent, so its screen shows when it is ready."
+                .into();
+        }
         return format!("Ready in {seconds:.1} s.");
     };
     let cpus = match facts.cpus {
@@ -281,6 +285,22 @@ mod tests {
             agent: None,
             uptime_s: 0,
         }
+    }
+
+    #[test]
+    fn a_system_without_an_agent_does_not_claim_to_be_ready() {
+        let custom = Status {
+            os: GuestOs::Custom,
+            start_ms: Some(900),
+            ..status(State::Ready)
+        };
+        let text = progress_text(&custom, Mode::Attached);
+        assert!(
+            text.starts_with(
+                "Started. This system has no Petribox agent, so its screen shows when it is ready.\n"
+            ),
+            "{text}"
+        );
     }
 
     fn ready() -> Status {

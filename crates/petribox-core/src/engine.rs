@@ -71,6 +71,13 @@ pub trait Vm: Send {
         None
     }
 
+    /// Whether the guest says when it is ready. A system without the
+    /// Petribox agent, such as one the user installed by hand, never does;
+    /// it counts as ready once the engine runs.
+    fn reports_ready(&self) -> bool {
+        true
+    }
+
     /// A handle to the guest agent that other threads can use, once the
     /// agent has said hello.
     fn agent(&self) -> Option<Arc<dyn AgentHandle>> {
