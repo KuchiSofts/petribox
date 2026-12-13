@@ -11,7 +11,7 @@ The app already shows a notice when a newer release is out (step 2, #28). People
 - `petri update --check` says whether a newer release is out.
 - `petri update` installs it after the user answers yes. `--yes` skips the question.
 - Every file is checked against the release's `SHA256SUMS` before it is used.
-- The build attestation is checked with the GitHub CLI when it is installed.
+- The build attestation is checked with the GitHub CLI. Without it the update stops unless the user passes `--no-attestation`.
 - A failed or cancelled update leaves the old programs working.
 
 ## Non-goals
@@ -40,9 +40,10 @@ The app already shows a notice when a newer release is out (step 2, #28). People
 3. `releases/latest` on the GitHub API gives the tag. Drafts, pre-releases and tags that are not plain `vX.Y.Z` are ignored. A tag that is not newer than this build ends the command.
 4. `SHA256SUMS` comes from `https://github.com/KuchiSofts/petribox/releases/download/<tag>/`. All four program names must be in it with a 64-digit hex SHA-256.
 5. Each program downloads into `.update-<tag>` next to `petri.exe`, through `download_verified`. HTTPS only, and the hash is checked before the file is kept.
-6. If `gh` is on `PATH`, `gh attestation verify <file> --repo KuchiSofts/petribox --signer-workflow KuchiSofts/petribox/.github/workflows/release.yml` must pass for each file. If it fails, the update stops. If `gh` is missing, the command says the attestation was not checked and shows the command to check it by hand.
-7. Swap: for each file, the current one is renamed to `<name>.old`, then the new one is renamed into place. Windows allows renaming a running program. If a step fails, the files already moved go back.
-8. The staging folder is removed.
+6. `gh attestation verify <file> --repo KuchiSofts/petribox --signer-workflow KuchiSofts/petribox/.github/workflows/release.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners` must pass for each file. If `gh` is missing, the update stops before the question; `--no-attestation` skips the check. The checksum list comes from the same release, so on its own it only proves the download is complete.
+7. If a `.old` file from the last update cannot be removed (still running), the update stops before anything moves.
+8. Swap: for each file, the current one is renamed to `<name>.old`, then the new one is renamed into place. Windows allows renaming a running program. If a step fails, the files already moved go back.
+9. The staging folder is removed.
 
 ## Constraints
 

@@ -24,6 +24,18 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install && rustup show active-toolchain
+      - name: The tag matches the version in Cargo.toml
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # `petri update` compares the tag with the version a build reports.
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq "petribox-cli").version
+          if ("v$version" -cne $env:TAG) {
+            Write-Error "The tag $env:TAG does not match version $version in Cargo.toml."
+            exit 1
+          }
       - name: Tests
         run: cargo test --workspace
       - name: Build
