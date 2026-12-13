@@ -14,7 +14,7 @@ use crate::image_ubuntu::{
 };
 use crate::locate::{QemuInstall, WINDOWS_AGENT, agent_binary};
 use crate::seed::write_setup_stick;
-use crate::vm::{BootExtras, QemuEngine, QemuVm, qemu_img};
+use crate::vm::{BootExtras, DEAD_STATES, QemuEngine, QemuVm, qemu_img};
 use petribox_core::config::{Overrides, resolve};
 use petribox_core::fetch::{Digest, download_verified_until};
 use petribox_core::images::{ImageManifest, PartialImage, check_not_built, utc_timestamp};
@@ -176,9 +176,6 @@ fn whpx_crash(serial: &Path) -> Option<String> {
                 .to_string()
         })
 }
-
-/// Run states in which QEMU has stopped the machine for good.
-const DEAD_STATES: [&str; 3] = ["internal-error", "guest-panicked", "io-error"];
 
 /// How one start of the machine ended.
 #[derive(Debug, PartialEq)]

@@ -217,7 +217,8 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
 
     if !args.detach {
         let app = window.app.as_deref();
-        let (last, _) = run_attached(&paths, &engine, spec, started, args.json, app, None)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (last, _) = run_attached(&paths, &engine, spec, started, args.json, app, None, stop)?;
         if args.json {
             output::print_json(&last);
         }
@@ -241,7 +242,12 @@ pub fn run(args: &Args, started: Instant) -> Result<bool> {
 }
 
 /// Runs a sandbox, or with `install` an install, in this process until it
-/// closes. Returns its last status and whether the guest powered off.
+/// closes. Ctrl+C sets `stop`. Returns its last status and whether the
+/// guest powered off.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the two callers set different parts"
+)]
 pub fn run_attached(
     paths: &DataPaths,
     engine: &dyn Engine,
@@ -250,13 +256,13 @@ pub fn run_attached(
     json: bool,
     app: Option<&Path>,
     install: Option<Install>,
+    stop: Arc<AtomicBool>,
 ) -> Result<(Status, bool)> {
     let mode = if install.is_some() {
         Mode::Installing
     } else {
         Mode::Attached
     };
-    let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     // Ctrl+C, or closing the terminal, asks the sandbox to close. This
     // process stays alive until the cleanup is done.

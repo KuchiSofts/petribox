@@ -98,10 +98,12 @@ pub fn resolve_str(toml_text: &str, overrides: &Overrides, host_cpus: u32) -> Re
 }
 
 fn build(file: FileConfig, overrides: &Overrides, host_cpus: u32) -> Result<VmSpec> {
-    let os: GuestOs = file
-        .os
-        .parse()
-        .map_err(|()| Error::config("os", "expected ubuntu, windows11, windowsxp or android"))?;
+    let os: GuestOs = file.os.parse().map_err(|()| {
+        Error::config(
+            "os",
+            "expected ubuntu, windows11, windowsxp, android or custom",
+        )
+    })?;
     if !matches!(os, GuestOs::Ubuntu | GuestOs::Windows11 | GuestOs::Custom) {
         return Err(Error::UnsupportedOs(os));
     }

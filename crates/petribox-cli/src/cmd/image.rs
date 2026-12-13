@@ -70,15 +70,16 @@ pub struct CustomFlags {
     /// For custom: the installer ISO to install your own system from
     #[arg(long)]
     iso: Option<PathBuf>,
-    /// For custom: windows or other. Windows needs a different CPU setup
-    #[arg(long, default_value = "other")]
-    kind: String,
-    /// For custom: uefi, or bios for older systems
-    #[arg(long, default_value = "uefi")]
-    firmware: String,
-    /// For custom: the size of the new disk, such as 64G or 512M
-    #[arg(long, default_value = "64G")]
-    disk: String,
+    /// For custom: windows or other (the default). Windows needs a
+    /// different CPU and disk setup
+    #[arg(long)]
+    kind: Option<String>,
+    /// For custom: uefi (the default), or bios for older systems
+    #[arg(long)]
+    firmware: Option<String>,
+    /// For custom: the size of the new disk, such as 64G (the default) or 512M
+    #[arg(long)]
+    disk: Option<String>,
     /// For custom: the network during the install: internet, none or host
     #[arg(long)]
     net: Option<String>,
@@ -86,20 +87,34 @@ pub struct CustomFlags {
 
 /// The install the flags ask for: `None` for a system Petribox builds.
 fn custom_build(os: GuestOs, flags: &CustomFlags) -> Result<Option<CustomBuild>> {
+    let custom_only = flags.kind.is_some()
+        || flags.firmware.is_some()
+        || flags.disk.is_some()
+        || flags.net.is_some();
+    if os != GuestOs::Custom && custom_only {
+        return Err(Error::config(
+            "custom",
+            "--kind, --firmware, --disk and --net are only for custom",
+        ));
+    }
     match (os, &flags.iso) {
         (GuestOs::Custom, None) => Err(Error::config(
             "iso",
             "custom needs --iso <file>, the installer to install your own system from",
         )),
         (GuestOs::Custom, Some(iso)) => {
+            let firmware = flags.firmware.as_deref().unwrap_or("uefi");
+            let disk = flags.disk.as_deref().unwrap_or("64G");
             let kind = flags
                 .kind
+                .as_deref()
+                .unwrap_or("other")
                 .parse()
                 .map_err(|()| Error::config("kind", "expected windows or other"))?;
-            if !matches!(flags.firmware.as_str(), "uefi" | "bios") {
+            if !matches!(firmware, "uefi" | "bios") {
                 return Err(Error::config("firmware", "expected uefi or bios"));
             }
-            if !disk_size_ok(&flags.disk) {
+            if !disk_size_ok(disk) {
                 return Err(Error::config(
                     "disk",
                     "expected a size from 512M to 4096G, such as 64G",
@@ -108,8 +123,8 @@ fn custom_build(os: GuestOs, flags: &CustomFlags) -> Result<Option<CustomBuild>>
             Ok(Some(CustomBuild {
                 iso: iso.clone(),
                 kind,
-                firmware: flags.firmware.clone(),
-                disk_size: flags.disk.clone(),
+                firmware: firmware.to_string(),
+                disk_size: disk.to_string(),
             }))
         }
         (_, Some(_)) => Err(Error::config(
@@ -368,6 +383,18 @@ fn confirm_license(os: GuestOs, accepted: bool, json: bool) -> Result<()> {
     }
 }
 
+/// Whether an install that has ended is kept. Only a power-off from inside
+/// keeps it; a stop from here is a cancel, and any other end is a failure.
+fn install_outcome(powered_off: bool, stopped: bool) -> Result<()> {
+    match (powered_off, stopped) {
+        (true, _) => Ok(()),
+        (false, true) => Err(Error::Cancelled),
+        (false, false) => Err(Error::Engine(
+            "the install ended before the system shut itself down, so nothing was kept".into(),
+        )),
+    }
+}
+
 /// Installs the user's own system by hand in a window, then keeps it once
 /// the guest has shut down by itself.
 fn build_custom(build: CustomBuild, net: Option<&str>, json: bool) -> Result<bool> {
@@ -401,6 +428,7 @@ fn build_custom(build: CustomBuild, net: Option<&str>, json: bool) -> Result<boo
     let spec =
         petribox_core::config::resolve("custom", &overrides, petribox_core::os::host_cpus())?;
     let started = std::time::Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
     let (_, powered_off) = crate::cmd::run::run_attached(
         &paths,
         &engine,
@@ -409,19 +437,20 @@ fn build_custom(build: CustomBuild, net: Option<&str>, json: bool) -> Result<boo
         json,
         Some(&app),
         Some(prepared.install.clone()),
+        stop.clone(),
     )?;
-    if !powered_off {
+    if let Err(error) = install_outcome(powered_off, stop.load(Ordering::SeqCst)) {
         drop(prepared);
-        if !json {
+        if !json && error.code() == "cancelled" {
             output::say("The install was not saved. To keep a system, shut it down from inside.\n");
         }
-        return Err(Error::Cancelled);
+        return Err(error);
     }
-    let cancel = AtomicBool::new(false);
     if !json {
         output::say("Keeping your system ...\n");
     }
-    let image = image_custom::finish(&engine.install, &paths, prepared, &cancel)?;
+    // Ctrl+C still sets `stop`, which cancels the packing too.
+    let image = image_custom::finish(&engine.install, &paths, prepared, &stop)?;
     if json {
         output::print_json(&result_json(&image));
     } else {
@@ -588,11 +617,23 @@ mod tests {
     fn own(iso: Option<&str>) -> CustomFlags {
         CustomFlags {
             iso: iso.map(PathBuf::from),
-            kind: "other".into(),
-            firmware: "uefi".into(),
-            disk: "64G".into(),
+            kind: None,
+            firmware: None,
+            disk: None,
             net: None,
         }
+    }
+
+    #[test]
+    fn only_a_power_off_keeps_an_install() {
+        install_outcome(true, false).unwrap();
+        assert_eq!(
+            install_outcome(false, true).unwrap_err().code(),
+            "cancelled"
+        );
+        let ended = install_outcome(false, false).unwrap_err();
+        assert_eq!(ended.code(), "engine");
+        assert!(ended.to_string().contains("nothing was kept"), "{ended}");
     }
 
     #[test]
@@ -616,6 +657,17 @@ mod tests {
         assert!(custom_build(GuestOs::Ubuntu, &own(None)).unwrap().is_none());
         let error = custom_build(GuestOs::Windows11, &own(Some("a.iso"))).unwrap_err();
         assert!(error.to_string().contains("custom"), "{error}");
+        for set in [
+            |f: &mut CustomFlags| f.kind = Some("windows".into()),
+            |f: &mut CustomFlags| f.firmware = Some("bios".into()),
+            |f: &mut CustomFlags| f.disk = Some("64G".into()),
+            |f: &mut CustomFlags| f.net = Some("none".into()),
+        ] {
+            let mut flags = own(None);
+            set(&mut flags);
+            let error = custom_build(GuestOs::Ubuntu, &flags).unwrap_err();
+            assert!(error.to_string().contains("only for custom"), "{error}");
+        }
     }
 
     #[test]
@@ -625,19 +677,19 @@ mod tests {
             f(&mut flags);
             custom_build(GuestOs::Custom, &flags)
         };
-        assert!(with(|f| f.kind = "linux".into()).is_err());
-        assert!(with(|f| f.firmware = "coreboot".into()).is_err());
+        assert!(with(|f| f.kind = Some("linux".into())).is_err());
+        assert!(with(|f| f.firmware = Some("coreboot".into())).is_err());
         for bad in [
             "", "64", "G", "0G", "-1G", "+64G", "64T", "64 G", "99999G", "64é",
         ] {
             let mut flags = own(Some("a.iso"));
-            flags.disk = bad.into();
+            flags.disk = Some(bad.into());
             assert!(custom_build(GuestOs::Custom, &flags).is_err(), "{bad}");
         }
         let windows = with(|f| {
-            f.kind = "windows".into();
-            f.firmware = "bios".into();
-            f.disk = "512M".into();
+            f.kind = Some("windows".into());
+            f.firmware = Some("bios".into());
+            f.disk = Some("512M".into());
         })
         .unwrap()
         .unwrap();

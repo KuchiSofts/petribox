@@ -145,7 +145,9 @@ pub fn build_args(
             );
         }
     }
-    if files.disk_first {
+    // Windows setup has no virtio driver for the user's own Windows, so
+    // that disk is on the AHCI controller, for the install and every run.
+    if files.disk_first || files.windows_cpu {
         add(
             "-drive",
             format!(
@@ -153,7 +155,13 @@ pub fn build_args(
                 escape_path(files.disk)
             ),
         );
-        add("-device", "virtio-blk-pci,drive=hd0,bootindex=0".into());
+        let device = if files.windows_cpu {
+            "ide-hd,drive=hd0,bus=ide.5"
+        } else {
+            "virtio-blk-pci,drive=hd0"
+        };
+        let boot = if files.disk_first { ",bootindex=0" } else { "" };
+        add("-device", format!("{device}{boot}"));
     } else {
         add(
             "-drive",
@@ -182,7 +190,9 @@ pub fn build_args(
         add(
             "-drive",
             format!(
-                "if=none,id=cd{index},media=cdrom,readonly=on,file={}",
+                // A raw format: a file that QEMU probed as qcow2 could
+                // name a backing file on the host for the guest to read.
+                "if=none,id=cd{index},media=cdrom,readonly=on,format=raw,file={}",
                 escape_path(cd)
             ),
         );
@@ -360,6 +370,54 @@ mod tests {
     }
 
     #[test]
+    fn a_cd_image_is_never_probed_for_its_format() {
+        let iso = Path::new("C:/isos/my.iso");
+        let cds = [iso, iso];
+        let f = VmFiles {
+            cdroms: &cds,
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        let drives: Vec<_> = a.iter().filter(|x| x.contains("media=cdrom")).collect();
+        assert_eq!(drives.len(), 2, "{a:?}");
+        for drive in drives {
+            assert!(drive.contains(",format=raw,"), "{drive}");
+        }
+    }
+
+    #[test]
+    fn your_own_windows_gets_a_disk_its_setup_can_see() {
+        let own = VmFiles {
+            windows_cpu: true,
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &own, &tuning(), "t");
+        let disk = escape_path(files().disk);
+        assert!(
+            has(
+                &a,
+                "-drive",
+                &format!("if=none,id=hd0,format=qcow2,discard=unmap,file={disk}")
+            ),
+            "{a:?}"
+        );
+        assert!(has(&a, "-device", "ide-hd,drive=hd0,bus=ide.5"), "{a:?}");
+        let install = VmFiles {
+            disk_first: true,
+            ..own
+        };
+        let a = build_args(&q(), &spec(), &install, &tuning(), "t");
+        assert!(
+            has(&a, "-device", "ide-hd,drive=hd0,bus=ide.5,bootindex=0"),
+            "{a:?}"
+        );
+        assert!(
+            !a.iter().any(|x| x.contains("virtio-blk-pci,drive=hd0")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
     fn an_install_waits_at_a_power_off() {
         let f = VmFiles {
             no_shutdown: true,
@@ -463,13 +521,13 @@ mod tests {
         assert!(has(
             &a,
             "-drive",
-            "if=none,id=cd0,media=cdrom,readonly=on,file=D/win11.iso"
+            "if=none,id=cd0,media=cdrom,readonly=on,format=raw,file=D/win11.iso"
         ));
         assert!(has(&a, "-device", "ide-cd,drive=cd0,bus=ide.0"));
         assert!(has(
             &a,
             "-drive",
-            "if=none,id=cd1,media=cdrom,readonly=on,file=D/virtio-win.iso"
+            "if=none,id=cd1,media=cdrom,readonly=on,format=raw,file=D/virtio-win.iso"
         ));
         assert!(has(&a, "-device", "ide-cd,drive=cd1,bus=ide.1"));
         assert!(has(

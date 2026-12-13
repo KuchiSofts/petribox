@@ -200,10 +200,12 @@ pub fn finish(
     // Both stay only if the manifest is written; a failure deletes them.
     partial.keep(&golden);
     partial.keep(&vars);
-    let disk_bytes = seal(q, &files.disk, &files.sealed, &golden, cancel)?;
+    // The golden disk comes last, just before the manifest: on its own it
+    // would pass for an image.
     if files.vars.is_file() {
         keep_read_only(&files.vars, &vars)?;
     }
+    let disk_bytes = seal(q, &files.disk, &files.sealed, &golden, cancel)?;
     let manifest = manifest(&build, sha256, disk_bytes, SystemTime::now());
     partial.commit(&manifest)?;
     Ok(manifest)
