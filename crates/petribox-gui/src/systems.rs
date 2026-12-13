@@ -18,6 +18,8 @@ pub enum CardState {
         download_mb: u64,
         minutes: u64,
     },
+    /// Installs from the user's own `.iso` file rather than downloading.
+    NeedsIso,
     SettingUp(Progress),
     Ready {
         disk_gb: f64,
@@ -70,6 +72,13 @@ pub fn catalog(images: &[ImageManifest]) -> Vec<SystemCard> {
         WINDOWS11_DOWNLOAD_MB,
         WINDOWS11_SETUP_MINUTES,
     );
+    let custom = match images.iter().find(|m| m.os == GuestOs::Custom) {
+        Some(image) => CardState::Ready {
+            disk_gb: image.disk_bytes as f64 / (1u64 << 30) as f64,
+            idle_mb: image.idle_used_kb / 1024,
+        },
+        None => CardState::NeedsIso,
+    };
     let soon = |key, title, note, issue| SystemCard {
         key,
         title,
@@ -92,9 +101,15 @@ pub fn catalog(images: &[ImageManifest]) -> Vec<SystemCard> {
             state: windows11,
             issue: None,
         },
+        SystemCard {
+            key: "custom",
+            title: "Your own system",
+            note: None,
+            state: custom,
+            issue: None,
+        },
         soon("windowsxp", "Windows XP", Some("Your own media"), 5),
         soon("android", "Android", None, 7),
-        soon("own", "Your own image", None, 6),
     ]
 }
 
@@ -143,8 +158,23 @@ mod tests {
         .unwrap()
     }
 
+    fn custom_image() -> ImageManifest {
+        serde_json::from_value(serde_json::json!({
+            "os": "custom",
+            "release": "alpine-3.21.iso",
+            "source_url": "file:alpine-3.21.iso",
+            "source_sha256": "0",
+            "built_utc": "2026-12-13T00:00:00Z",
+            "firmware": "uefi",
+            "disk_bytes": 4_294_967_296u64,
+            "idle_used_kb": 0u64,
+            "kind": "other"
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn ubuntu_and_windows11_are_live_and_the_others_link_their_issue() {
+    fn ubuntu_windows11_and_custom_are_live_and_the_others_link_their_issue() {
         let cards = catalog(&[]);
         let keys: Vec<_> = cards.iter().map(|c| (c.key, c.issue)).collect();
         assert_eq!(
@@ -152,9 +182,9 @@ mod tests {
             [
                 ("ubuntu", None),
                 ("windows11", None),
+                ("custom", None),
                 ("windowsxp", Some(5)),
                 ("android", Some(7)),
-                ("own", Some(6))
             ]
         );
         assert_eq!(
@@ -171,13 +201,14 @@ mod tests {
                 minutes: 60
             }
         );
-        assert!(cards[2..].iter().all(|c| c.state == CardState::ComingSoon));
-        assert_eq!(cards[2].note, Some("Your own media"));
+        assert_eq!(cards[2].state, CardState::NeedsIso);
+        assert!(cards[3..].iter().all(|c| c.state == CardState::ComingSoon));
+        assert_eq!(cards[3].note, Some("Your own media"));
     }
 
     #[test]
     fn a_built_image_makes_its_card_ready() {
-        let cards = catalog(&[ubuntu_image(), windows11_image()]);
+        let cards = catalog(&[ubuntu_image(), windows11_image(), custom_image()]);
         let CardState::Ready { disk_gb, idle_mb } = cards[0].state else {
             panic!("{:?}", cards[0].state)
         };
@@ -188,6 +219,11 @@ mod tests {
         };
         assert_eq!(format!("{disk_gb:.1}"), "10.0");
         assert_eq!(idle_mb, 2700);
+        let CardState::Ready { disk_gb, idle_mb } = cards[2].state else {
+            panic!("{:?}", cards[2].state)
+        };
+        assert_eq!(format!("{disk_gb:.1}"), "4.0");
+        assert_eq!(idle_mb, 0);
     }
 
     #[test]

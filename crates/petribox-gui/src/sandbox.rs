@@ -63,6 +63,9 @@ pub enum Out {
     PickCopyOutFolder,
 }
 
+/// Shown at the top of the sandbox window while installing a user's own ISO.
+pub const INSTALLING_NOTICE: &str = "Installing your own system. Shut it down from inside when it is set up; Petribox then keeps it.";
+
 pub struct Sandbox {
     pub system: String,
     pub id: Option<String>,
@@ -71,6 +74,10 @@ pub struct Sandbox {
     pub role: Role,
     pub phase: Phase,
     pub network: NetworkMode,
+    /// False for `custom` sandboxes, which have no Petribox guest agent.
+    pub has_agent: bool,
+    /// True while installing the user's own system from an ISO.
+    pub installing: bool,
     pub usage: Option<Usage>,
     pub display: Option<Display>,
     pub devtools: DevTools,
@@ -107,6 +114,8 @@ impl Sandbox {
                 since: Instant::now(),
             },
             network,
+            has_agent: system != "custom",
+            installing: false,
             usage: None,
             display: None,
             devtools: DevTools::new(),
@@ -124,7 +133,7 @@ impl Sandbox {
 
     /// Copies `paths` onto the guest's Desktop.
     pub fn copy_in(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        if paths.is_empty() {
+        if paths.is_empty() || !self.has_agent {
             return;
         }
         if matches!(&self.copy, Some(job) if matches!(job.state, CopyState::Copying { .. })) {
@@ -176,6 +185,9 @@ impl Sandbox {
 
     /// The window title: `Petribox - Ubuntu 26.04 (<name or id>)`.
     pub fn title(&self) -> String {
+        if self.installing {
+            return "Petribox - Installing your own system".into();
+        }
         let system = crate::systems::title_of(&self.system);
         match self.name.as_deref().or(self.id.as_deref()) {
             Some(label) => format!("Petribox - {system} ({label})"),
@@ -218,16 +230,21 @@ impl Sandbox {
             )
             .show(ui, |ui| {
                 let bar = Bar {
-                    usage: self.usage,
+                    usage: self.has_agent.then_some(self.usage).flatten(),
                     network: self.network,
                     actual_size: &mut self.actual_size,
                     fullscreen: self.fullscreen,
-                    tools_open: self.devtools.open,
-                    can_tools: self.devtools.available() && self.phase == Phase::Running,
+                    has_agent: self.has_agent,
+                    tools_open: self.has_agent && self.devtools.open,
+                    can_tools: self.has_agent
+                        && self.devtools.available()
+                        && self.phase == Phase::Running,
                     screen: screen_up,
                     resolution,
                     saved_name: self.name.as_deref(),
-                    can_copy: self.copier.is_some() && self.phase == Phase::Running,
+                    can_copy: self.has_agent
+                        && self.copier.is_some()
+                        && self.phase == Phase::Running,
                     copy: self.copy.as_ref().map(|job| &job.state),
                 };
                 match bar.ui(ui) {
@@ -256,7 +273,20 @@ impl Sandbox {
                     None => {}
                 }
             });
-        if self.devtools.open
+        if self.installing {
+            egui::Panel::top("installing notice")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.accent_bg)
+                        .stroke(Stroke::new(1.0, p.accent))
+                        .inner_margin(Margin::symmetric(12, 6)),
+                )
+                .show(ui, |ui| {
+                    ui.label(RichText::new(INSTALLING_NOTICE).strong().color(p.text));
+                });
+        }
+        if self.has_agent
+            && self.devtools.open
             && let Some(DevOut::PickCopyOutFolder) =
                 self.devtools.ui(ui, p, self.phase == Phase::Running)
         {
@@ -504,7 +534,7 @@ impl Sandbox {
 
     /// While files are dragged over the window.
     fn drop_overlay(&self, ui: &mut egui::Ui, p: Palette) {
-        if !ui.input(|i| !i.raw.hovered_files.is_empty()) {
+        if !self.has_agent || !ui.input(|i| !i.raw.hovered_files.is_empty()) {
             return;
         }
         let rect = ui.max_rect();
@@ -1022,5 +1052,24 @@ mod tests {
         h.get_by_label("Browse...").click();
         h.run_steps(2);
         assert!(h.state().1.contains(&Out::PickCopyOutFolder));
+    }
+
+    #[test]
+    fn custom_sandbox_hides_agent_tools_and_shows_installing_line() {
+        let mut s = Sandbox::new("custom", Role::Viewer, NetworkMode::Internet);
+        s.id = Some("ab12cd34".into());
+        s.phase = Phase::Running;
+        s.installing = true;
+        assert!(!s.has_agent);
+        assert_eq!(s.title(), "Petribox - Installing your own system");
+
+        let h = harness(s);
+        h.get_by_label(INSTALLING_NOTICE);
+        assert!(h.query_by_label("Copy in").is_none());
+        assert!(h.query_by_label("Copy out").is_none());
+        assert!(h.query_by_label("Tools").is_none());
+        // Screenshot and Keys still work for custom sandboxes.
+        h.get_by_label("Screenshot");
+        h.get_by_label("Keys");
     }
 }

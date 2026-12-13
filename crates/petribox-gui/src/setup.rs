@@ -3,18 +3,35 @@
 //! window hears about them through a channel and draws again at most ten
 //! times a second while one runs.
 
+use crate::session;
 use eframe::egui;
 use petribox_core::Error;
+use petribox_core::config::{Overrides, resolve};
 use petribox_core::paths::{DataPaths, scrub};
-use petribox_core::spec::GuestOs;
+use petribox_core::spec::{GuestOs, NetworkMode, SystemKind};
+use petribox_core::supervisor::{Supervise, supervise};
 use petribox_engine_qemu::host_check;
+use petribox_engine_qemu::image_custom::{self, CustomBuild};
 use petribox_engine_qemu::image_ubuntu::{BuildStage, build_ubuntu};
 use petribox_engine_qemu::image_windows::build_windows11;
 use petribox_engine_qemu::locate;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+
+/// Options chosen in the "Install your own system" dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomInstallOptions {
+    pub iso: PathBuf,
+    pub kind: SystemKind,
+    /// `uefi` or `bios`.
+    pub firmware: String,
+    /// Virtual disk size such as `64G`.
+    pub disk_size: String,
+    pub network: NetworkMode,
+}
 
 /// At most this many progress messages a second reach the window.
 const REPORT_EVERY: Duration = Duration::from_millis(100);
@@ -25,6 +42,8 @@ pub enum JobKind {
     Whp,
     /// Builds the image of the system with this key.
     Image(String),
+    /// Installs the user's own system from an `.iso` file.
+    InstallCustom(CustomInstallOptions),
     /// Removes and rebuilds the image of the system with this key.
     RebuildImage(String),
     /// Removes the image of the system with this key.
@@ -38,6 +57,7 @@ impl JobKind {
     pub fn image_key(&self) -> Option<&str> {
         match self {
             JobKind::Image(k) | JobKind::RebuildImage(k) | JobKind::RemoveImage(k) => Some(k),
+            JobKind::InstallCustom(_) => Some("custom"),
             _ => None,
         }
     }
@@ -247,16 +267,18 @@ pub fn clean_setup_leftovers(paths: &DataPaths) {
     use petribox_core::spec::GuestOs;
     use petribox_core::supervisor::lock_sandbox;
 
-    const TEMP_FILES: [&str; 5] = [
+    const TEMP_FILES: [&str; 7] = [
         "disk.partial.qcow2",
         "seed.img",
         "setup.img",
+        "install.qcow2",
+        "install-vars.fd",
         "disk.sealed.qcow2",
         "export.img",
     ];
     const UNCOMMITTED_FILES: [&str; 2] = ["vmlinuz", "initrd.img"];
 
-    for os in [GuestOs::Ubuntu, GuestOs::Windows11] {
+    for os in [GuestOs::Ubuntu, GuestOs::Windows11, GuestOs::Custom] {
         let dir = paths.image_dir(os);
         if !dir.is_dir() {
             continue;
@@ -282,6 +304,7 @@ fn first_stage(kind: &JobKind) -> &'static str {
         JobKind::Qemu => "Downloading QEMU",
         JobKind::Whp => "Waiting for Windows' permission",
         JobKind::Image(_) | JobKind::RebuildImage(_) => "Getting ready",
+        JobKind::InstallCustom(_) => "Checking the ISO",
         JobKind::RemoveImage(_) => "Removing image",
         JobKind::ResetSandbox(_) => "Deleting saved sandbox",
     }
@@ -337,12 +360,110 @@ fn work(kind: &JobKind, paths: &DataPaths, report: &mut Reporter, cancel: &Atomi
             }
             build_image_job(os, paths, report, cancel)
         }
+        JobKind::InstallCustom(opts) => install_custom_job(opts, paths, report, cancel),
         JobKind::Image(key) => match key.parse::<GuestOs>() {
             Ok(os @ (GuestOs::Ubuntu | GuestOs::Windows11)) => {
                 build_image_job(os, paths, report, cancel)
             }
             _ => Outcome::Failed(format!("{key} cannot be set up yet.")),
         },
+    }
+}
+
+fn install_custom_job(
+    opts: &CustomInstallOptions,
+    paths: &DataPaths,
+    report: &mut Reporter,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let engine = match host_check::engine(paths, &|k| std::env::var(k).ok()) {
+        Ok(engine) => engine,
+        Err(e) => return failed(&e),
+    };
+    report.report("Checking the ISO", "", None);
+    let build = CustomBuild {
+        iso: opts.iso.clone(),
+        kind: opts.kind,
+        firmware: opts.firmware.clone(),
+        disk_size: opts.disk_size.clone(),
+    };
+    let prepared = match image_custom::prepare(&engine.install, paths, build) {
+        Ok(prepared) => prepared,
+        Err(e) => return failed(&e),
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Outcome::Cancelled;
+    }
+    let overrides = Overrides {
+        net: Some(opts.network),
+        ..Overrides::default()
+    };
+    let spec = match resolve("custom", &overrides, petribox_core::os::host_cpus()) {
+        Ok(spec) => spec,
+        Err(e) => return failed(&e),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let powered_off = Arc::new(AtomicBool::new(false));
+    // Mirror the job's cancel flag into the supervisor's stop flag.
+    let forward_stop = stop.clone();
+    let cancel_done = Arc::new(AtomicBool::new(false));
+    let cancel_done_thread = cancel_done.clone();
+    // SAFETY-free polling thread so clicking Cancel in the picker stops the install VM.
+    let cancel_poll = std::thread::scope(|scope| {
+        let _watcher = scope.spawn(move || {
+            while !cancel_done_thread.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) {
+                    forward_stop.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        report.report(
+            "Installing your own system",
+            "Shut it down from inside when it is set up",
+            None,
+        );
+        let mut opened = false;
+        let run = supervise(
+            Supervise {
+                engine: &engine,
+                paths,
+                spec,
+                started: Instant::now(),
+                ready_timeout: petribox_core::supervisor::READY_TIMEOUT,
+                stop: stop.clone(),
+                install: Some(prepared.install.clone()),
+                powered_off: powered_off.clone(),
+            },
+            &mut |status| {
+                if !opened && status.display.is_some() {
+                    opened = true;
+                    let _ = session::open_window(&session::view_command(&status.id));
+                }
+            },
+        );
+        cancel_done.store(true, Ordering::SeqCst);
+        run
+    });
+    if let Err(e) = cancel_poll {
+        return failed(&e);
+    }
+    if !powered_off.load(Ordering::SeqCst) {
+        drop(prepared);
+        return if cancel.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
+            Outcome::Cancelled
+        } else {
+            Outcome::Failed(
+                "The install was not saved. To keep a system, shut it down from inside.".into(),
+            )
+        };
+    }
+    report.report("Keeping your system", "Packing the disk image", None);
+    match image_custom::finish(&engine.install, paths, prepared, cancel) {
+        Ok(_) => Outcome::Done("Your own system is ready.".into()),
+        Err(Error::Cancelled) => Outcome::Cancelled,
+        Err(e) => failed(&e),
     }
 }
 
