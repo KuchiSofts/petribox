@@ -6,18 +6,18 @@ use crate::locate::QemuInstall;
 use crate::qmp::QmpClient;
 use crate::ready::GuestPort;
 use petribox_core::engine::{AgentHandle, Capabilities, Engine, GuestFacts, ShutdownMode, Vm};
-use petribox_core::images::{BootFiles, boot_files, load_manifest};
+use petribox_core::images::{BootFiles, ImageManifest, boot_files, load_manifest};
 use petribox_core::os::{self, KillOnDropJob, UnixStream};
 use petribox_core::paths::DataPaths;
 use petribox_core::rundir::RunDir;
-use petribox_core::spec::{NetworkMode, VmSpec};
+use petribox_core::spec::{GuestOs, NetworkMode, SystemKind, VmSpec};
 use petribox_core::{Error, Result};
 use petribox_net::policy::Policy;
 use petribox_net::tcp::SystemConnector;
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,6 +123,40 @@ pub struct BootExtras<'a> {
     /// guest's processors properly, so a Windows build starts a new QEMU
     /// for each restart instead.
     pub no_reboot: bool,
+    /// What the image itself asks for.
+    pub image: ImageBoot,
+}
+
+/// The UEFI settings an install leaves behind, kept beside the user's own
+/// image so that the boot entry its installer wrote is still there.
+pub const VARS_FILE: &str = "vars.fd";
+
+/// How an image wants to be started, beyond the engine's own settings.
+#[derive(Debug, Default, PartialEq)]
+pub struct ImageBoot {
+    pub firmware: Option<Firmware>,
+    pub windows_cpu: bool,
+    /// The UEFI settings each sandbox starts from a copy of.
+    pub vars: Option<PathBuf>,
+}
+
+/// Only the user's own images carry boot settings; the images Petribox
+/// builds start with the engine's.
+pub fn image_boot(image_dir: &Path, manifest: &ImageManifest) -> ImageBoot {
+    if manifest.os != GuestOs::Custom {
+        return ImageBoot::default();
+    }
+    let firmware = if manifest.firmware == "bios" {
+        Firmware::Bios
+    } else {
+        Firmware::Uefi
+    };
+    let vars = image_dir.join(VARS_FILE);
+    ImageBoot {
+        firmware: Some(firmware),
+        windows_cpu: manifest.kind == Some(SystemKind::Windows),
+        vars: vars.is_file().then_some(vars),
+    }
 }
 
 impl QemuEngine {
@@ -156,10 +190,18 @@ impl QemuEngine {
         let (qmp_sock, agent_sock) = (run.socket("qmp")?, run.socket("agent")?);
         let (vnc_sock, net_sock) = (run.socket("vnc")?, run.socket("net")?);
         let (serial_log, log_path) = (at(SERIAL_LOG), at(LOG_FILE));
-        let vars = match self.tuning.firmware {
+        let tuning = Tuning {
+            firmware: extras.image.firmware.unwrap_or(self.tuning.firmware),
+            ..self.tuning.clone()
+        };
+        let vars = match tuning.firmware {
             Firmware::Uefi if extras.kernel.is_none() => {
-                let vars = at("vars.fd");
-                fs::copy(self.install.firmware_vars_template(), &vars)
+                let vars = at(VARS_FILE);
+                let template = match &extras.image.vars {
+                    Some(own) => own.clone(),
+                    None => self.install.firmware_vars_template(),
+                };
+                fs::copy(template, &vars)
                     .map_err(|e| Error::io("copying the firmware settings", e))?;
                 Some(vars)
             }
@@ -179,6 +221,7 @@ impl QemuEngine {
             cdroms: extras.cdroms,
             setup_stick: extras.setup_stick,
             no_reboot: extras.no_reboot,
+            windows_cpu: extras.image.windows_cpu,
         };
         let title = format!("petribox {} {}", spec.os, run.id);
         let log = File::create(&log_path).map_err(|e| Error::io(CONTEXT, e))?;
@@ -186,13 +229,7 @@ impl QemuEngine {
 
         let mut command = os::quiet_command(&self.install.system());
         command
-            .args(build_args(
-                &self.install,
-                spec,
-                &files,
-                &self.tuning,
-                &title,
-            ))
+            .args(build_args(&self.install, spec, &files, &tuning, &title))
             .stdout(log)
             .stderr(log_too);
         os::own_process_group(&mut command);
@@ -351,8 +388,12 @@ impl Engine for QemuEngine {
         let kernel = boot
             .as_ref()
             .map(|(f, append)| (f.kernel.as_path(), f.initrd.as_path(), append.as_str()));
+        let image = load_manifest(&self.paths, spec.os)?
+            .map(|m| image_boot(&self.paths.image_dir(spec.os), &m))
+            .unwrap_or_default();
         let extras = BootExtras {
             kernel,
+            image,
             ..BootExtras::default()
         };
         Ok(Box::new(self.start(spec, run, disk, &extras)?))
@@ -479,6 +520,55 @@ impl Vm for QemuVm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn custom_manifest(firmware: &str, kind: Option<SystemKind>) -> ImageManifest {
+        let mut value = serde_json::json!({
+            "os": "custom", "release": "my.iso", "source_url": "file:my.iso",
+            "source_sha256": "s", "built_utc": "t", "firmware": firmware,
+            "disk_bytes": 1, "idle_used_kb": 0
+        });
+        if let Some(kind) = kind {
+            value["kind"] = serde_json::to_value(kind).unwrap();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_bios_image_boots_without_uefi() {
+        let d = tempfile::tempdir().unwrap();
+        let boot = image_boot(d.path(), &custom_manifest("bios", None));
+        assert_eq!(boot.firmware, Some(Firmware::Bios));
+        assert!(!boot.windows_cpu);
+        assert_eq!(boot.vars, None);
+    }
+
+    #[test]
+    fn a_windows_kind_gets_the_windows_cpu() {
+        let d = tempfile::tempdir().unwrap();
+        let boot = image_boot(
+            d.path(),
+            &custom_manifest("uefi", Some(SystemKind::Windows)),
+        );
+        assert_eq!(boot.firmware, Some(Firmware::Uefi));
+        assert!(boot.windows_cpu);
+    }
+
+    #[test]
+    fn an_image_with_its_own_firmware_settings_starts_from_them() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("vars.fd"), b"entries").unwrap();
+        let boot = image_boot(d.path(), &custom_manifest("uefi", None));
+        assert_eq!(boot.vars, Some(d.path().join("vars.fd")));
+    }
+
+    #[test]
+    fn images_petribox_builds_keep_the_engine_settings() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("vars.fd"), b"stray").unwrap();
+        let mut ubuntu = custom_manifest("bios", Some(SystemKind::Windows));
+        ubuntu.os = GuestOs::Ubuntu;
+        assert_eq!(image_boot(d.path(), &ubuntu), ImageBoot::default());
+    }
     use crate::locate;
     use petribox_core::paths::DataPaths;
     use std::process::{Command, Stdio};

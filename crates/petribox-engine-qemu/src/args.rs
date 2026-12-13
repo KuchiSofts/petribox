@@ -64,6 +64,9 @@ pub struct VmFiles<'a> {
     pub setup_stick: Option<&'a Path>,
     /// A restart of the guest ends QEMU in place of resetting the machine.
     pub no_reboot: bool,
+    /// The guest is Windows, whatever `spec.os` says: the user's own
+    /// Windows image.
+    pub windows_cpu: bool,
 }
 
 /// QEMU splits option values at commas. A doubled comma stands for one.
@@ -95,7 +98,8 @@ pub fn build_args(
     // as soon as the installed system starts. XSAVE is hidden too: with it,
     // QEMU logs "failed to get xsave state" and the guest dies the same way
     // on its first start after setup.
-    let cpu = if spec.os == GuestOs::Windows11 && tuning.accel == "whpx" {
+    let windows = spec.os == GuestOs::Windows11 || files.windows_cpu;
+    let cpu = if windows && tuning.accel == "whpx" {
         format!("{},-vmx,-xsave", tuning.cpu_base)
     } else {
         tuning.cpu_base.clone()
@@ -280,6 +284,7 @@ mod tests {
             cdroms: &[],
             setup_stick: None,
             no_reboot: false,
+            windows_cpu: false,
         }
     }
 
@@ -321,6 +326,18 @@ mod tests {
         assert!(a.iter().any(|x| x == "-no-reboot"));
         let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
         assert!(!plain.iter().any(|x| x == "-no-reboot"));
+    }
+
+    #[test]
+    fn a_windows_kind_hides_vmx_and_xsave() {
+        let custom = petribox_core::config::resolve("custom", &Default::default(), 16).unwrap();
+        assert!(has(&args(&custom, &tuning()), "-cpu", "host"));
+        let f = VmFiles {
+            windows_cpu: true,
+            ..files()
+        };
+        let a = build_args(&q(), &custom, &f, &tuning(), "t");
+        assert!(has(&a, "-cpu", "host,-vmx,-xsave"), "{a:?}");
     }
 
     #[test]
@@ -621,6 +638,7 @@ mod tests {
             cdroms: &[Path::new("a,b/cd")],
             setup_stick: Some(Path::new("a,b/stick")),
             no_reboot: false,
+            windows_cpu: false,
         };
         let install = QemuInstall {
             dir: "q,q".into(),
@@ -727,6 +745,7 @@ mod tests {
             cdroms: &cdroms,
             setup_stick: Some(&stick),
             no_reboot: true,
+            windows_cpu: false,
         };
         let mut s = spec();
         s.headless = true;
