@@ -8,6 +8,10 @@ use petribox_core::spec::GuestOs;
 pub const UBUNTU_DOWNLOAD_MB: u64 = 845;
 pub const UBUNTU_SETUP_MINUTES: u64 = 7;
 
+/// What "Download and set up" costs for Windows 11 (8.2 GB ISO + 837 MB drivers).
+pub const WINDOWS11_DOWNLOAD_MB: u64 = 9_000;
+pub const WINDOWS11_SETUP_MINUTES: u64 = 60;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum CardState {
     NotSetUp {
@@ -39,18 +43,33 @@ pub struct SystemCard {
     pub issue: Option<u32>,
 }
 
-/// Every system, with Ubuntu's state taken from the images that are built.
-pub fn catalog(images: &[ImageManifest]) -> Vec<SystemCard> {
-    let ubuntu = match images.iter().find(|m| m.os == GuestOs::Ubuntu) {
+fn state_for(images: &[ImageManifest], os: GuestOs, download_mb: u64, minutes: u64) -> CardState {
+    match images.iter().find(|m| m.os == os) {
         Some(image) => CardState::Ready {
             disk_gb: image.disk_bytes as f64 / (1u64 << 30) as f64,
             idle_mb: image.idle_used_kb / 1024,
         },
         None => CardState::NotSetUp {
-            download_mb: UBUNTU_DOWNLOAD_MB,
-            minutes: UBUNTU_SETUP_MINUTES,
+            download_mb,
+            minutes,
         },
-    };
+    }
+}
+
+/// Every system, with live systems' states taken from the images that are built.
+pub fn catalog(images: &[ImageManifest]) -> Vec<SystemCard> {
+    let ubuntu = state_for(
+        images,
+        GuestOs::Ubuntu,
+        UBUNTU_DOWNLOAD_MB,
+        UBUNTU_SETUP_MINUTES,
+    );
+    let windows11 = state_for(
+        images,
+        GuestOs::Windows11,
+        WINDOWS11_DOWNLOAD_MB,
+        WINDOWS11_SETUP_MINUTES,
+    );
     let soon = |key, title, note, issue| SystemCard {
         key,
         title,
@@ -66,7 +85,13 @@ pub fn catalog(images: &[ImageManifest]) -> Vec<SystemCard> {
             state: ubuntu,
             issue: None,
         },
-        soon("windows11", "Windows 11", None, 4),
+        SystemCard {
+            key: "windows11",
+            title: "Windows 11",
+            note: None,
+            state: windows11,
+            issue: None,
+        },
         soon("windowsxp", "Windows XP", Some("Your own media"), 5),
         soon("android", "Android", None, 7),
         soon("own", "Your own image", None, 6),
@@ -104,15 +129,29 @@ mod tests {
         .unwrap()
     }
 
+    fn windows11_image() -> ImageManifest {
+        serde_json::from_value(serde_json::json!({
+            "os": "windows11",
+            "release": "11 Enterprise Evaluation 26H2",
+            "source_url": "https://go.microsoft.com/fwlink/?LinkId=2382600",
+            "source_sha256": "0",
+            "built_utc": "2026-12-12T00:00:00Z",
+            "firmware": "uefi",
+            "disk_bytes": 10_737_418_240u64,
+            "idle_used_kb": 2_764_800u64
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn ubuntu_is_live_and_the_others_link_their_issue() {
+    fn ubuntu_and_windows11_are_live_and_the_others_link_their_issue() {
         let cards = catalog(&[]);
         let keys: Vec<_> = cards.iter().map(|c| (c.key, c.issue)).collect();
         assert_eq!(
             keys,
             [
                 ("ubuntu", None),
-                ("windows11", Some(4)),
+                ("windows11", None),
                 ("windowsxp", Some(5)),
                 ("android", Some(7)),
                 ("own", Some(6))
@@ -125,18 +164,30 @@ mod tests {
                 minutes: 7
             }
         );
-        assert!(cards[1..].iter().all(|c| c.state == CardState::ComingSoon));
+        assert_eq!(
+            cards[1].state,
+            CardState::NotSetUp {
+                download_mb: 9_000,
+                minutes: 60
+            }
+        );
+        assert!(cards[2..].iter().all(|c| c.state == CardState::ComingSoon));
         assert_eq!(cards[2].note, Some("Your own media"));
     }
 
     #[test]
     fn a_built_image_makes_its_card_ready() {
-        let cards = catalog(&[ubuntu_image()]);
+        let cards = catalog(&[ubuntu_image(), windows11_image()]);
         let CardState::Ready { disk_gb, idle_mb } = cards[0].state else {
             panic!("{:?}", cards[0].state)
         };
         assert_eq!(format!("{disk_gb:.1}"), "2.1");
         assert_eq!(idle_mb, 694);
+        let CardState::Ready { disk_gb, idle_mb } = cards[1].state else {
+            panic!("{:?}", cards[1].state)
+        };
+        assert_eq!(format!("{disk_gb:.1}"), "10.0");
+        assert_eq!(idle_mb, 2700);
     }
 
     #[test]
