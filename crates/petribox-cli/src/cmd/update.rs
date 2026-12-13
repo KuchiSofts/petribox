@@ -1,0 +1,247 @@
+//! `petri update`: installs a newer Petribox release after the user agrees.
+
+use crate::cmd::setup::confirm;
+use crate::output;
+use petribox_core::update::{self, FILES, SIGNER_WORKFLOW};
+use petribox_core::{Error, Result, fetch};
+use serde_json::json;
+use std::io::IsTerminal;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// The only thing the requests say about who asks.
+const CLIENT: &str = concat!("petri/", env!("CARGO_PKG_VERSION"));
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Only say whether a newer release is out
+    #[arg(long)]
+    check: bool,
+    /// Install it without asking
+    #[arg(long)]
+    yes: bool,
+    /// Do not check the build attestation with the GitHub CLI
+    #[arg(long)]
+    no_attestation: bool,
+    /// Print JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// How the build attestation of the downloaded programs was checked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Attestation {
+    Verified,
+    /// The GitHub CLI is not installed.
+    NoGh,
+    /// The user asked to skip it.
+    Skipped,
+}
+
+impl Attestation {
+    fn code(&self) -> &'static str {
+        match self {
+            Attestation::Verified => "verified",
+            Attestation::NoGh => "not_checked",
+            Attestation::Skipped => "skipped",
+        }
+    }
+}
+
+pub fn run(args: &Args) -> Result<bool> {
+    let exe = std::env::current_exe().map_err(|e| Error::io("finding petri.exe", e))?;
+    if update::is_dev_build(&exe) {
+        return Err(Error::Engine(
+            "this petri.exe was built from source; update it with git and cargo".into(),
+        ));
+    }
+    let install = exe
+        .parent()
+        .ok_or_else(|| Error::Engine("petri.exe has no folder".into()))?;
+    update::clean_old(install);
+
+    let reply = fetch::fetch_text_as(update::LATEST_URL, CLIENT).map_err(|e| {
+        Error::Engine(format!(
+            "could not read the latest release from GitHub ({e}). A 404 means no release is published yet"
+        ))
+    })?;
+    let latest = update::parse_latest_tag(&reply).ok_or_else(|| {
+        Error::Engine(
+            "GitHub's answer about the latest release was not a plain vX.Y.Z release".into(),
+        )
+    })?;
+    if !update::newer(CURRENT, &latest) {
+        report(
+            args.json,
+            &latest,
+            false,
+            None,
+            &format!("Petribox {CURRENT} is the newest version.\n"),
+        );
+        return Ok(true);
+    }
+    if args.check {
+        let text = format!(
+            "Petribox {latest} is out (you have {CURRENT}). Run `petri update` to install it.\n"
+        );
+        report(args.json, &latest, false, None, &text);
+        return Ok(true);
+    }
+    if !args.yes {
+        if args.json || !std::io::stdin().is_terminal() {
+            return Err(Error::Engine(format!(
+                "Petribox {latest} is out; add --yes to install it"
+            )));
+        }
+        if !confirm(&format!(
+            "Install Petribox {latest} in place of {CURRENT}? The programs in {} will be replaced.",
+            output::show_path(install)
+        )) {
+            output::say("Nothing was changed.\n");
+            return Ok(false);
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
+        .map_err(|e| Error::Engine(format!("could not watch for Ctrl+C: {e}")))?;
+
+    let staging = update::staging_dir(install, &latest);
+    let result = download_and_swap(args, &latest, install, &staging, &stop);
+    let _ = std::fs::remove_dir_all(&staging);
+    let attestation = result?;
+    let mut text =
+        format!("Updated Petribox to {latest}. Close and reopen the Petribox app if it is open.\n");
+    if attestation == Attestation::NoGh {
+        text.push_str(&format!(
+            "The build attestation was not checked because the GitHub CLI is not installed. To check it yourself: gh attestation verify \"{}\" --repo {} --signer-workflow {SIGNER_WORKFLOW}\n",
+            output::show_path(&install.join("petri.exe")),
+            update::REPO,
+        ));
+    }
+    report(args.json, &latest, true, Some(&attestation), &text);
+    Ok(true)
+}
+
+fn download_and_swap(
+    args: &Args,
+    tag: &str,
+    install: &Path,
+    staging: &Path,
+    stop: &AtomicBool,
+) -> Result<Attestation> {
+    let sums_url = update::asset_url(tag, "SHA256SUMS")
+        .ok_or_else(|| Error::Engine(format!("{tag} is not a release version")))?;
+    let sums = update::release_sums(&fetch::fetch_text_as(&sums_url, CLIENT)?)?;
+    let mut progress = progress_printer();
+    update::stage(tag, &sums, staging, &mut progress, stop)?;
+    let attestation = if args.no_attestation {
+        Attestation::Skipped
+    } else {
+        check_attestation(staging)?
+    };
+    if stop.load(Ordering::SeqCst) {
+        return Err(Error::Cancelled);
+    }
+    update::swap(staging, install)?;
+    Ok(attestation)
+}
+
+/// Asks the GitHub CLI, when it is installed, to check that each program was
+/// built by the Petribox release workflow.
+fn check_attestation(staging: &Path) -> Result<Attestation> {
+    for name in FILES {
+        let output = match Command::new("gh")
+            .args(attestation_args(&staging.join(name)))
+            .output()
+        {
+            Ok(output) => output,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Attestation::NoGh),
+            Err(e) => return Err(Error::io("running the GitHub CLI", e)),
+        };
+        if !output.status.success() {
+            let said = String::from_utf8_lossy(&output.stderr);
+            let said = said
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
+            return Err(Error::Engine(format!(
+                "the GitHub CLI could not confirm that {name} was built by Petribox's release workflow, so nothing was changed ({}). If gh is not signed in, run `gh auth login` and try again.",
+                said.trim()
+            )));
+        }
+    }
+    Ok(Attestation::Verified)
+}
+
+fn attestation_args(file: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["attestation".into(), "verify".into()];
+    args.push(file.into());
+    for arg in ["--repo", update::REPO, "--signer-workflow", SIGNER_WORKFLOW] {
+        args.push(arg.into());
+    }
+    args
+}
+
+fn report(json: bool, latest: &str, updated: bool, attestation: Option<&Attestation>, text: &str) {
+    if json {
+        output::print_json(&json!({
+            "current": CURRENT,
+            "latest": latest,
+            "updated": updated,
+            "attestation": attestation.map(Attestation::code),
+        }));
+    } else {
+        output::say(text);
+    }
+}
+
+/// Shows each download as a percentage on one line, when someone is watching.
+fn progress_printer() -> impl FnMut(&str, u64, Option<u64>) {
+    let watching = std::io::stderr().is_terminal();
+    let mut shown: Option<(String, u64)> = None;
+    move |name, done, total| {
+        let Some(total) = total.filter(|total| watching && *total > 0) else {
+            return;
+        };
+        let percent = done.saturating_mul(100) / total;
+        if shown.as_ref() != Some(&(name.to_string(), percent)) {
+            shown = Some((name.to_string(), percent));
+            eprint!("\rDownloading {name}: {percent}%   ");
+            if done >= total {
+                eprintln!();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_attestation_must_come_from_the_release_workflow() {
+        let args = attestation_args(Path::new(r"D:\Tools\Petribox\.update-v0.2.0\petri.exe"));
+        let args: Vec<_> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "attestation",
+                "verify",
+                r"D:\Tools\Petribox\.update-v0.2.0\petri.exe",
+                "--repo",
+                "KuchiSofts/petribox",
+                "--signer-workflow",
+                "KuchiSofts/petribox/.github/workflows/release.yml",
+            ]
+        );
+    }
+}

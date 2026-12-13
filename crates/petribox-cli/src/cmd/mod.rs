@@ -11,6 +11,7 @@ pub mod screenshot;
 pub mod setup;
 pub mod stop;
 pub mod supervise;
+pub mod update;
 pub mod watch;
 
 use petribox_core::config::check_sandbox_name;
