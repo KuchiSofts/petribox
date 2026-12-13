@@ -347,9 +347,21 @@ pub fn build_windows11(
     let downloads = dir.join("download");
     let windows_iso = downloads.join(WINDOWS_ISO_FILE);
     let virtio_iso = downloads.join(VIRTIO_FILE);
-    for (url, sha256, dest, before) in [
-        (WINDOWS_ISO_URL, WINDOWS_ISO_SHA256, &windows_iso, 0),
-        (VIRTIO_URL, VIRTIO_SHA256, &virtio_iso, WINDOWS_ISO_BYTES),
+    for (url, sha256, dest, before, bytes) in [
+        (
+            WINDOWS_ISO_URL,
+            WINDOWS_ISO_SHA256,
+            &windows_iso,
+            0,
+            WINDOWS_ISO_BYTES,
+        ),
+        (
+            VIRTIO_URL,
+            VIRTIO_SHA256,
+            &virtio_iso,
+            WINDOWS_ISO_BYTES,
+            VIRTIO_BYTES,
+        ),
     ] {
         let digest = Digest::Sha256(sha256.to_string());
         download_verified_until(
@@ -365,6 +377,8 @@ pub fn build_windows11(
             }
             other => other,
         })?;
+        // A file already on disk and verified reports no progress of its own.
+        progress(download_stage(before, bytes));
         check_cancel(cancel)?;
     }
 
