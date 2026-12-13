@@ -542,7 +542,7 @@ fn image_build_accepts_quiet_flag() {
 fn image_build_other_os_names_next_step() {
     let d = tempfile::tempdir().unwrap();
     petri(d.path())
-        .args(["image", "build", "windows11"])
+        .args(["image", "build", "windowsxp"])
         .assert()
         .code(1)
         .stderr(predicates::str::contains("petri image build ubuntu"));
