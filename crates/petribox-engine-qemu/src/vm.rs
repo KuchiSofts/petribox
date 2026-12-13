@@ -125,6 +125,9 @@ pub struct BootExtras<'a> {
     /// guest's processors properly, so a Windows build starts a new QEMU
     /// for each restart instead.
     pub no_reboot: bool,
+    /// The machine stops at a power-off and QEMU is ended from here once
+    /// the reason has been read. Used for installs.
+    pub no_shutdown: bool,
     /// What the image itself asks for.
     pub image: ImageBoot,
     /// UEFI settings used where they are, not copied: an install keeps
@@ -214,8 +217,7 @@ impl QemuEngine {
                     Some(own) => own.clone(),
                     None => self.install.firmware_vars_template(),
                 };
-                fs::copy(template, &vars)
-                    .map_err(|e| Error::io("copying the firmware settings", e))?;
+                copy_writable(&template, &vars)?;
                 Some(vars)
             }
             _ => None,
@@ -234,6 +236,7 @@ impl QemuEngine {
             cdroms: extras.cdroms,
             setup_stick: extras.setup_stick,
             no_reboot: extras.no_reboot,
+            no_shutdown: extras.no_shutdown,
             windows_cpu: extras.image.windows_cpu,
             disk_first: extras.disk_first,
         };
@@ -271,6 +274,7 @@ impl QemuEngine {
         match connected {
             Ok((qmp, port, net)) => Ok(QemuVm {
                 reports_ready: !extras.image.no_agent,
+                no_shutdown: extras.no_shutdown,
                 child,
                 _job: job,
                 qmp,
@@ -420,14 +424,21 @@ impl Engine for QemuEngine {
         run: &RunDir,
         install: &Install,
     ) -> Result<Box<dyn Vm>> {
+        Ok(Box::new(self.start_install(spec, run, install)?))
+    }
+}
+
+impl QemuEngine {
+    /// Starts an install: the ISO as a CD, the new disk booted first once
+    /// it holds a system, and the install's own firmware settings.
+    fn start_install(&self, spec: &VmSpec, run: &RunDir, install: &Install) -> Result<QemuVm> {
         let firmware = if install.firmware == "bios" {
             Firmware::Bios
         } else {
             Firmware::Uefi
         };
         if firmware == Firmware::Uefi && !install.vars.exists() {
-            fs::copy(self.install.firmware_vars_template(), &install.vars)
-                .map_err(|e| Error::io("copying the firmware settings", e))?;
+            copy_writable(&self.install.firmware_vars_template(), &install.vars)?;
         }
         let windows = install.kind == SystemKind::Windows;
         let cdroms = [install.iso.as_path()];
@@ -436,6 +447,7 @@ impl Engine for QemuEngine {
             // WHPX does not reset a Windows guest properly; the supervisor
             // starts a new QEMU for each restart instead.
             no_reboot: windows,
+            no_shutdown: true,
             image: ImageBoot {
                 firmware: Some(firmware),
                 windows_cpu: windows,
@@ -446,8 +458,24 @@ impl Engine for QemuEngine {
             disk_first: true,
             ..BootExtras::default()
         };
-        Ok(Box::new(self.start(spec, run, &install.disk, &extras)?))
+        self.start(spec, run, &install.disk, &extras)
     }
+}
+
+/// Copies UEFI settings for QEMU to write to. A kept image's settings are
+/// read-only, and a copy keeps that flag on Windows.
+fn copy_writable(from: &Path, to: &Path) -> Result<()> {
+    const CONTEXT: &str = "copying the firmware settings";
+    fs::copy(from, to).map_err(|e| Error::io(CONTEXT, e))?;
+    let mut permissions = fs::metadata(to)
+        .map_err(|e| Error::io(CONTEXT, e))?
+        .permissions();
+    if permissions.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(to, permissions).map_err(|e| Error::io(CONTEXT, e))?;
+    }
+    Ok(())
 }
 
 /// What QEMU's last `SHUTDOWN` event said, as an end of the machine.
@@ -461,6 +489,8 @@ fn end_reason(qmp_reason: Option<&str>) -> EndReason {
 
 pub struct QemuVm {
     reports_ready: bool,
+    /// QEMU runs with `-no-shutdown`: a machine that is off is ended here.
+    no_shutdown: bool,
     child: Child,
     _job: KillOnDropJob,
     qmp: QmpClient<UnixStream>,
@@ -491,6 +521,15 @@ impl QemuVm {
     pub fn press_enter(&mut self) -> Result<()> {
         let keys = json!({ "keys": [{ "type": "qcode", "data": "ret" }] });
         self.qmp.execute("send-key", Some(keys)).map(|_| ())
+    }
+
+    /// QEMU's exit code, if it has ended.
+    fn child_exit(&mut self) -> Result<Option<i32>> {
+        let status = self
+            .child
+            .try_wait()
+            .map_err(|e| Error::io("checking on QEMU", e))?;
+        Ok(status.map(|status| status.code().unwrap_or(-1)))
     }
 
     /// Whether QEMU ended within `limit`.
@@ -544,11 +583,28 @@ impl Vm for QemuVm {
     }
 
     fn try_wait_exit(&mut self) -> Result<Option<i32>> {
-        let status = self
-            .child
-            .try_wait()
-            .map_err(|e| Error::io("checking on QEMU", e))?;
-        Ok(status.map(|status| status.code().unwrap_or(-1)))
+        let ended = self.child_exit()?;
+        if ended.is_some() || !self.no_shutdown {
+            return Ok(ended);
+        }
+        // Reading the state also reads the SHUTDOWN event that came first.
+        if !self.run_state().is_ok_and(|state| state == "shutdown") {
+            return Ok(None);
+        }
+        // The machine is off and nothing more runs in it.
+        let _ = self.qmp.execute("quit", None);
+        let deadline = Instant::now() + QUIT_WAIT;
+        while Instant::now() < deadline {
+            if let Some(code) = self.child_exit()? {
+                return Ok(Some(code));
+            }
+            sleep(POLL);
+        }
+        let _ = self.child.kill();
+        self.child
+            .wait()
+            .map(|status| Some(status.code().unwrap_or(-1)))
+            .map_err(|e| Error::io("ending QEMU", e))
     }
 
     fn screenshot(&mut self, dest: &Path) -> Result<()> {
@@ -588,6 +644,25 @@ impl Vm for QemuVm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware_settings_are_copied_writable() {
+        let d = tempfile::tempdir().unwrap();
+        let kept = d.path().join("kept.fd");
+        fs::write(&kept, b"settings").unwrap();
+        let mut read_only = fs::metadata(&kept).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&kept, read_only).unwrap();
+        let copy = d.path().join("run.fd");
+        copy_writable(&kept, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"settings");
+        assert!(!fs::metadata(&copy).unwrap().permissions().readonly());
+        assert!(fs::metadata(&kept).unwrap().permissions().readonly());
+        let mut writable = fs::metadata(&kept).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        fs::set_permissions(&kept, writable).unwrap();
+    }
 
     fn custom_manifest(firmware: &str, kind: Option<SystemKind>) -> ImageManifest {
         let mut value = serde_json::json!({
@@ -821,6 +896,96 @@ mod tests {
         real.engine.create_overlay(&base, &overlay).unwrap();
         assert!(overlay.is_file());
         overlay
+    }
+
+    /// Types `text` on the guest's keyboard. Knows only what the test types.
+    fn type_text(vm: &mut QemuVm, text: &str) {
+        for c in text.chars() {
+            let code = match c {
+                ' ' => "spc".to_string(),
+                '-' => "minus".to_string(),
+                '\n' => "ret".to_string(),
+                c => c.to_string(),
+            };
+            let keys = json!({ "keys": [{ "type": "qcode", "data": code }] });
+            vm.qmp.execute("send-key", Some(keys)).unwrap();
+            sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The whole own-ISO path on the real program: an install whose guest
+    /// powers itself off (the UEFI shell's `reset -s`) is kept as the
+    /// custom image, with its firmware settings, and then starts as one.
+    #[test]
+    #[ignore = "needs QEMU"]
+    fn real_install_that_powers_off_is_kept() {
+        use crate::image_custom::{self, CustomBuild};
+        let real = real("tcg");
+        let iso = real.paths.root.join("blank.iso");
+        fs::write(&iso, vec![0u8; 1 << 20]).unwrap();
+        let build = CustomBuild {
+            iso,
+            kind: SystemKind::Other,
+            firmware: "uefi".into(),
+            disk_size: "1G".into(),
+        };
+        let prepared = image_custom::prepare(&real.engine.install, &real.paths, build).unwrap();
+        let overrides = petribox_core::config::Overrides {
+            cpus: Some(1),
+            memory: Some("512M".into()),
+            no_net: true,
+            headless: true,
+            ..Default::default()
+        };
+        let spec = petribox_core::config::resolve("custom", &overrides, 16).unwrap();
+        let run = RunDir::create(&real.paths).unwrap();
+        let mut vm = real
+            .engine
+            .start_install(&spec, &run, &prepared.install)
+            .unwrap();
+        assert!(!vm.reports_ready());
+        // The shell comes up after the CD and the empty disk fail to boot.
+        // Typing early only leaves a wrong line, which Enter clears.
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while vm.try_wait_exit().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the guest never powered off");
+            sleep(Duration::from_secs(10));
+            if vm.try_wait_exit().unwrap().is_none() {
+                type_text(&mut vm, "\nreset -s\n");
+            }
+        }
+        assert_eq!(vm.end_reason(), EndReason::PowerOff);
+        drop(vm);
+        run.remove().unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let manifest =
+            image_custom::finish(&real.engine.install, &real.paths, prepared, &cancel).unwrap();
+        assert_eq!(manifest.kind, Some(SystemKind::Other));
+        let dir = real.paths.image_dir(GuestOs::Custom);
+        let golden = real.paths.golden_disk(GuestOs::Custom);
+        for kept in [&golden, &dir.join(VARS_FILE)] {
+            assert!(
+                fs::metadata(kept).unwrap().permissions().readonly(),
+                "{kept:?}"
+            );
+        }
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("install") || name.contains("sealed"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        let run = RunDir::create(&real.paths).unwrap();
+        let disk = run.path.join("disk.qcow2");
+        real.engine.create_overlay(&golden, &disk).unwrap();
+        let mut vm = real.engine.launch(&spec, &run, &disk).unwrap();
+        assert!(!vm.reports_ready());
+        sleep(Duration::from_secs(2));
+        assert_eq!(vm.try_wait_exit().unwrap(), None);
+        vm.shutdown(ShutdownMode::Kill).unwrap();
+        run.remove().unwrap();
     }
 
     #[test]

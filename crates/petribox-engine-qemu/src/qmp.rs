@@ -91,7 +91,9 @@ impl<S: Read + Write> QmpClient<S> {
     }
 
     fn note(&mut self, message: &Value) {
-        if message["event"] == "SHUTDOWN" {
+        // Only the guest's own shutdowns count: ending QEMU from here sends
+        // one too, after the guest's.
+        if message["event"] == "SHUTDOWN" && message["data"]["guest"] == true {
             self.shutdown = message["data"]["reason"].as_str().map(str::to_string);
         }
     }
@@ -275,6 +277,21 @@ mod tests {
         let mut c = QmpClient::handshake(canned(&input, None)).unwrap();
         assert_eq!(c.execute("query-status", None).unwrap(), json!({"ok": 1}));
         assert_eq!(c.shutdown_reason().as_deref(), Some("guest-shutdown"));
+    }
+
+    #[test]
+    fn ending_qemu_from_here_keeps_the_guest_reason() {
+        let quit = r#"{"event": "SHUTDOWN", "data": {"guest": false, "reason": "host-qmp-quit"}}"#;
+        let input = format!(
+            "{GREETING}\n{}\n{POWER_OFF}\n{}\n{quit}\n",
+            r#"{"return": {}}"#, r#"{"return": {}}"#
+        );
+        let mut c = QmpClient::handshake(canned(&input, None)).unwrap();
+        c.execute("quit", None).unwrap();
+        assert_eq!(c.shutdown_reason().as_deref(), Some("guest-shutdown"));
+        let input = format!("{GREETING}\n{}\n{quit}\n", r#"{"return": {}}"#);
+        let mut c = QmpClient::handshake(canned(&input, None)).unwrap();
+        assert_eq!(c.shutdown_reason(), None, "the guest did not end itself");
     }
 
     #[test]
