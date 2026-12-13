@@ -10,6 +10,11 @@ The first version: Ubuntu sandboxes on Windows 11, in the Petribox window.
 
 ### Added
 
+- `petri update` installs a newer release after asking. It downloads each
+  program on its own, checks it against the release's `SHA256SUMS` and,
+  when the GitHub CLI is installed, its build attestation, then swaps the
+  programs and puts the old ones back if anything fails. Releases now carry
+  the four programs as separate files.
 - The Petribox app (`Petribox.exe`). It checks the PC, installs QEMU and
   sets up a system after you click, shows each sandbox in its own window
   with CPU and memory use, and remembers the last system and hardware.

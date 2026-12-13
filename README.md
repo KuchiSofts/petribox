@@ -191,6 +191,7 @@ A virtual machine is a strong boundary, not a mathematical proof: a bug in QEMU 
 | `petri watch <id> <pid>` | Records a guest process's CPU and memory every second (`--every`) until it ends or for `--for` seconds. |
 | `petri copy-out <id> <guest path> <new folder>` | Copies a file or folder from the guest user's home (such as `Desktop/report`) into a new folder on this PC, with Mark-of-the-Web and `--max` (1G). |
 | `petri reset <name>` | Deletes the saved disk of a persistent sandbox. |
+| `petri update` | Installs a newer Petribox release after asking. Each file is checked against the release's checksums, and against its build attestation when the GitHub CLI is installed. `--check` only looks. See [docs/updates.md](docs/updates.md). |
 
 Every command accepts `--json` and prints JSON output. On failure it prints `{"error":{"code":"...","message":"..."}}` and exits with 1.
 
@@ -253,7 +254,7 @@ Command-line flags override the file. With `persist = true`, the sandbox's disk 
 <details>
 <summary>Privacy and where files go</summary>
 
-`petri` connects to the internet only in `petri setup` (to download QEMU) and `petri image build` (to download the OS image, drivers, and checksums). The app does the same, and at most once a day it checks GitHub for the newest Petribox version, sending only `Petribox/<version>` as its user agent. It downloads and installs nothing; a newer version shows a link to its release page. Turn the check off in Settings or with `check_updates = false` in `settings.toml`. The Ubuntu image has no crash reporting, usage statistics, or update checks, and holds no account or personal data. With networking on, a guest still makes normal OS background connections such as clock sync; `--no-net` stops those too.
+`petri` connects to the internet only in `petri setup` (to download QEMU), `petri image build` (to download the OS image, drivers, and checksums) and `petri update`. The app does the same, and at most once a day it checks GitHub for the newest Petribox version, sending only `Petribox/<version>` as its user agent. The app downloads and installs nothing; a newer version shows a link to its release page. `petri update` downloads a newer release from this repository only when you run it and say yes. Turn the check off in Settings or with `check_updates = false` in `settings.toml`. The Ubuntu image has no crash reporting, usage statistics, or update checks, and holds no account or personal data. With networking on, a guest still makes normal OS background connections such as clock sync; `--no-net` stops those too.
 
 Everything lives in one folder: `%LOCALAPPDATA%\petribox`. It holds the engine, images, persistent sandbox disks, `settings.toml`, a `run` folder for active sandboxes, and a `logs` folder. When a start takes more than 30 seconds or fails, its logs are copied to `logs\<id>` (the last five are kept, locally only). Set `PETRIBOX_HOME` to use another folder. When `petri` creates the folder, only your Windows account can open it. QEMU on Windows cannot open paths with characters outside the PC's system code page, so `petri` refuses such folders and asks for plain ASCII paths. Delete the folder to remove everything.
 
@@ -271,7 +272,7 @@ Everything lives in one folder: `%LOCALAPPDATA%\petribox`. It holds the engine, 
 - [ ] Android ([#7](https://github.com/KuchiSofts/petribox/issues/7))
 - [x] Your own installer images: install any system once, set it up your way, make it the default ([#6](https://github.com/KuchiSofts/petribox/issues/6))
 - [x] A notice when a newer release is out
-- [ ] Signed updates delivered from this repository's releases
+- [x] Updates from this repository's releases, checked against their checksums and build attestation (`petri update`, [#9](https://github.com/KuchiSofts/petribox/issues/9))
 - [ ] macOS hosts, with macOS guests on Apple hardware
 
 ## Documentation
