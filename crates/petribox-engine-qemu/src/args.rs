@@ -64,6 +64,10 @@ pub struct VmFiles<'a> {
     pub setup_stick: Option<&'a Path>,
     /// A restart of the guest ends QEMU in place of resetting the machine.
     pub no_reboot: bool,
+    /// A power-off stops the machine and leaves QEMU running, so the reason
+    /// can still be read: on Windows, the socket loses what QEMU sent last
+    /// once QEMU has ended.
+    pub no_shutdown: bool,
     /// The guest is Windows, whatever `spec.os` says: the user's own
     /// Windows image.
     pub windows_cpu: bool,
@@ -259,6 +263,9 @@ pub fn build_args(
     if files.no_reboot {
         args.push("-no-reboot".to_string());
     }
+    if files.no_shutdown {
+        args.push("-no-shutdown".to_string());
+    }
 
     // `-nodefaults` takes no value. It goes right after the name.
     args.insert(2, "-nodefaults".to_string());
@@ -306,6 +313,7 @@ mod tests {
             cdroms: &[],
             setup_stick: None,
             no_reboot: false,
+            no_shutdown: false,
             windows_cpu: false,
             disk_first: false,
         }
@@ -349,6 +357,18 @@ mod tests {
         assert!(a.iter().any(|x| x == "-no-reboot"));
         let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
         assert!(!plain.iter().any(|x| x == "-no-reboot"));
+    }
+
+    #[test]
+    fn an_install_waits_at_a_power_off() {
+        let f = VmFiles {
+            no_shutdown: true,
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(a.iter().any(|x| x == "-no-shutdown"), "{a:?}");
+        let plain = build_args(&q(), &spec(), &files(), &tuning(), "t");
+        assert!(!plain.iter().any(|x| x == "-no-shutdown"), "{plain:?}");
     }
 
     #[test]
@@ -706,6 +726,7 @@ mod tests {
             cdroms: &[Path::new("a,b/cd")],
             setup_stick: Some(Path::new("a,b/stick")),
             no_reboot: false,
+            no_shutdown: false,
             windows_cpu: false,
             disk_first: false,
         };
@@ -814,6 +835,7 @@ mod tests {
             cdroms: &cdroms,
             setup_stick: Some(&stick),
             no_reboot: true,
+            no_shutdown: false,
             windows_cpu: false,
             disk_first: false,
         };
