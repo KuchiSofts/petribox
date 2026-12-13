@@ -48,6 +48,10 @@ pub struct ImageManifest {
     /// the agent existed have none.
     #[serde(default)]
     pub agent: Option<u32>,
+    /// What the user said the system is, for an image installed from their
+    /// own ISO. Images Petribox builds have none.
+    #[serde(default)]
+    pub kind: Option<crate::spec::SystemKind>,
 }
 
 /// The files for starting an image's kernel directly.
@@ -344,6 +348,19 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn an_old_manifest_has_no_kind() {
+        let text = serde_json::to_string(&manifest()).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("kind");
+        let old: ImageManifest = serde_json::from_value(value).unwrap();
+        assert_eq!(old.kind, None);
+        let mut custom = manifest();
+        custom.kind = Some(crate::spec::SystemKind::Windows);
+        let text = serde_json::to_string(&custom).unwrap();
+        assert!(text.contains(r#""kind":"windows""#), "{text}");
+    }
+
+    #[test]
     fn sandbox_info_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load_sandbox_info(dir.path()).unwrap(), None);
@@ -412,6 +429,7 @@ mod tests {
             initrd: None,
             root: None,
             agent: None,
+            kind: None,
         }
     }
 

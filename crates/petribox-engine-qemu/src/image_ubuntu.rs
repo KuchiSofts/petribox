@@ -546,6 +546,7 @@ pub fn build_ubuntu(
         initrd: Some(INITRD_FILE.to_string()),
         root: Some(ROOT.to_string()),
         agent: Some(petribox_proto::VERSION),
+        kind: None,
     };
     if boot_files(paths, &manifest).is_none() {
         let _ = fs::remove_file(&golden);

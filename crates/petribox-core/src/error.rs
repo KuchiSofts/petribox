@@ -58,6 +58,10 @@ pub enum Error {
          `petri image remove ubuntu` and `petri image build ubuntu`."
     )]
     OldAgent,
+    /// The sandbox runs a system without the Petribox agent, such as one
+    /// installed by hand from the user's own ISO.
+    #[error("This system has no Petribox agent, so {0} cannot reach it.")]
+    NoAgent(String),
     /// The person did not accept the license terms of the system to build.
     #[error(
         "The license terms of {0} were not accepted, so nothing was downloaded. Run \
@@ -78,7 +82,7 @@ pub enum Error {
 }
 
 /// Every value `Error::code` can give.
-const CODES: [&str; 19] = [
+const CODES: [&str; 20] = [
     "config",
     "unsupported",
     "missing_engine",
@@ -98,6 +102,7 @@ const CODES: [&str; 19] = [
     "cannot_start",
     "copy_out",
     "license_not_accepted",
+    "no_agent",
 ];
 
 impl Error {
@@ -123,6 +128,7 @@ impl Error {
             Error::Cancelled => "cancelled",
             Error::AgentMissing => "agent_missing",
             Error::OldAgent => "old_agent",
+            Error::NoAgent(_) => "no_agent",
             Error::CannotStart(_) => "cannot_start",
             Error::CopyOut(_) => "copy_out",
             Error::LicenseNotAccepted(_) => "license_not_accepted",
@@ -176,6 +182,7 @@ mod remote_tests {
             Error::CannotStart("no program named x".into()),
             Error::CopyOut("nothing was kept".into()),
             Error::LicenseNotAccepted("windows11".into()),
+            Error::NoAgent("petri exec".into()),
         ] {
             let back = Error::remote(error.code(), error.to_string());
             assert_eq!(

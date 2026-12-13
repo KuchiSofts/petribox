@@ -361,6 +361,7 @@ mod tests {
             initrd: None,
             root: None,
             agent: None,
+            kind: None,
         }
     }
 

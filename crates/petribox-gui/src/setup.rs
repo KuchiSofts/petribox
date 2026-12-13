@@ -599,6 +599,7 @@ mod tests {
                 initrd: Some("initrd.img".into()),
                 root: Some("LABEL=cloudimg-rootfs".into()),
                 agent: Some(1),
+                kind: None,
             })
             .unwrap();
         clean_setup_leftovers(&paths);
