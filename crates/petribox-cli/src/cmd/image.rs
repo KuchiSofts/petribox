@@ -2,15 +2,18 @@
 
 use crate::cmd::{data_paths, engine};
 use crate::output;
+use petribox_core::config::Overrides;
 use petribox_core::images::{ImageManifest, check_not_built, list_images, remove_image};
-use petribox_core::spec::GuestOs;
+use petribox_core::spec::{GuestOs, NetworkMode};
 use petribox_core::{Error, Result};
+use petribox_engine_qemu::image_custom::{self, CustomBuild};
 use petribox_engine_qemu::image_ubuntu::{
     BuildStage, UBUNTU_DISK_BUDGET, UBUNTU_IDLE_BUDGET_KB, UBUNTU_RELEASE, build_ubuntu,
 };
 use petribox_engine_qemu::image_windows::{LICENSE_NOTICE, build_windows11};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,6 +52,8 @@ pub enum Action {
         /// (Windows 11 Enterprise Evaluation)
         #[arg(long)]
         accept_license: bool,
+        #[command(flatten)]
+        own: CustomFlags,
     },
     /// Show the images that are built
     List,
@@ -59,20 +64,105 @@ pub enum Action {
     },
 }
 
+/// What `custom`, the user's own system, is installed from.
+#[derive(clap::Args, Clone, Debug)]
+pub struct CustomFlags {
+    /// For custom: the installer ISO to install your own system from
+    #[arg(long)]
+    iso: Option<PathBuf>,
+    /// For custom: windows or other. Windows needs a different CPU setup
+    #[arg(long, default_value = "other")]
+    kind: String,
+    /// For custom: uefi, or bios for older systems
+    #[arg(long, default_value = "uefi")]
+    firmware: String,
+    /// For custom: the size of the new disk, such as 64G or 512M
+    #[arg(long, default_value = "64G")]
+    disk: String,
+    /// For custom: the network during the install: internet, none or host
+    #[arg(long)]
+    net: Option<String>,
+}
+
+/// The install the flags ask for: `None` for a system Petribox builds.
+fn custom_build(os: GuestOs, flags: &CustomFlags) -> Result<Option<CustomBuild>> {
+    match (os, &flags.iso) {
+        (GuestOs::Custom, None) => Err(Error::config(
+            "iso",
+            "custom needs --iso <file>, the installer to install your own system from",
+        )),
+        (GuestOs::Custom, Some(iso)) => {
+            let kind = flags
+                .kind
+                .parse()
+                .map_err(|()| Error::config("kind", "expected windows or other"))?;
+            if !matches!(flags.firmware.as_str(), "uefi" | "bios") {
+                return Err(Error::config("firmware", "expected uefi or bios"));
+            }
+            if !disk_size_ok(&flags.disk) {
+                return Err(Error::config(
+                    "disk",
+                    "expected a size from 512M to 4096G, such as 64G",
+                ));
+            }
+            Ok(Some(CustomBuild {
+                iso: iso.clone(),
+                kind,
+                firmware: flags.firmware.clone(),
+                disk_size: flags.disk.clone(),
+            }))
+        }
+        (_, Some(_)) => Err(Error::config(
+            "iso",
+            "only custom, your own system, is installed from an ISO you give",
+        )),
+        (_, None) => Ok(None),
+    }
+}
+
+/// A disk size qemu-img takes, from 512M to 4096G.
+fn disk_size_ok(size: &str) -> bool {
+    let (number, megabytes_each) = if let Some(number) = size.strip_suffix('M') {
+        (number, 1)
+    } else if let Some(number) = size.strip_suffix('G') {
+        (number, 1024)
+    } else {
+        return false;
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    number
+        .parse::<u64>()
+        .is_ok_and(|n| (512..=4096 * 1024).contains(&n.saturating_mul(megabytes_each)))
+}
+
 pub fn run(args: &Args) -> Result<bool> {
     match &args.action {
         Action::Build {
             os,
             quiet,
             accept_license,
-        } => build(parse_os(os)?, *accept_license, args.json, *quiet),
+            own,
+        } => {
+            let os = parse_os(os)?;
+            match custom_build(os, own)? {
+                Some(build) => build_custom(build, own.net.as_deref(), args.json),
+                None => build(os, *accept_license, args.json, *quiet),
+            }
+        }
         Action::List => list(args.json),
         Action::Remove { os } => remove(parse_os(os)?, args.json),
     }
 }
 
 fn parse_os(name: &str) -> Result<GuestOs> {
-    let unknown = |()| Error::config("os", "expected ubuntu, windows11, windowsxp or android");
+    let unknown = |()| {
+        Error::config(
+            "os",
+            "expected ubuntu, windows11, windowsxp, android or custom",
+        )
+    };
     name.parse().map_err(unknown)
 }
 
@@ -278,6 +368,72 @@ fn confirm_license(os: GuestOs, accepted: bool, json: bool) -> Result<()> {
     }
 }
 
+/// Installs the user's own system by hand in a window, then keeps it once
+/// the guest has shut down by itself.
+fn build_custom(build: CustomBuild, net: Option<&str>, json: bool) -> Result<bool> {
+    let net = match net {
+        None => None,
+        Some(text) => Some(
+            NetworkMode::ALL
+                .into_iter()
+                .find(|mode| mode.as_str() == text)
+                .ok_or_else(|| Error::config("net", "expected internet, none or host"))?,
+        ),
+    };
+    let exe = std::env::current_exe().map_err(|e| Error::io("finding petri.exe", e))?;
+    let window = crate::cmd::run::window_plan(&exe, false);
+    let Some(app) = window.app else {
+        return Err(Error::config(
+            "window",
+            "an install needs the Petribox app next to petri.exe to show the installer",
+        ));
+    };
+    let paths = data_paths()?;
+    let engine = engine(&paths)?;
+    if !json {
+        output::say("Checking the ISO ...\n");
+    }
+    let prepared = image_custom::prepare(&engine.install, &paths, build)?;
+    let overrides = Overrides {
+        net,
+        ..Overrides::default()
+    };
+    let spec =
+        petribox_core::config::resolve("custom", &overrides, petribox_core::os::host_cpus())?;
+    let started = std::time::Instant::now();
+    let (_, powered_off) = crate::cmd::run::run_attached(
+        &paths,
+        &engine,
+        spec,
+        started,
+        json,
+        Some(&app),
+        Some(prepared.install.clone()),
+    )?;
+    if !powered_off {
+        drop(prepared);
+        if !json {
+            output::say("The install was not saved. To keep a system, shut it down from inside.\n");
+        }
+        return Err(Error::Cancelled);
+    }
+    let cancel = AtomicBool::new(false);
+    if !json {
+        output::say("Keeping your system ...\n");
+    }
+    let image = image_custom::finish(&engine.install, &paths, prepared, &cancel)?;
+    if json {
+        output::print_json(&result_json(&image));
+    } else {
+        output::say(&format!(
+            "Kept your own system ({}), {} on disk. Start it with `petri run custom`.\n",
+            image.release,
+            gb(image.disk_bytes)
+        ));
+    }
+    Ok(true)
+}
+
 fn build(os: GuestOs, accept_license: bool, json: bool, quiet: bool) -> Result<bool> {
     let (minutes, builder): (&str, BuildFn) = match os {
         GuestOs::Ubuntu => ("5 to 15 minutes", build_ubuntu),
@@ -425,6 +581,71 @@ mod tests {
             ["the idle system uses 1500 MB of memory, over the budget of 1024 MB"]
         );
         assert_eq!(budget_warnings(&manifest(6 * GIB, 1_536_000)).len(), 2);
+    }
+
+    use petribox_core::spec::SystemKind;
+
+    fn own(iso: Option<&str>) -> CustomFlags {
+        CustomFlags {
+            iso: iso.map(PathBuf::from),
+            kind: "other".into(),
+            firmware: "uefi".into(),
+            disk: "64G".into(),
+            net: None,
+        }
+    }
+
+    #[test]
+    fn custom_needs_an_iso() {
+        let error = custom_build(GuestOs::Custom, &own(None)).unwrap_err();
+        assert_eq!(error.code(), "config");
+        assert!(error.to_string().contains("--iso"), "{error}");
+        let build = custom_build(GuestOs::Custom, &own(Some("C:/isos/a.iso")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(build.iso, PathBuf::from("C:/isos/a.iso"));
+        assert_eq!(build.kind, SystemKind::Other);
+        assert_eq!(
+            (build.firmware.as_str(), build.disk_size.as_str()),
+            ("uefi", "64G")
+        );
+    }
+
+    #[test]
+    fn only_custom_takes_an_iso() {
+        assert!(custom_build(GuestOs::Ubuntu, &own(None)).unwrap().is_none());
+        let error = custom_build(GuestOs::Windows11, &own(Some("a.iso"))).unwrap_err();
+        assert!(error.to_string().contains("custom"), "{error}");
+    }
+
+    #[test]
+    fn custom_choices_are_checked() {
+        let with = |f: fn(&mut CustomFlags)| {
+            let mut flags = own(Some("a.iso"));
+            f(&mut flags);
+            custom_build(GuestOs::Custom, &flags)
+        };
+        assert!(with(|f| f.kind = "linux".into()).is_err());
+        assert!(with(|f| f.firmware = "coreboot".into()).is_err());
+        for bad in [
+            "", "64", "G", "0G", "-1G", "+64G", "64T", "64 G", "99999G", "64é",
+        ] {
+            let mut flags = own(Some("a.iso"));
+            flags.disk = bad.into();
+            assert!(custom_build(GuestOs::Custom, &flags).is_err(), "{bad}");
+        }
+        let windows = with(|f| {
+            f.kind = "windows".into();
+            f.firmware = "bios".into();
+            f.disk = "512M".into();
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(windows.kind, SystemKind::Windows);
+        assert_eq!(
+            (windows.firmware.as_str(), windows.disk_size.as_str()),
+            ("bios", "512M")
+        );
     }
 
     #[test]
