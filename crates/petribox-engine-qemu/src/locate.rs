@@ -287,15 +287,21 @@ pub fn agent_binary_near(exe: &Path, agent: &AgentBuild) -> Result<PathBuf> {
         .ancestors()
         .find(|dir| dir.file_name().is_some_and(|name| name == "target"))
         .map(|target| target.join(agent.target).join("release").join(agent.name));
-    Some(dev.unwrap_or(beside))
-        .filter(|path| path.is_file())
-        .ok_or_else(|| {
+    let missing = || {
+        let place = if dev.is_some() {
+            format!(r"from target\{}\release", agent.target)
+        } else {
             let program = exe.file_name().unwrap_or_default().to_string_lossy();
-            Error::Engine(format!(
-                "{} is missing next to {program}; run `cargo xtask agent`",
-                agent.name
-            ))
-        })
+            format!("next to {program}")
+        };
+        Error::Engine(format!(
+            "{} is missing {place}; run `cargo xtask agent`",
+            agent.name
+        ))
+    };
+    Some(dev.clone().unwrap_or(beside))
+        .filter(|path| path.is_file())
+        .ok_or_else(missing)
 }
 
 #[cfg(test)]
@@ -330,6 +336,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("cargo xtask agent"), "{error}");
+        assert!(
+            error.contains(r"target\x86_64-pc-windows-msvc\release"),
+            "names the folder searched, not the host build beside petri.exe: {error}"
+        );
+        assert!(!error.contains(&d.path().display().to_string()), "{error}");
     }
 
     #[test]
