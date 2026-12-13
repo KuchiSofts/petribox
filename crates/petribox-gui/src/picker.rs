@@ -3,16 +3,19 @@
 //! returns what the user asked for; the window does the work.
 
 use crate::settings::{Settings, Theme};
-use crate::setup::{JobKind, elapsed_text};
+use crate::setup::{CustomInstallOptions, JobKind, elapsed_text};
 use crate::systems::{CardState, SystemCard};
 use crate::theme::{self, Palette};
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use petribox_core::config::MAX_CPU_NAME;
 use petribox_core::control::{State, Status};
 use petribox_core::images::KeptSandbox;
-use petribox_core::spec::{GuestOs, NetworkMode};
+use petribox_core::paths::scrub;
+use petribox_core::spec::{GuestOs, NetworkMode, SystemKind};
 use petribox_engine_qemu::host_check::QEMU_DOWNLOAD_MB;
+use petribox_engine_qemu::image_custom::check_iso;
 use petribox_engine_qemu::image_windows::LICENSE_NOTICE;
+use std::path::PathBuf;
 
 const CARD_WIDTH: f32 = 216.0;
 const CARD_HEIGHT: f32 = 128.0;
@@ -50,6 +53,8 @@ pub enum Action {
     StartKept { os: String, name: String },
     /// Open a `.toml` config file to launch a custom or persistent sandbox.
     OpenConfig,
+    /// Open Windows' file picker to choose an `.iso` file for "Your own system".
+    PickCustomIso,
     /// Open a window on the running sandbox with this id.
     OpenWindow(String),
     /// Stop the running sandbox with this id.
@@ -105,6 +110,31 @@ fn requires_license(key: &str) -> bool {
 const ONE_WINDOWS11_HINT: &str =
     "One Windows 11 sandbox runs at a time (evaluation license). Close the running one first.";
 
+const CUSTOM_DISK_OPTIONS: [&str; 4] = ["32G", "64G", "100G", "200G"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CustomInstallDialog {
+    iso: Option<PathBuf>,
+    kind: SystemKind,
+    firmware: String,
+    disk_size: String,
+    network: NetworkMode,
+    error: Option<String>,
+}
+
+impl Default for CustomInstallDialog {
+    fn default() -> CustomInstallDialog {
+        CustomInstallDialog {
+            iso: None,
+            kind: SystemKind::Other,
+            firmware: "uefi".into(),
+            disk_size: "64G".into(),
+            network: NetworkMode::Internet,
+            error: None,
+        }
+    }
+}
+
 pub struct Picker {
     pub cards: Vec<SystemCard>,
     pub selected: usize,
@@ -130,6 +160,7 @@ pub struct Picker {
     keep_files: bool,
     keep_name: String,
     confirm: Option<Confirm>,
+    custom_install: Option<CustomInstallDialog>,
 }
 
 impl Picker {
@@ -157,6 +188,22 @@ impl Picker {
             keep_files: false,
             keep_name: String::new(),
             confirm: None,
+            custom_install: None,
+        }
+    }
+
+    /// Sets the `.iso` file chosen in Windows' file dialog for the custom install modal.
+    pub fn set_custom_iso(&mut self, path: PathBuf) {
+        let dialog = self.custom_install.get_or_insert_with(Default::default);
+        match check_iso(&path) {
+            Ok(()) => {
+                dialog.iso = Some(path);
+                dialog.error = None;
+            }
+            Err(e) => {
+                dialog.iso = None;
+                dialog.error = Some(scrub(&e.to_string()));
+            }
         }
     }
 
@@ -202,7 +249,10 @@ impl Picker {
     }
 
     fn modal_open(&self) -> bool {
-        self.show_settings || self.build_log.is_some() || self.confirm.is_some()
+        self.show_settings
+            || self.build_log.is_some()
+            || self.confirm.is_some()
+            || self.custom_install.is_some()
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings) -> Option<Action> {
@@ -222,6 +272,7 @@ impl Picker {
             self.show_settings = false;
             self.build_log = None;
             self.confirm = None;
+            self.custom_install = None;
         }
 
         egui::ScrollArea::vertical()
@@ -262,6 +313,7 @@ impl Picker {
 
         self.settings_modal(ui.ctx(), settings, p, &mut action);
         self.confirm_modal(ui.ctx(), p, &mut action);
+        self.custom_install_modal(ui.ctx(), p, &mut action);
         self.build_log_modal(ui.ctx(), p);
 
         action
@@ -444,6 +496,7 @@ impl Picker {
         let card = &self.cards[index];
         let mut picked = false;
         let mut confirm = None;
+        let mut open_custom_iso = false;
 
         let frame_resp = egui::Frame::NONE
             .fill(fill)
@@ -465,21 +518,24 @@ impl Picker {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if matches!(card.state, CardState::Ready { .. }) {
                                 ui.menu_button(RichText::new("...").strong(), |ui| {
-                                    if ui
-                                        .add_enabled(!busy, egui::Button::new("Rebuild image"))
-                                        .clicked()
-                                    {
-                                        confirm = Some(Confirm::RebuildImage {
-                                            key: card.key.to_string(),
-                                            title: card.title.to_string(),
-                                        });
-                                        ui.close();
+                                    if card.key != "custom" {
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("Rebuild image"))
+                                            .clicked()
+                                        {
+                                            confirm = Some(Confirm::RebuildImage {
+                                                key: card.key.to_string(),
+                                                title: card.title.to_string(),
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui.button("View build log").clicked() {
+                                            *action =
+                                                Some(Action::ViewBuildLog(card.key.to_string()));
+                                            ui.close();
+                                        }
+                                        ui.separator();
                                     }
-                                    if ui.button("View build log").clicked() {
-                                        *action = Some(Action::ViewBuildLog(card.key.to_string()));
-                                        ui.close();
-                                    }
-                                    ui.separator();
                                     if ui
                                         .add_enabled(
                                             !busy,
@@ -503,7 +559,16 @@ impl Picker {
                         ui.label(RichText::new(note).size(12.0).color(p.text_muted));
                     }
                     ui.add_space(6.0);
-                    card_body(ui, card, busy, host_ready, p, action, &mut confirm);
+                    card_body(
+                        ui,
+                        card,
+                        busy,
+                        host_ready,
+                        p,
+                        action,
+                        &mut confirm,
+                        &mut open_custom_iso,
+                    );
                 });
             })
             .response;
@@ -512,6 +577,7 @@ impl Picker {
         // buttons, links, or menus inside the card. Double-clicking a ready card starts it.
         if !picked
             && confirm.is_none()
+            && !open_custom_iso
             && action.is_none()
             && !self.modal_open()
             && frame_resp.contains_pointer()
@@ -534,9 +600,13 @@ impl Picker {
         if let Some(c) = confirm {
             self.confirm = Some(c);
         }
+        if open_custom_iso {
+            self.custom_install = Some(CustomInstallDialog::default());
+        }
         if picked
             || (!selected
                 && (started_license
+                    || open_custom_iso
                     || matches!(
                         action,
                         Some(Action::Setup(JobKind::Image(_) | JobKind::RebuildImage(_)))
@@ -1011,6 +1081,7 @@ impl Picker {
                         CardState::NotSetUp { .. } | CardState::Failed { .. } => {
                             Some("Download and set up this system above first")
                         }
+                        CardState::NeedsIso => Some("Install this system from an ISO above first"),
                         CardState::SettingUp(_) => Some("Wait for setup to finish"),
                         CardState::ComingSoon => Some("Not available yet"),
                         CardState::Ready { .. } if self.blocked_by_single_copy(card.key) => {
@@ -1242,6 +1313,37 @@ impl Picker {
                     }
                 }
             });
+
+            ui.add_space(14.0);
+            ui.label(RichText::new("Default system").strong());
+            ui.add_space(4.0);
+            let active_default = settings
+                .default_system
+                .as_deref()
+                .unwrap_or("ubuntu")
+                .to_string();
+            ui.horizontal(|ui| {
+                for (key, label) in [
+                    ("ubuntu", "Ubuntu 26.04"),
+                    ("windows11", "Windows 11"),
+                    ("custom", "Your own system"),
+                ] {
+                    if ui
+                        .selectable_label(active_default == key, label)
+                        .clicked()
+                    {
+                        settings.default_system = Some(key.to_string());
+                        *action = Some(Action::SaveSettings);
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Started by `petri run` with no system name and preselected when the app opens.",
+                )
+                .size(11.5)
+                .color(p.text_muted),
+            );
 
             ui.add_space(14.0);
             ui.label(RichText::new("Startup").strong());
@@ -1494,6 +1596,145 @@ impl Picker {
         }
     }
 
+    fn custom_install_modal(
+        &mut self,
+        ctx: &egui::Context,
+        p: Palette,
+        action: &mut Option<Action>,
+    ) {
+        let Some(mut dialog) = self.custom_install.clone() else {
+            return;
+        };
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique("custom install")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(
+                RichText::new("Install your own system")
+                    .size(17.0)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Choose an installer ISO. It opens in a sandbox window; shut it down from inside when it is set up and Petribox keeps it.",
+                )
+                .size(12.0)
+                .color(p.text_muted),
+            );
+            ui.add_space(12.0);
+
+            egui::Grid::new("custom_install_grid")
+                .num_columns(2)
+                .spacing([14.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("ISO file").color(p.text_muted));
+                    ui.horizontal(|ui| {
+                        let shown = match &dialog.iso {
+                            Some(path) => path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| scrub(&path.display().to_string())),
+                            None => "No .iso file chosen".into(),
+                        };
+                        ui.label(RichText::new(shown).monospace().size(12.0));
+                        if ui.button("Choose .iso...").clicked() {
+                            *action = Some(Action::PickCustomIso);
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Kind").color(p.text_muted));
+                    ui.horizontal(|ui| {
+                        for (kind, label) in [
+                            (SystemKind::Other, "Other (Linux, BSD, ...)"),
+                            (SystemKind::Windows, "Windows"),
+                        ] {
+                            if ui.selectable_label(dialog.kind == kind, label).clicked() {
+                                dialog.kind = kind;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Firmware").color(p.text_muted));
+                    ui.horizontal(|ui| {
+                        for (fw, label) in [("uefi", "UEFI"), ("bios", "BIOS")] {
+                            if ui
+                                .selectable_label(dialog.firmware == fw, label)
+                                .clicked()
+                            {
+                                dialog.firmware = fw.to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Disk size").color(p.text_muted));
+                    ui.horizontal(|ui| {
+                        for size in CUSTOM_DISK_OPTIONS {
+                            if ui
+                                .selectable_label(dialog.disk_size == size, size)
+                                .clicked()
+                            {
+                                dialog.disk_size = size.to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Network").color(p.text_muted));
+                    ui.horizontal(|ui| {
+                        for (mode, label) in [
+                            (NetworkMode::Internet, "Internet only"),
+                            (NetworkMode::None, "No network"),
+                            (NetworkMode::Host, "Host & LAN"),
+                        ] {
+                            if ui
+                                .selectable_label(dialog.network == mode, label)
+                                .clicked()
+                            {
+                                dialog.network = mode;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            if let Some(err) = &dialog.error {
+                ui.add_space(8.0);
+                theme::pill(ui, err, p.danger, p.danger_bg, Some(p.danger));
+            }
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let ready = dialog.iso.is_some() && !self.busy && self.host == Host::Ready;
+                if ui
+                    .add_enabled(
+                        ready,
+                        theme::primary_button("Start install", egui::vec2(0.0, 32.0), p),
+                    )
+                    .clicked()
+                    && let Some(iso) = dialog.iso.clone()
+                {
+                    *action = Some(Action::Setup(JobKind::InstallCustom(
+                        CustomInstallOptions {
+                            iso,
+                            kind: dialog.kind,
+                            firmware: dialog.firmware.clone(),
+                            disk_size: dialog.disk_size.clone(),
+                            network: dialog.network,
+                        },
+                    )));
+                    close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        self.custom_install = if close { None } else { Some(dialog) };
+    }
+
     fn build_log_modal(&mut self, ctx: &egui::Context, p: Palette) {
         let Some((title, log)) = self.build_log.as_ref() else {
             return;
@@ -1582,6 +1823,7 @@ fn request_setup(card: &SystemCard, action: &mut Option<Action>, confirm: &mut O
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn card_body(
     ui: &mut egui::Ui,
     card: &SystemCard,
@@ -1590,6 +1832,7 @@ fn card_body(
     p: Palette,
     action: &mut Option<Action>,
     confirm: &mut Option<Confirm>,
+    open_custom_iso: &mut bool,
 ) {
     match &card.state {
         CardState::Ready { disk_gb, idle_mb } => {
@@ -1600,11 +1843,12 @@ fn card_body(
                 }
             });
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!("{disk_gb:.1} GB, {idle_mb} MB when idle"))
-                    .size(12.0)
-                    .color(p.text_muted),
-            );
+            let detail = if *idle_mb > 0 {
+                format!("{disk_gb:.1} GB, {idle_mb} MB when idle")
+            } else {
+                format!("{disk_gb:.1} GB")
+            };
+            ui.label(RichText::new(detail).size(12.0).color(p.text_muted));
         }
         CardState::NotSetUp {
             download_mb,
@@ -1621,6 +1865,14 @@ fn card_body(
             let button = egui::Button::new(text).wrap();
             if ui.add_enabled(!busy && host_ready, button).clicked() {
                 request_setup(card, action, confirm);
+            }
+        }
+        CardState::NeedsIso => {
+            theme::pill(ui, "Not set up", p.text_muted, p.pill_bg, None);
+            ui.add_space(6.0);
+            let button = egui::Button::new("Install from ISO...").wrap();
+            if ui.add_enabled(!busy && host_ready, button).clicked() {
+                *open_custom_iso = true;
             }
         }
         CardState::SettingUp(progress) => {
@@ -1675,7 +1927,11 @@ fn card_body(
                     .add_enabled(!busy && host_ready, egui::Button::new("Try again"))
                     .clicked()
                 {
-                    request_setup(card, action, confirm);
+                    if card.key == "custom" {
+                        *open_custom_iso = true;
+                    } else {
+                        request_setup(card, action, confirm);
+                    }
                 }
                 if ui.small_button("Log").clicked() {
                     *action = Some(Action::ViewBuildLog(card.key.to_string()));
@@ -1837,7 +2093,7 @@ mod tests {
     #[test]
     fn coming_soon_cards_link_their_issue() {
         let mut h = harness(picker(ready_ubuntu()));
-        assert_eq!(h.query_all_by_label("Coming soon").count(), 3);
+        assert_eq!(h.query_all_by_label("Coming soon").count(), 2);
         h.get_by_label("Your own media");
         h.get_by_label("Issue #5").click();
         h.run();
@@ -2408,5 +2664,79 @@ mod tests {
             bounds.y1 <= 320.0,
             "Accept and build fell off the short window: {bounds:?}"
         );
+    }
+
+    #[test]
+    fn custom_iso_modal_picks_options_and_starts_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("alpine-3.21.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let bad = dir.path().join("not-an-iso.txt");
+        std::fs::write(&bad, b"txt").unwrap();
+
+        let mut h = harness(picker(catalog(&[])));
+        h.get_by_label("Install from ISO...").click();
+        h.run();
+        h.get_by_label("Install your own system");
+        assert!(
+            h.get_by_label("Start install")
+                .accesskit_node()
+                .is_disabled(),
+            "Start install stays disabled until an ISO is picked"
+        );
+        h.get_by_label("Choose .iso...").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::PickCustomIso));
+
+        // Non-.iso file is rejected cleanly.
+        h.state_mut().0.set_custom_iso(bad);
+        h.run();
+        h.get_by_label_contains("ends in .iso");
+        assert!(
+            h.get_by_label("Start install")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        // Valid .iso file enables Start install and passes all chosen options.
+        h.state_mut().0.set_custom_iso(iso.clone());
+        h.run();
+        h.get_by_label("Windows").click();
+        h.run();
+        h.get_by_label("BIOS").click();
+        h.run();
+        h.get_by_label("100G").click();
+        h.run();
+        h.get_by_label("No network").click();
+        h.run();
+        h.get_by_label("Start install").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::Setup(JobKind::InstallCustom(
+                CustomInstallOptions {
+                    iso,
+                    kind: SystemKind::Windows,
+                    firmware: "bios".into(),
+                    disk_size: "100G".into(),
+                    network: NetworkMode::None,
+                }
+            )))
+        );
+    }
+
+    #[test]
+    fn settings_modal_sets_default_system() {
+        let mut p = picker(ready_ubuntu());
+        p.show_settings = true;
+        let mut h = harness(p);
+        h.get_by_label("Default system");
+        h.query_all_by_label("Your own system")
+            .last()
+            .unwrap()
+            .click();
+        h.run();
+        assert_eq!(h.state().1.default_system.as_deref(), Some("custom"));
+        assert_eq!(h.state().2, Some(Action::SaveSettings));
     }
 }

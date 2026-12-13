@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex};
 /// Changed rectangles waiting for the UI. A full reader waits, which slows
 /// the guest's updates to what the window can show.
 const QUEUE: usize = 4;
+const INITIAL_CONNECT: std::time::Duration = std::time::Duration::from_secs(45);
+/// When QEMU restarts in the same run folder (for example during a Windows
+/// ISO install), keep trying to reconnect to `vnc.sock` for this long.
+const RECONNECT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+const RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Pointer buttons as VNC numbers them.
 pub const LEFT: u8 = 1;
@@ -74,46 +79,76 @@ impl Display {
         let _ = std::thread::Builder::new()
             .name("petribox-vnc".into())
             .spawn(move || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-                let stream = loop {
-                    if cancel.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    match petribox_core::os::UnixStream::connect(&path) {
-                        Ok(stream) => break stream,
-                        Err(_) if std::time::Instant::now() < deadline => {
-                            std::thread::sleep(std::time::Duration::from_millis(50));
+                let mut deadline = std::time::Instant::now() + INITIAL_CONNECT;
+                let mut connected_once = false;
+                let mut last_error: Option<String> = None;
+                loop {
+                    let stream = loop {
+                        if cancel.load(Ordering::SeqCst) {
+                            return;
                         }
-                        Err(e) => {
+                        if connected_once && !path.parent().is_some_and(std::path::Path::is_dir) {
+                            *why.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(last_error.unwrap_or_else(|| "The screen closed.".into()));
+                            ctx.request_repaint();
+                            return;
+                        }
+                        match petribox_core::os::UnixStream::connect(&path) {
+                            Ok(stream) => break stream,
+                            Err(_) if std::time::Instant::now() < deadline => {
+                                std::thread::sleep(RETRY_SLEEP);
+                            }
+                            Err(e) => {
+                                let msg = last_error.unwrap_or_else(|| {
+                                    format!("The screen could not be opened: {e}")
+                                });
+                                *why.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                                ctx.request_repaint();
+                                return;
+                            }
+                        }
+                    };
+                    let (out, shut) = match (stream.try_clone(), stream.try_clone()) {
+                        (Ok(out), Ok(shut)) => (out, shut),
+                        (Err(e), _) | (_, Err(e)) => {
                             *why.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(format!("The screen could not be opened: {e}"));
                             ctx.request_repaint();
                             return;
                         }
+                    };
+                    *thread.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(out));
+                    *closer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+                        let _ = shut.shutdown(std::net::Shutdown::Both);
+                    }));
+                    if cancel.load(Ordering::SeqCst) {
+                        if let Some(f) = closer.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            f();
+                        }
+                        return;
                     }
-                };
-                let (out, shut) = match (stream.try_clone(), stream.try_clone()) {
-                    (Ok(out), Ok(shut)) => (out, shut),
-                    (Err(e), _) | (_, Err(e)) => {
-                        *why.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(format!("The screen could not be opened: {e}"));
+                    let error = thread.run(stream);
+                    let was_ready = thread.ready.swap(false, Ordering::AcqRel);
+                    thread.ext_keys.store(false, Ordering::Relaxed);
+                    *thread.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *closer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    last_error = Some(error.to_string());
+                    if was_ready {
+                        connected_once = true;
+                        deadline = std::time::Instant::now() + RECONNECT_LIMIT;
+                    }
+                    if !path.parent().is_some_and(std::path::Path::is_dir)
+                        || std::time::Instant::now() >= deadline
+                    {
+                        *why.lock().unwrap_or_else(|e| e.into_inner()) = last_error;
                         ctx.request_repaint();
                         return;
                     }
-                };
-                *thread.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(out));
-                *closer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
-                    let _ = shut.shutdown(std::net::Shutdown::Both);
-                }));
-                if cancel.load(Ordering::SeqCst) {
-                    if let Some(f) = closer.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                        f();
-                    }
-                    return;
+                    std::thread::sleep(RETRY_SLEEP);
                 }
-                let error = thread.run(stream);
-                *why.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_string());
-                ctx.request_repaint();
             });
         Display {
             frames,
@@ -291,7 +326,7 @@ struct Reader {
 
 impl Reader {
     /// Runs until the connection ends; returns why.
-    fn run<S: Read + Write>(self, stream: S) -> vnc::Error {
+    fn run<S: Read + Write>(&self, stream: S) -> vnc::Error {
         let mut client = match Client::handshake(stream) {
             Ok(client) => client,
             Err(e) => return e,
@@ -587,6 +622,92 @@ pub mod tests {
         assert!(display.texture().is_none());
         assert!(display.ended().is_none());
         drop(display);
+    }
+
+    #[test]
+    fn reconnects_when_the_server_restarts_in_the_same_run_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("vnc.sock");
+        let sock_server = sock.clone();
+        let (phase1_done_tx, phase1_done_rx) = channel();
+
+        let server = std::thread::spawn(move || {
+            // First QEMU instance serves an 8x6 frame, then exits for a guest restart.
+            let listener = petribox_core::os::UnixListener::bind(&sock_server).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = qemu_greeting(8, 6, "QEMU (install 1)");
+            greeting.extend(full_update(8, 6, 0x20));
+            stream.write_all(&greeting).unwrap();
+            stream.flush().unwrap();
+            phase1_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(stream);
+            drop(listener);
+            let _ = std::fs::remove_file(&sock_server);
+            // Brief gap while the supervisor starts the next QEMU process.
+            std::thread::sleep(Duration::from_millis(120));
+
+            // Second QEMU instance binds the same vnc.sock and serves a 10x8 frame.
+            let listener = petribox_core::os::UnixListener::bind(&sock_server).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = qemu_greeting(10, 8, "QEMU (install 2)");
+            greeting.extend(full_update(10, 8, 0x90));
+            stream.write_all(&greeting).unwrap();
+            stream.flush().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(300));
+        });
+
+        let ctx = egui::Context::default();
+        let mut display = Display::connect(&sock, ctx.clone());
+        wait_for_screen(&mut display, &ctx);
+        assert_eq!(display.size(), Some((8, 6)));
+
+        phase1_done_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while display.size() != Some((10, 8)) {
+            assert!(
+                Instant::now() < deadline,
+                "display never reconnected: ended={:?}",
+                display.ended()
+            );
+            display.update(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(display.ended().is_none());
+        drop(display);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stops_reconnecting_when_the_run_folder_disappears() {
+        let parent = tempfile::tempdir().unwrap();
+        let run_dir = parent.path().join("run1");
+        std::fs::create_dir(&run_dir).unwrap();
+        let sock = run_dir.join("vnc.sock");
+        let listener = petribox_core::os::UnixListener::bind(&sock).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut display = Display::connect(&sock, ctx.clone());
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut greeting = qemu_greeting(8, 6, "QEMU (ending)");
+        greeting.extend(full_update(8, 6, 0x40));
+        stream.write_all(&greeting).unwrap();
+        stream.flush().unwrap();
+        wait_for_screen(&mut display, &ctx);
+
+        drop(stream);
+        drop(listener);
+        std::fs::remove_dir_all(&run_dir).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while display.ended().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "display never noticed folder removal"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Frames a second that reach the window while the guest's screen moves.

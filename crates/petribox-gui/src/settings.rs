@@ -39,6 +39,7 @@ pub struct RunChoice {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
+    pub default_system: Option<String>,
     pub last_system: Option<String>,
     pub per_system: BTreeMap<String, RunChoice>,
     pub theme: Theme,
@@ -51,6 +52,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
+            default_system: None,
             last_system: None,
             per_system: BTreeMap::new(),
             theme: Theme::System,
@@ -122,6 +124,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join(FILE);
         let mut s = Settings {
+            default_system: Some("custom".into()),
             last_system: Some("ubuntu".into()),
             theme: Theme::Dark,
             open_last_right_away: true,
@@ -162,5 +165,22 @@ mod tests {
         assert_eq!(s.theme, Theme::Light);
         assert_eq!(s.per_system["ubuntu"].cpus, Some(2));
         assert!(path.exists(), "a newer file is not treated as broken");
+    }
+
+    #[test]
+    fn default_system_is_read_by_core() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = petribox_core::paths::DataPaths {
+            root: d.path().to_path_buf(),
+        };
+        let s = Settings {
+            default_system: Some("custom".into()),
+            ..Settings::default()
+        };
+        s.save(&d.path().join(FILE)).unwrap();
+        assert_eq!(
+            petribox_core::config::default_system(&paths),
+            petribox_core::spec::GuestOs::Custom
+        );
     }
 }

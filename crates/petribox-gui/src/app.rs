@@ -102,7 +102,11 @@ impl App {
             .as_ref()
             .and_then(|p| list_images(p).ok())
             .unwrap_or_default();
-        let mut picker = Picker::new(catalog(&images), settings.last_system.as_deref());
+        let startup_pick = settings
+            .default_system
+            .as_deref()
+            .or(settings.last_system.as_deref());
+        let mut picker = Picker::new(catalog(&images), startup_pick);
         if let Some(p) = &paths {
             picker.data_folder = scrub(&p.root.display().to_string());
             picker.kept = list_kept_sandboxes(p).unwrap_or_default();
@@ -320,6 +324,27 @@ impl App {
                     };
                 }
             }
+            JobKind::InstallCustom(_) => {
+                let images = self
+                    .paths
+                    .as_ref()
+                    .and_then(|p| list_images(p).ok())
+                    .unwrap_or_default();
+                let fresh = catalog(&images);
+                if let Some(card) = self.picker.cards.iter_mut().find(|c| c.key == "custom") {
+                    card.state = match outcome {
+                        Outcome::Failed(message) => CardState::Failed {
+                            log_tail: Vec::new(),
+                            message,
+                        },
+                        Outcome::Done(_) | Outcome::Cancelled => fresh
+                            .into_iter()
+                            .find(|c| c.key == "custom")
+                            .map(|c| c.state)
+                            .unwrap_or(CardState::NeedsIso),
+                    };
+                }
+            }
             JobKind::RemoveImage(_) | JobKind::ResetSandbox(_) => {
                 self.refresh_cards();
                 self.picker.notice = match outcome {
@@ -444,6 +469,11 @@ impl App {
                     self.picker.notice = session::open_window(&line)
                         .err()
                         .map(|e| format!("The sandbox window could not open: {e}"));
+                }
+            }
+            Action::PickCustomIso => {
+                if let Some(path) = pick_iso_dialog() {
+                    self.picker.set_custom_iso(path);
                 }
             }
             Action::OpenWindow(id) => {
@@ -602,13 +632,15 @@ impl Window {
         while let Some(reading) = self.stats.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match reading {
                 Reading::Usage(usage) => {
-                    self.sandbox.usage = Some(usage);
-                    self.sandbox.devtools.record_usage(usage);
-                    // Guest numbers come from the agent, so it is there.
-                    if self.sandbox.copier.is_none()
-                        && let Some(dir) = self.run_dir.clone()
-                    {
-                        self.attach_agent_tools(&dir);
+                    if self.sandbox.has_agent {
+                        self.sandbox.usage = Some(usage);
+                        self.sandbox.devtools.record_usage(usage);
+                        // Guest numbers come from the agent, so it is there.
+                        if self.sandbox.copier.is_none()
+                            && let Some(dir) = self.run_dir.clone()
+                        {
+                            self.attach_agent_tools(&dir);
+                        }
                     }
                 }
                 Reading::Gone => {
@@ -635,6 +667,11 @@ impl Window {
             };
         }
         self.sandbox.system = status.os.to_string();
+        self.sandbox.has_agent = status.os != petribox_core::spec::GuestOs::Custom;
+        self.sandbox.installing = status.os == petribox_core::spec::GuestOs::Custom
+            && !paths
+                .golden_disk(petribox_core::spec::GuestOs::Custom)
+                .is_file();
         self.sandbox.id = Some(status.id.clone());
         self.sandbox.name = status.persist.clone();
         self.sandbox.network = status.network;
@@ -654,7 +691,7 @@ impl Window {
         }
         // Only a sandbox with the guest agent can take files or run tools. One
         // that is still starting gets them with its first guest numbers.
-        if status.agent.is_some() {
+        if self.sandbox.has_agent && status.agent.is_some() {
             self.attach_agent_tools(&run_dir);
         }
         self.stats = Some(session::watch(run_dir.clone(), ctx.clone()));
@@ -729,6 +766,20 @@ fn open_config_dialog() -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn open_config_dialog() -> Option<PathBuf> {
+    None
+}
+
+/// Picks a `.iso` installer image for "Your own system".
+#[cfg(windows)]
+fn pick_iso_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Choose an installer ISO")
+        .add_filter("ISO disc image", &["iso"])
+        .pick_file()
+}
+
+#[cfg(not(windows))]
+fn pick_iso_dialog() -> Option<PathBuf> {
     None
 }
 
