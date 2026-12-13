@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use petribox_core::engine::{
     COPY_OUT_MAX, CopyOutRequest, Landed, RUN_MAX_OUTPUT, RunEvent, RunReport, RunRequest,
 };
-use petribox_core::paths::scrub;
+use petribox_core::paths::{fits_windows, scrub};
 use petribox_core::text::for_terminal;
 use petribox_core::{Error, Result};
 use petribox_proto::ProcSample;
@@ -20,13 +20,17 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 /// Maximum samples retained for each live sparkline chart.
 const HISTORY_LEN: usize = 60;
 /// Maximum retained UI text bytes for command output, so memory stays bounded.
 const MAX_UI_OUTPUT: usize = 256 * 1024;
+/// Maximum retained UI lines so rapid 1-byte chunks cannot freeze rendering.
+const MAX_UI_LINES: usize = 2_000;
+/// Maximum bytes held in a single rendered output line.
+const MAX_LINE_BYTES: usize = 4096;
 /// Maximum command history entries.
 const MAX_CMD_HISTORY: usize = 30;
 /// How often a watched guest PID is sampled.
@@ -71,6 +75,7 @@ impl CwdChoice {
 struct OutputLine {
     err: bool,
     text: String,
+    ended: bool,
 }
 
 enum RunMsg {
@@ -145,7 +150,7 @@ pub struct DevTools {
     timeout_s: u32,
     history: Vec<String>,
     history_pos: Option<usize>,
-    output: Vec<OutputLine>,
+    output: VecDeque<OutputLine>,
     output_bytes: usize,
     output_truncated: bool,
     run_job: Option<RunJob>,
@@ -187,7 +192,7 @@ impl DevTools {
             timeout_s: 120,
             history: Vec::new(),
             history_pos: None,
-            output: Vec::new(),
+            output: VecDeque::new(),
             output_bytes: 0,
             output_truncated: false,
             run_job: None,
@@ -198,7 +203,7 @@ impl DevTools {
             sys_ram_total: 0,
             pid_input: String::new(),
             watch_job: None,
-            guest_path: "Desktop/".into(),
+            guest_path: String::new(),
             parent_dir: None,
             folder_name: String::new(),
             max_bytes: COPY_OUT_MAX,
@@ -236,22 +241,30 @@ impl DevTools {
     pub fn poll(&mut self) {
         if let Some(job) = &mut self.run_job {
             let mut finished = None;
-            while let Ok(msg) = job.rx.try_recv() {
-                match msg {
-                    RunMsg::Started(pid) => {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(RunMsg::Started(pid)) => {
                         job.pid = Some(pid);
                         self.last_pid = Some(pid);
                     }
-                    RunMsg::Out { err, text } => {
+                    Ok(RunMsg::Out { err, text }) => {
                         append_output(
                             &mut self.output,
                             &mut self.output_bytes,
                             &mut self.output_truncated,
                             err,
-                            text,
+                            &text,
                         );
                     }
-                    RunMsg::Done(res) => finished = Some(res),
+                    Ok(RunMsg::Done(res)) => {
+                        finished = Some(res);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some(Err("Command runner stopped unexpectedly.".into()));
+                        break;
+                    }
                 }
             }
             if let Some(res) = finished {
@@ -263,9 +276,9 @@ impl DevTools {
             }
         }
         if let Some(job) = &mut self.watch_job {
-            while let Ok(msg) = job.rx.try_recv() {
-                match msg {
-                    WatchMsg::Sample(sample) => {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(WatchMsg::Sample(sample)) => {
                         job.alive = sample.alive;
                         job.last_error = None;
                         push_capped(&mut job.cpu, sample.cpu_percent.clamp(0.0, 1600.0));
@@ -275,18 +288,37 @@ impl DevTools {
                         }
                         push_capped(&mut job.rss_mb, rss);
                     }
-                    WatchMsg::Error(why) => {
+                    Ok(WatchMsg::Error(why)) => {
+                        job.alive = false;
                         job.last_error = Some(why);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        if job.alive {
+                            job.alive = false;
+                            if job.last_error.is_none() {
+                                job.last_error = Some("Process monitor stopped.".into());
+                            }
+                        }
+                        break;
                     }
                 }
             }
         }
         if let Some(job) = &mut self.fetch_job {
             let mut finished = None;
-            while let Ok(msg) = job.rx.try_recv() {
-                match msg {
-                    FetchMsg::Progress(bytes) => job.bytes = bytes,
-                    FetchMsg::Done(res) => finished = Some(res),
+            loop {
+                match job.rx.try_recv() {
+                    Ok(FetchMsg::Progress(bytes)) => job.bytes = bytes,
+                    Ok(FetchMsg::Done(res)) => {
+                        finished = Some(res);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some(Err("Copy out stopped unexpectedly.".into()));
+                        break;
+                    }
                 }
             }
             if let Some(res) = finished {
@@ -380,12 +412,11 @@ impl DevTools {
                     .hint_text("Command in guest, e.g. ls -la or uname -a")
                     .desired_width(input_width),
             );
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_run {
+                submit = true;
+            }
             if edit.has_focus() {
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_run {
-                    submit = true;
-                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp))
-                    && !self.history.is_empty()
-                {
+                if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.history.is_empty() {
                     let next = match self.history_pos {
                         None => self.history.len() - 1,
                         Some(idx) => idx.saturating_sub(1),
@@ -459,7 +490,13 @@ impl DevTools {
                         self.last_report = None;
                     }
                     if ui.small_button("Copy output").clicked() {
-                        let all: String = self.output.iter().map(|l| l.text.as_str()).collect();
+                        let mut all = String::with_capacity(self.output_bytes);
+                        for line in &self.output {
+                            all.push_str(&line.text);
+                            if line.ended {
+                                all.push('\n');
+                            }
+                        }
                         ctx.copy_text(all);
                     }
                 }
@@ -485,36 +522,42 @@ impl DevTools {
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if self.output_truncated {
-                            ui.label(
-                                RichText::new("(earlier output trimmed to stay within memory budget)")
-                                    .size(11.0)
-                                    .color(p.text_muted),
-                            );
-                        }
-                        if self.output.is_empty() {
-                            let msg = if self.run_job.is_some() {
-                                "Waiting for output..."
-                            } else {
-                                "Run any program inside the sandbox. Output is sanitized before display."
-                            };
-                            ui.label(RichText::new(msg).size(12.0).color(p.text_muted));
-                        } else {
-                            for chunk in &self.output {
-                                let color = if chunk.err { p.danger } else { p.text };
-                                ui.label(
-                                    RichText::new(&chunk.text)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(color),
-                                );
+                if self.output_truncated {
+                    ui.label(
+                        RichText::new("(earlier output trimmed to stay within memory budget)")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                }
+                if self.output.is_empty() {
+                    let msg = if self.run_job.is_some() {
+                        "Waiting for output..."
+                    } else {
+                        "Run any program inside the sandbox. Output is sanitized before display."
+                    };
+                    ui.label(RichText::new(msg).size(12.0).color(p.text_muted));
+                } else {
+                    let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(16.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show_rows(ui, row_height, self.output.len(), |ui, row_range| {
+                            for idx in row_range {
+                                if let Some(line) = self.output.get(idx) {
+                                    let color = if line.err { p.danger } else { p.text };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&line.text)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(color),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
                             }
-                        }
-                    });
+                        });
+                }
             });
     }
 
@@ -636,7 +679,7 @@ impl DevTools {
                     .hint_text("e.g. 1234")
                     .desired_width(88.0),
             );
-            let enter = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let parsed = self.pid_input.trim().parse::<u32>().ok().filter(|&n| n > 0);
             let can_watch = running && self.watcher.is_some();
             if (ui
@@ -848,9 +891,9 @@ impl DevTools {
             let ready = running
                 && self.fetcher.is_some()
                 && !busy
-                && !self.guest_path.trim().is_empty()
+                && !normalize_guest_path(&self.guest_path).is_empty()
                 && self.parent_dir.is_some()
-                && !self.folder_name.trim().is_empty();
+                && !self.folder_name.is_empty();
             if let Some(job) = &self.fetch_job {
                 ui.label(format!("Copying out: {} received...", format_bytes(job.bytes)));
                 if ui.add(theme::danger_button("Cancel", p)).clicked() {
@@ -900,21 +943,22 @@ impl DevTools {
         let (Some(fetcher), Some(parent)) = (self.fetcher.clone(), self.parent_dir.clone()) else {
             return;
         };
-        let guest_path = self.guest_path.trim().to_string();
-        let folder = self.folder_name.trim().to_string();
+        let guest_path = normalize_guest_path(&self.guest_path);
+        let folder = self.folder_name.clone();
         if guest_path.is_empty() || folder.is_empty() {
             return;
         }
-        if folder == "." || folder == ".." || folder.contains(['/', '\\', ':', '\0']) {
+        if folder == "." || folder == ".." || !fits_windows(&folder) {
             self.fetch_result = Some(Err(
-                "Enter a single new folder name (no slashes, colons, or '..').".into(),
+                "Enter a valid Windows folder name (no trailing spaces or dots, no slashes, colons, or reserved names)."
+                    .into(),
             ));
             return;
         }
         let dest = parent.join(&folder);
         if dest.exists() {
             self.fetch_result = Some(Err(
-                "That folder already exists — pick a new folder name.".into()
+                "That folder already exists; pick a new folder name.".into()
             ));
             return;
         }
@@ -1031,26 +1075,71 @@ fn push_capped(buf: &mut VecDeque<f32>, value: f32) {
     buf.push_back(value);
 }
 
+/// Normalizes a user-typed guest path: trims whitespace, strips leading `~/`
+/// (or `~\`) and trailing slashes so the agent's relative-path check accepts it.
+pub fn normalize_guest_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("~/") {
+        s = rest.to_string();
+    } else if s == "~" {
+        s.clear();
+    }
+    while s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
 fn append_output(
-    lines: &mut Vec<OutputLine>,
+    lines: &mut VecDeque<OutputLine>,
     bytes: &mut usize,
     truncated: &mut bool,
     err: bool,
-    text: String,
+    text: &str,
 ) {
-    *bytes += text.len();
-    if let Some(last) = lines.last_mut()
-        && last.err == err
-        && last.text.len() + text.len() <= 4096
-    {
-        last.text.push_str(&text);
-    } else {
-        lines.push(OutputLine { err, text });
+    for piece in text.split_inclusive('\n') {
+        let ended = piece.ends_with('\n');
+        let body = piece.strip_suffix('\n').unwrap_or(piece);
+        if let Some(last) = lines.back_mut()
+            && !last.ended
+            && last.err == err
+            && last.text.len() + body.len() <= MAX_LINE_BYTES
+        {
+            last.text.push_str(body);
+            last.ended = ended;
+            *bytes += body.len();
+        } else {
+            let mut rest = body;
+            loop {
+                let take = if rest.len() <= MAX_LINE_BYTES {
+                    rest.len()
+                } else {
+                    let mut cut = MAX_LINE_BYTES;
+                    while !rest.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    cut
+                };
+                let head = &rest[..take];
+                rest = &rest[take..];
+                let line_ended = ended && rest.is_empty();
+                *bytes += head.len();
+                lines.push_back(OutputLine {
+                    err,
+                    text: head.to_string(),
+                    ended: line_ended,
+                });
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
     }
-    while *bytes > MAX_UI_OUTPUT && lines.len() > 1 {
-        let removed = lines.remove(0);
-        *bytes = bytes.saturating_sub(removed.text.len());
-        *truncated = true;
+    while (*bytes > MAX_UI_OUTPUT || lines.len() > MAX_UI_LINES) && lines.len() > 1 {
+        if let Some(removed) = lines.pop_front() {
+            *bytes = bytes.saturating_sub(removed.text.len());
+            *truncated = true;
+        }
     }
 }
 
@@ -1274,21 +1363,164 @@ mod tests {
 
         let mut dev = DevTools::new();
         dev.open_tab(Tab::CopyOut);
-        dev.guest_path = "Desktop/a.txt".into();
+        dev.guest_path = "~/Desktop/a.txt/".into();
         dev.parent_dir = Some(dir.path().to_path_buf());
-        dev.folder_name = "../escape".into();
         dev.fetcher = Some(Arc::new(|_, _| panic!("fetcher must not run")));
 
         let mut h = harness(dev);
-        h.query_all_by_label("Copy out").last().unwrap().click();
-        h.run_steps(2);
-        h.get_by_label_contains("Enter a single new folder name");
+        for bad in ["../escape", "out.", "out ", "a<b>c", "CON"] {
+            h.state_mut().folder_name = bad.into();
+            h.run_steps(1);
+            h.query_all_by_label("Copy out").last().unwrap().click();
+            h.run_steps(2);
+            h.get_by_label_contains("valid Windows folder name");
+        }
 
         h.state_mut().folder_name = "taken".into();
         h.run_steps(1);
         h.query_all_by_label("Copy out").last().unwrap().click();
         h.run_steps(2);
         h.get_by_label_contains("already exists");
+    }
+
+    #[test]
+    fn normalize_guest_path_strips_tilde_and_trailing_slashes() {
+        assert_eq!(normalize_guest_path("~/Desktop/report/"), "Desktop/report");
+        assert_eq!(normalize_guest_path("Desktop/"), "Desktop");
+        assert_eq!(normalize_guest_path("~\\Desktop\\a.txt"), "Desktop/a.txt");
+        assert_eq!(normalize_guest_path("~/"), "");
+        assert_eq!(normalize_guest_path("~"), "");
+        assert!(DevTools::new().guest_path.is_empty());
+    }
+
+    #[test]
+    fn append_output_caps_alternating_one_byte_chunks() {
+        let mut lines = VecDeque::new();
+        let mut bytes = 0;
+        let mut truncated = false;
+        for i in 0..5_000 {
+            append_output(&mut lines, &mut bytes, &mut truncated, i % 2 == 0, "x");
+        }
+        assert!(truncated);
+        assert!(lines.len() <= MAX_UI_LINES);
+        assert!(bytes <= MAX_UI_OUTPUT);
+    }
+
+    #[test]
+    fn disconnected_workers_clear_active_jobs_with_error() {
+        let mut dev = DevTools::new();
+        let (run_tx, run_rx) = channel();
+        drop(run_tx);
+        dev.run_job = Some(RunJob {
+            rx: run_rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            pid: None,
+            started: Instant::now(),
+        });
+        let (fetch_tx, fetch_rx) = channel();
+        drop(fetch_tx);
+        dev.fetch_job = Some(FetchJob {
+            rx: fetch_rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            bytes: 0,
+            dest_display: "out".into(),
+        });
+        let (watch_tx, watch_rx) = channel();
+        drop(watch_tx);
+        dev.watch_job = Some(WatchJob {
+            pid: 99,
+            rx: watch_rx,
+            stop: Arc::new(AtomicBool::new(false)),
+            alive: true,
+            cpu: VecDeque::new(),
+            rss_mb: VecDeque::new(),
+            peak_rss_mb: 0.0,
+            last_error: None,
+        });
+
+        dev.poll();
+        assert!(dev.run_job.is_none());
+        assert!(matches!(dev.last_report, Some(Err(_))));
+        assert!(dev.fetch_job.is_none());
+        assert!(matches!(dev.fetch_result, Some(Err(_))));
+        let watch = dev.watch_job.as_ref().unwrap();
+        assert!(!watch.alive);
+        assert!(watch.last_error.is_some());
+    }
+
+    #[test]
+    fn watch_error_marks_process_not_alive() {
+        let mut dev = DevTools::new();
+        dev.open_tab(Tab::Monitor);
+        dev.pid_input = "888".into();
+        dev.watcher = Some(Arc::new(|_| Err(Error::Engine("agent gone".into()))));
+
+        let mut h = harness(dev);
+        h.get_by_label("Watch").click();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while h
+            .state()
+            .watch_job
+            .as_ref()
+            .is_none_or(|j| j.last_error.is_none())
+        {
+            assert!(Instant::now() < deadline, "watch error never arrived");
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!h.state().watch_job.as_ref().unwrap().alive);
+        assert!(h.query_by_label("Watching PID 888").is_none());
+    }
+
+    #[test]
+    fn pressing_enter_in_run_and_monitor_inputs_submits() {
+        let mut dev = DevTools::new();
+        dev.open = true;
+        dev.command = "echo ok".into();
+        dev.runner = Some(Arc::new(|req, _| {
+            assert_eq!(req.argv, vec!["echo", "ok"]);
+            Ok(RunReport {
+                pid: 55,
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                output_cut: false,
+            })
+        }));
+
+        let mut h = harness(dev);
+        h.get_by_role(egui::accesskit::Role::TextInput).focus();
+        h.run_steps(1);
+        h.key_press(egui::Key::Enter);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while h.query_by_label("Exit 0").is_none() {
+            assert!(Instant::now() < deadline, "Enter did not submit Run");
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Also test Enter inside the Monitor PID box.
+        let mut dev = DevTools::new();
+        dev.open_tab(Tab::Monitor);
+        dev.pid_input = "321".into();
+        dev.watcher = Some(Arc::new(|pid| {
+            Ok(ProcSample {
+                pid,
+                alive: false,
+                cpu_percent: 10.0,
+                rss_kb: 64 * 1024,
+            })
+        }));
+        let mut h = harness(dev);
+        h.get_by_role(egui::accesskit::Role::TextInput).focus();
+        h.run_steps(1);
+        h.key_press(egui::Key::Enter);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while h.query_by_label("PID 321 exited").is_none() {
+            assert!(Instant::now() < deadline, "Enter did not submit Monitor");
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
