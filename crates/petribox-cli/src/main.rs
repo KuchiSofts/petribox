@@ -42,6 +42,8 @@ enum Command {
     Exec(cmd::exec::Args),
     /// Record a sandbox process's CPU and memory over time
     Watch(cmd::watch::Args),
+    /// Install a newer Petribox release
+    Update(cmd::update::Args),
     #[command(hide = true)]
     Supervise,
 }
@@ -61,6 +63,7 @@ fn main() -> ExitCode {
         Command::CopyOut(args) => finish(args.json, cmd::copy_out::run(&args)),
         Command::Exec(args) => cmd::exec::run(&args),
         Command::Watch(args) => finish(args.json, cmd::watch::run(&args)),
+        Command::Update(args) => finish(args.json, cmd::update::run(&args)),
         Command::Supervise => cmd::supervise::run(started),
     }
 }
