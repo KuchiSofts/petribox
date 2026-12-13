@@ -43,9 +43,9 @@ try {
 
     Say 'PETRI-STEP agent'
     Copy-Item "$Stick\petribox-agent.exe" "$install\petribox-agent.exe" -Force
-    Copy-Item "$Stick\start.ps1" "$home_dir\start.ps1" -Force
+    Copy-Item "$Stick\start.ps1" "$install\start.ps1" -Force
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$home_dir\start.ps1`""
+        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$install\start.ps1`""
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User 'tester'
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
