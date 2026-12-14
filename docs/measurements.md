@@ -1,6 +1,6 @@
 # Measurements
 
-Numbers from the step 1 acceptance runs. Start time is the `start_ms` that `petri run ubuntu --detach --json` reports: from the start of the supervisor process to the guest's ready line, which the guest sends once the desktop of the `tester` session is on screen. Each row is `cargo xtask bench-start --runs 10` (one start thrown away first, then ten starts with a window and the default hardware).
+Numbers from the step 1 acceptance runs. Start time is the `start_ms` that `petri run ubuntu --detach --json` reports: from the start of the supervisor process to the guest's ready line, which the guest sends once the desktop of the `tester` session is on screen. Each row is `cargo xtask bench-start --runs 10` (one start thrown away first, then ten starts with a window and the default hardware). With `--headless` the starts open no window.
 
 ## Setup
 
@@ -29,6 +29,19 @@ Measured on 2026-12-14 with `cargo xtask bench-start --runs 10` on the same PC, 
 The Ubuntu kernel has the disk, ext4 and virtio drivers built in, so it can mount the root disk on its own. Leaving out the ramdisk saves about 2.5 s. In a guest started this way, no unit failed and `systemd-analyze` reported 1.4 s for the kernel and 3.3 s for user space. Images built before this change name their ramdisk in the manifest and still start with it.
 
 Starting from a saved snapshot was tried as well. QEMU 11.1 under the Windows hypervisor refuses to save one ("State blocked due to missing dirty memory tracking support"), so that path is closed for now.
+
+## Tried and dropped
+
+Measured on 2026-12-14 with `cargo xtask bench-start --runs 10 --headless`, one image before and one after each change.
+
+| Change | Median | Minimum | Maximum |
+|---|---|---|---|
+| None (image without a ramdisk) | 12.9 s | 12.6 s | 13.4 s |
+| `/boot` and `/boot/efi` mounted on first use, and the phone, camera, online accounts, modem and smart card services masked | 13.8 s | 12.9 s | 14.0 s |
+
+Neither change helps. `/boot` is mounted during the start anyway, because the `/boot/efi` automount inside it needs it, and systemd-logind opens `/boot/efi` 6.5 s in. GNOME still asks for the masked services over D-Bus, gets an error for each, and its session ends later.
+
+A sandbox started with no window takes longer than one with a window: 12.9 s against 10.2 s on the same image. The cause is not known yet.
 
 ## Display device and firmware
 

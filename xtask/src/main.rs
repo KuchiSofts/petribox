@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: cargo xtask privacy-check [--staged]
-       cargo xtask bench-start [--runs 10]
+       cargo xtask bench-start [--runs 10] [--headless]
        cargo xtask agent
        cargo xtask budget [--minutes 30]";
 
