@@ -92,6 +92,56 @@ fn escape_path(path: &Path) -> String {
     escape_opt(&path.display().to_string())
 }
 
+/// CPU features whose registers only XSAVE saves: AVX and everything built
+/// on it. QEMU names, as `-cpu help` lists them.
+const NEEDS_XSAVE: &[&str] = &[
+    "avx",
+    "avx2",
+    "fma",
+    "fma4",
+    "xop",
+    "f16c",
+    "avx-vnni",
+    "avx-vnni-int8",
+    "avx-vnni-int16",
+    "avx-ifma",
+    "avx-ne-convert",
+    "vaes",
+    "vpclmulqdq",
+    "sha512",
+    "sm3",
+    "sm4",
+    "avx512f",
+    "avx512dq",
+    "avx512ifma",
+    "avx512pf",
+    "avx512er",
+    "avx512cd",
+    "avx512bw",
+    "avx512vl",
+    "avx512vbmi",
+    "avx512vbmi2",
+    "avx512vnni",
+    "avx512bitalg",
+    "avx512-vpopcntdq",
+    "avx512-4vnniw",
+    "avx512-4fmaps",
+    "avx512-bf16",
+    "avx512-fp16",
+    "avx512-vp2intersect",
+    "avx10",
+    "amx-tile",
+    "amx-int8",
+    "amx-bf16",
+    "amx-fp16",
+    "amx-complex",
+    "amx-avx512",
+    "amx-fp8",
+    "amx-movrs",
+    "amx-tf32",
+    "xfd",
+];
+
 pub fn build_args(
     q: &QemuInstall,
     spec: &VmSpec,
@@ -112,10 +162,17 @@ pub fn build_args(
     // virtualization, the guest then stops with an unrecoverable exception
     // as soon as the installed system starts. XSAVE is hidden too: with it,
     // QEMU logs "failed to get xsave state" and the guest dies the same way
-    // on its first start after setup.
+    // on its first start after setup. Every feature that keeps its state
+    // through XSAVE goes with it: the guest cannot use them, and a program
+    // that tests the AVX2 bit alone would run AVX code and crash.
     let windows = spec.os == GuestOs::Windows11 || files.windows_cpu;
     let cpu = if windows && tuning.accel == "whpx" {
-        format!("{},-vmx,-xsave", tuning.cpu_base)
+        let mut cpu = format!("{},-vmx,-xsave", tuning.cpu_base);
+        for feature in NEEDS_XSAVE {
+            cpu.push_str(",-");
+            cpu.push_str(feature);
+        }
+        cpu
     } else {
         tuning.cpu_base.clone()
     };
@@ -665,7 +722,41 @@ mod tests {
             "{a:?}"
         );
         assert!(!a.iter().any(|x| x.contains("ide-hd")), "{a:?}");
-        assert!(has(&a, "-cpu", "host,-vmx,-xsave"), "{a:?}");
+        assert!(
+            has(&a, "-cpu", &format!("host,-vmx,-xsave,{}", hidden())),
+            "{a:?}"
+        );
+    }
+
+    /// Without XSAVE the guest cannot use AVX, so the CPU must not offer
+    /// it: programs that test only the AVX2 bit, such as the Inno Setup
+    /// loader, run AVX code and crash ("Runtime error 255").
+    #[test]
+    fn a_cpu_without_xsave_offers_no_avx() {
+        let windows = petribox_core::config::resolve("windows11", &Default::default(), 16).unwrap();
+        let a = build_args(&q(), &windows, &files(), &tuning(), "t");
+        let at = a.iter().position(|x| x == "-cpu").unwrap();
+        let hidden: Vec<&str> = a[at + 1]
+            .split(',')
+            .filter_map(|f| f.strip_prefix('-'))
+            .collect();
+        for needs_xsave in [
+            "xsave",
+            "avx",
+            "avx2",
+            "fma",
+            "f16c",
+            "avx512f",
+            "avx512bw",
+            "avx512vl",
+            "avx-vnni",
+            "vaes",
+            "vpclmulqdq",
+            "amx-tile",
+            "avx10",
+        ] {
+            assert!(hidden.contains(&needs_xsave), "{needs_xsave}: {a:?}");
+        }
     }
 
     #[test]
@@ -677,19 +768,29 @@ mod tests {
             ..files()
         };
         let a = build_args(&q(), &custom, &f, &tuning(), "t");
-        assert!(has(&a, "-cpu", "host,-vmx,-xsave"), "{a:?}");
+        assert!(
+            has(&a, "-cpu", &format!("host,-vmx,-xsave,{}", hidden())),
+            "{a:?}"
+        );
     }
 
     #[test]
     fn windows_under_whpx_gets_no_vmx() {
         let windows = petribox_core::config::resolve("windows11", &Default::default(), 16).unwrap();
         let a = build_args(&q(), &windows, &files(), &tuning(), "t");
-        assert!(has(&a, "-cpu", "host,-vmx,-xsave"), "{a:?}");
+        assert!(
+            has(&a, "-cpu", &format!("host,-vmx,-xsave,{}", hidden())),
+            "{a:?}"
+        );
         let mut named = windows.clone();
         named.hardware.cpu_name = Some("Test CPU".into());
         let a = build_args(&q(), &named, &files(), &tuning(), "t");
         assert!(
-            has(&a, "-cpu", "host,-vmx,-xsave,model-id=Test CPU"),
+            has(
+                &a,
+                "-cpu",
+                &format!("host,-vmx,-xsave,{},model-id=Test CPU", hidden())
+            ),
             "{a:?}"
         );
         // Ubuntu never starts a hypervisor, and another accelerator is left alone.
@@ -744,6 +845,12 @@ mod tests {
 
     fn args(spec: &VmSpec, t: &Tuning) -> Vec<String> {
         build_args(&q(), spec, &files(), t, "petribox ubuntu 3fa9c2d1")
+    }
+
+    /// The features a Windows CPU under WHPX hides after VMX and XSAVE.
+    fn hidden() -> String {
+        let flags: Vec<String> = NEEDS_XSAVE.iter().map(|f| format!("-{f}")).collect();
+        flags.join(",")
     }
 
     fn has(a: &[String], flag: &str, value: &str) -> bool {

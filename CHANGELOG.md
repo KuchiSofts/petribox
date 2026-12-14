@@ -16,6 +16,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Windows sandboxes no longer offer AVX through CPUID while it cannot be
+  used. Programs that check only the AVX2 bit crashed at start; one of
+  them was the VLC Redesign installer ("Runtime error 255").
 - `petri exec` no longer gives up on a program that prints nothing for 30
   seconds: the sandbox's "still running" notes were never sent, so the
   command timed out and the program was ended.
