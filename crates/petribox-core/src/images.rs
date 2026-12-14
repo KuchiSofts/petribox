@@ -34,9 +34,10 @@ pub struct ImageManifest {
     pub disk_bytes: u64,
     /// Memory in use, in KiB, once the desktop had settled.
     pub idle_used_kb: u64,
-    /// The guest's kernel and initial ramdisk, copied beside the disk so
-    /// that QEMU can start the kernel itself. File names in the image
-    /// folder. Images built before this was added have none.
+    /// The guest's kernel, and for older images its initial ramdisk,
+    /// copied beside the disk so that QEMU can start the kernel itself.
+    /// File names in the image folder. Images built before this was added
+    /// have none.
     #[serde(default)]
     pub kernel: Option<String>,
     #[serde(default)]
@@ -63,8 +64,8 @@ pub struct BootFiles {
     pub root: String,
 }
 
-/// The image's kernel and ramdisk, if its manifest names both and both are
-/// there. Only plain file names in the image folder count, and only a root
+/// The image's kernel, and its ramdisk when the manifest names one, if the
+/// files named are there. Only plain file names in the image folder count, and only a root
 /// of one word, so a changed manifest cannot point QEMU elsewhere or add
 /// to the kernel's command line.
 pub fn boot_files(paths: &DataPaths, manifest: &ImageManifest) -> Option<BootFiles> {
