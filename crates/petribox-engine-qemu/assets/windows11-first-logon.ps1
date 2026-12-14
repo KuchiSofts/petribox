@@ -84,6 +84,41 @@ try {
     $spp = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform'
     Remove-ItemProperty $spp BackupProductKeyDefault -ErrorAction SilentlyContinue
 
+    # VLC Redesign, when the host put its installer on the stick (the host
+    # checked it against the version pinned in Petribox). It plays the media
+    # under test. It is optional: a failure is reported and the build goes on.
+    if (Test-Path "$Stick\vlc-setup.exe") {
+        Say 'PETRI-STEP apps'
+        try {
+            # No daily update check and no online subtitles: a sandbox sends
+            # nothing on its own.
+            $vlc = Start-Process -FilePath "$Stick\vlc-setup.exe" -Wait -PassThru -ArgumentList `
+                '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS', '/NOUPDATECHECK', '/NOONLINESUBS'
+            if ($vlc.ExitCode -ne 0) {
+                Say "PETRI-NOTE VLC Redesign setup ended with $($vlc.ExitCode)"
+            } else {
+                # Windows lets a program take file types only through the
+                # user's own choice or this policy, read at every logon.
+                $types = '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.flv', '.m4v', '.mpg', '.mpeg',
+                    '.ts', '.m2ts', '.3gp', '.ogv', '.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.opus',
+                    '.wma', '.m3u', '.m3u8'
+                $lines = foreach ($ext in $types) {
+                    "  <Association Identifier=`"$ext`" ProgId=`"VLCRedesign$ext`" ApplicationName=`"VLC Redesign`" />"
+                }
+                $xml = "<?xml version=`"1.0`" encoding=`"UTF-8`"?>`r`n<DefaultAssociations>`r`n" +
+                    ($lines -join "`r`n") + "`r`n</DefaultAssociations>`r`n"
+                $file = "$home_dir\default-apps.xml"
+                Set-Content -Path $file -Value $xml -Encoding UTF8
+                $path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
+                if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+                New-ItemProperty -Path $path -Name 'DefaultAssociationsConfiguration' -Value $file `
+                    -PropertyType String -Force | Out-Null
+            }
+        } catch {
+            Say "PETRI-NOTE VLC Redesign was not installed: $($_.Exception.Message)"
+        }
+    }
+
     Say "PETRI-STEP trim $Trim"
     Set-Policy 'Windows\DataCollection' 'AllowTelemetry' 0
     Set-Policy 'Windows\CloudContent' 'DisableWindowsConsumerFeatures' 1

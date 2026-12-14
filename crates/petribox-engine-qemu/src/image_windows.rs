@@ -499,6 +499,7 @@ fn install_fraction(disk_bytes: u64, console: &str) -> f32 {
     let step = [
         ("PETRI-STEP drivers", 0.75),
         ("PETRI-STEP agent", 0.8),
+        ("PETRI-STEP apps", 0.82),
         ("PETRI-STEP trim", 0.85),
         ("PETRI-STEP cleanup", 0.93),
     ]
@@ -604,6 +605,31 @@ struct WindowsBuild<'a> {
     disk_size: &'a str,
     /// The Windows guest agent, read before anything is downloaded.
     agent: &'a [u8],
+    /// The installer of VLC Redesign, if it could be downloaded.
+    vlc: Option<&'a [u8]>,
+}
+
+/// Downloads the pinned VLC Redesign installer into `downloads` and reads
+/// it. The player is optional: a download that fails or does not match the
+/// pin leaves it out and the build goes on. Only a cancel stops the build.
+fn fetch_vlc(
+    downloads: &Path,
+    (before, all): (u64, u64),
+    progress: &mut dyn FnMut(BuildStage),
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>> {
+    use crate::apps::vlc;
+    let dest = downloads.join(vlc::WINDOWS_DOWNLOAD);
+    let got = fetch(
+        vlc::WINDOWS_URL,
+        vlc::WINDOWS_SHA256,
+        &dest,
+        (before, vlc::WINDOWS_BYTES, all),
+        progress,
+        cancel,
+    );
+    check_cancel(cancel)?;
+    Ok(got.ok().and_then(|()| fs::read(&dest).ok()))
 }
 
 fn read_agent() -> Result<Vec<u8>> {
@@ -636,15 +662,16 @@ fn install_and_seal(
     // The stick may hold the user's product key. It is one of the build's
     // temporary files, so it is deleted when the build ends either way.
     let answer = autounattend(build.answer);
-    write_setup_stick(
-        &files.stick,
-        &[
-            ("Autounattend.xml", answer.as_bytes()),
-            ("first-logon.ps1", FIRST_LOGON.as_bytes()),
-            ("start.ps1", START.as_bytes()),
-            (WINDOWS_AGENT.name, build.agent),
-        ],
-    )?;
+    let mut stick = vec![
+        ("Autounattend.xml", answer.as_bytes()),
+        ("first-logon.ps1", FIRST_LOGON.as_bytes()),
+        ("start.ps1", START.as_bytes()),
+        (WINDOWS_AGENT.name, build.agent),
+    ];
+    if let Some(vlc) = build.vlc {
+        stick.push((crate::apps::vlc::WINDOWS_FILE, vlc));
+    }
+    write_setup_stick(&files.stick, &stick)?;
 
     let log = dir.join(LOG_FILE);
     let _ = fs::remove_file(&log);
@@ -737,7 +764,8 @@ pub fn build_windows11(
     let downloads = dir.join("download");
     let windows_iso = downloads.join(WINDOWS_ISO_FILE);
     let virtio_iso = downloads.join(VIRTIO_FILE);
-    let all = WINDOWS_ISO_BYTES + VIRTIO_BYTES;
+    let vlc_bytes = crate::apps::vlc::WINDOWS_BYTES;
+    let all = WINDOWS_ISO_BYTES + VIRTIO_BYTES + vlc_bytes;
     fetch(
         WINDOWS_ISO_URL,
         WINDOWS_ISO_SHA256,
@@ -754,6 +782,12 @@ pub fn build_windows11(
         progress,
         cancel,
     )?;
+    let vlc = fetch_vlc(
+        &downloads,
+        (WINDOWS_ISO_BYTES + VIRTIO_BYTES, all),
+        progress,
+        cancel,
+    )?;
 
     let build = WindowsBuild {
         os: OS,
@@ -762,6 +796,7 @@ pub fn build_windows11(
         answer: &Answer::evaluation(),
         disk_size: DISK_SIZE,
         agent: &agent,
+        vlc: vlc.as_deref(),
     };
     let (disk_bytes, idle_used_kb, partial) =
         install_and_seal(q, tuning, paths, &build, progress, cancel)?;
@@ -796,7 +831,8 @@ pub struct OwnWindows {
 
 /// Builds the `custom` image from the user's own Windows ISO: an
 /// unattended install with the virtio drivers, the agent and the trim, as
-/// for the Windows 11 image. Only the virtio drivers are downloaded.
+/// for the Windows 11 image. Only the virtio drivers and VLC Redesign are
+/// downloaded.
 pub fn build_own_windows(
     q: &QemuInstall,
     tuning: &Tuning,
@@ -812,15 +848,18 @@ pub fn build_own_windows(
     // A hand install shares the folder; what it left goes too.
     crate::image_custom::remove_custom_leftovers(&dir)?;
     let agent = read_agent()?;
-    let virtio_iso = dir.join("download").join(VIRTIO_FILE);
+    let downloads = dir.join("download");
+    let virtio_iso = downloads.join(VIRTIO_FILE);
+    let all = VIRTIO_BYTES + crate::apps::vlc::WINDOWS_BYTES;
     fetch(
         VIRTIO_URL,
         VIRTIO_SHA256,
         &virtio_iso,
-        (0, VIRTIO_BYTES, VIRTIO_BYTES),
+        (0, VIRTIO_BYTES, all),
         progress,
         cancel,
     )?;
+    let vlc = fetch_vlc(&downloads, (VIRTIO_BYTES, all), progress, cancel)?;
     let sha256 = petribox_core::fetch::sha256_file(&own.iso)?;
     check_cancel(cancel)?;
 
@@ -831,6 +870,7 @@ pub fn build_own_windows(
         answer: &own.answer,
         disk_size: &own.disk_size,
         agent: &agent,
+        vlc: vlc.as_deref(),
     };
     let (disk_bytes, idle_used_kb, partial) =
         install_and_seal(q, tuning, paths, &build, progress, cancel)?;
@@ -1098,6 +1138,40 @@ mod tests {
         for check in ["BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck"] {
             assert!(xml.contains(check), "{check}");
         }
+    }
+
+    #[test]
+    fn the_media_player_installs_without_going_online() {
+        let script = FIRST_LOGON;
+        let install = script
+            .find(crate::apps::vlc::WINDOWS_FILE)
+            .expect("the first-logon script installs VLC Redesign");
+        let line = &script[install..script[install..].find('\n').unwrap() + install];
+        assert!(script.contains("'/VERYSILENT'"));
+        // No daily update check and no online subtitles: a sandbox sends
+        // nothing on its own.
+        for switch in ["/NOUPDATECHECK", "/NOONLINESUBS", "/ALLUSERS"] {
+            assert!(script.contains(switch), "{switch} missing near {line}");
+        }
+    }
+
+    #[test]
+    fn the_media_player_opens_videos_and_music_by_default() {
+        assert!(FIRST_LOGON.contains("DefaultAssociationsConfiguration"));
+        for ext in [".mp4", ".mkv", ".mp3", ".flac"] {
+            assert!(FIRST_LOGON.contains(&format!("'{ext}'")), "{ext}");
+        }
+        assert!(FIRST_LOGON.contains("VLCRedesign$ext"));
+    }
+
+    #[test]
+    fn a_media_player_that_fails_to_install_does_not_fail_the_build() {
+        // The step reports and goes on; only the system itself is required.
+        let step = &FIRST_LOGON[FIRST_LOGON.find("PETRI-STEP apps").unwrap()..];
+        let step = &step[..step.find("PETRI-STEP trim").unwrap()];
+        assert!(step.contains("try {"), "{step}");
+        assert!(step.contains("PETRI-NOTE"), "{step}");
+        assert!(!step.contains("throw"), "{step}");
     }
 
     #[test]

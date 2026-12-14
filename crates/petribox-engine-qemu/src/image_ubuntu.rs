@@ -680,6 +680,29 @@ mod tests {
     }
 
     #[test]
+    fn the_media_player_package_is_checked_before_apt_sees_it() {
+        use crate::apps::vlc;
+        let data = USER_DATA;
+        let fetch = data
+            .find(vlc::DEB_URL)
+            .expect("user-data downloads VLC Redesign");
+        let check = data
+            .find(&format!("{}  /var/tmp/vlc-redesign.deb", vlc::DEB_SHA256))
+            .expect("user-data checks the pinned sum");
+        let install = data
+            .find("install -y /var/tmp/vlc-redesign.deb")
+            .expect("user-data installs the package");
+        assert!(fetch < check && check < install);
+        assert!(data[check..install].contains("sha256sum -c"));
+    }
+
+    #[test]
+    fn the_media_player_opens_videos_and_music_by_default() {
+        assert!(USER_DATA.contains("org.kuchisofts.VLCRedesign.desktop"));
+        assert!(USER_DATA.contains("/etc/xdg/mimeapps.list"));
+    }
+
+    #[test]
     fn a_failed_package_install_ends_the_build_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let serial = dir.path().join("serial.log");
