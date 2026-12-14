@@ -48,7 +48,7 @@ petri image build custom --iso D:\isos\win11.iso --kind windows --trim super
 
 Defender's real-time protection stays on at both levels.
 
-Your product key, if you want to use one, is read from the `PETRIBOX_PRODUCT_KEY` environment variable, so it is not in the process list or your shell history. It picks the edition. It is written only to the setup stick, which is deleted when the build ends or before the next build if Petribox was killed. The trim deletes Windows setup's own copy of the answer file and runs `slmgr /cpky`, which clears the key from the registry, where any program in the sandbox could read it; activation still works. It is never in the image's manifest or a log.
+Your product key, if you want to use one, is read from the `PETRIBOX_PRODUCT_KEY` environment variable, so it is not in the process list or your shell history. It picks the edition. It is written only to the setup stick, which is deleted when the build ends or before the next build if Petribox was killed. The trim deletes Windows setup's own copy of the answer file and runs `slmgr /cpky` and deletes the `BackupProductKeyDefault` value, which clears the key from the registry, where any program in the sandbox could read it; activation still works. It is never in the image's manifest or a log.
 
 Without a key, Petribox uses the KMS client setup key Microsoft publishes for the edition you chose ([KMS client activation and product keys](https://learn.microsoft.com/windows-server/get-started/kms-client-activation-keys)). It installs Windows without activating it. Activate it with your own license. Windows Home has no such key, so it needs your own.
 

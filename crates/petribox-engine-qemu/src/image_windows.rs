@@ -458,9 +458,10 @@ fn watch_install(
                 && file_size(disk) <= empty
             {
                 return Err(Error::Engine(format!(
-                    "Windows setup wrote nothing to the disk in {} minutes, so it stopped at an \
-                     error or a question. Check that the edition or product key matches the ISO \
-                     and that the language is the ISO's",
+                    "Windows setup wrote nothing to the disk in {} minutes: it did not start \
+                     from the ISO, or it stopped at an error or a question. With your own ISO, \
+                     check that the edition or product key matches it and that the language is \
+                     the ISO's",
                     phase.quiet_limit.as_secs() / 60
                 )));
             }
@@ -950,6 +951,31 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_start_checks_the_disk() {
+        // Later starts boot Windows from the disk, which may not grow.
+        let d = tempfile::tempdir().unwrap();
+        let serial = d.path().join("serial.log");
+        fs::write(&serial, "").unwrap();
+        let disk = d.path().join("disk.qcow2");
+        fs::write(&disk, [0u8; 1000]).unwrap();
+        let phase = Phase {
+            began: Instant::now(),
+            limit: HOUR,
+            first: false,
+            disk: Some(disk),
+            quiet_limit: Duration::ZERO,
+        };
+        let end = watch_install(
+            &mut fake(3, 0),
+            &serial,
+            &phase,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        );
+        assert!(end.is_ok(), "{end:?}");
+    }
+
+    #[test]
     fn the_trim_keeps_defender_and_removes_setups_answer_copy() {
         assert!(!FIRST_LOGON.contains("DisableRealtimeMonitoring"));
         assert!(!FIRST_LOGON.contains("DisableAntiSpyware"));
@@ -959,6 +985,10 @@ mod tests {
         // The installed key is cleared from the registry, where any program
         // could read it.
         assert!(FIRST_LOGON.contains("slmgr.vbs") && FIRST_LOGON.contains("/cpky"));
+        // slmgr leaves a plain-text copy here.
+        assert!(FIRST_LOGON.contains("Remove-ItemProperty $spp BackupProductKeyDefault"));
+        // The first user already has its own copy of each app.
+        assert!(FIRST_LOGON.contains("Remove-AppxPackage -Package"));
     }
 
     #[test]
