@@ -70,12 +70,13 @@ pub struct CustomFlags {
     /// For custom: the installer ISO to install your own system from
     #[arg(long)]
     iso: Option<PathBuf>,
-    /// For custom: windows, windows-xp or other (the default). Windows needs
-    /// a different CPU and disk setup, and Windows XP an old PC's hardware
+    /// For custom: windows, windows-7, windows-xp or other (the default).
+    /// Windows needs a different CPU and disk setup, and Windows 7 and XP an
+    /// old PC's hardware
     #[arg(long)]
     kind: Option<String>,
-    /// For custom: uefi (the default), or bios for older systems. Windows XP
-    /// always starts from bios
+    /// For custom: uefi (the default), or bios for older systems. Windows 7
+    /// and XP always start from bios
     #[arg(long)]
     firmware: Option<String>,
     /// For custom: the size of the new disk, such as 64G (the default) or 512M
@@ -105,18 +106,21 @@ fn custom_build(os: GuestOs, flags: &CustomFlags) -> Result<Option<CustomBuild>>
         )),
         (GuestOs::Custom, Some(iso)) => {
             let disk = flags.disk.as_deref().unwrap_or("64G");
-            let kind: SystemKind = flags
-                .kind
-                .as_deref()
-                .unwrap_or("other")
-                .parse()
-                .map_err(|()| Error::config("kind", "expected windows, windows-xp or other"))?;
+            let kind: SystemKind =
+                flags
+                    .kind
+                    .as_deref()
+                    .unwrap_or("other")
+                    .parse()
+                    .map_err(|()| {
+                        Error::config("kind", "expected windows, windows-7, windows-xp or other")
+                    })?;
             let default_firmware = if kind.old_pc() { "bios" } else { "uefi" };
             let firmware = flags.firmware.as_deref().unwrap_or(default_firmware);
             if kind.old_pc() && firmware != "bios" {
                 return Err(Error::config(
                     "firmware",
-                    "Windows XP starts only from bios",
+                    "Windows XP and 7 start only from bios",
                 ));
             }
             if !matches!(firmware, "uefi" | "bios") {
@@ -680,6 +684,17 @@ mod tests {
             (windows.firmware.as_str(), windows.disk_size.as_str()),
             ("bios", "512M")
         );
+    }
+
+    #[test]
+    fn windows_7_starts_from_bios() {
+        let mut flags = own(Some("a.iso"));
+        flags.kind = Some("windows-7".into());
+        let seven = custom_build(GuestOs::Custom, &flags).unwrap().unwrap();
+        assert_eq!(seven.kind, SystemKind::Windows7);
+        assert_eq!(seven.firmware, "bios");
+        flags.firmware = Some("uefi".into());
+        assert!(custom_build(GuestOs::Custom, &flags).is_err());
     }
 
     #[test]

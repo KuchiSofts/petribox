@@ -5,7 +5,7 @@
 //! only makes outgoing connections.
 
 use crate::locate::QemuInstall;
-use petribox_core::spec::{GuestOs, NetworkMode, VmSpec};
+use petribox_core::spec::{GuestOs, NetworkMode, SystemKind, VmSpec};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -71,10 +71,10 @@ pub struct VmFiles<'a> {
     /// The guest is Windows, whatever `spec.os` says: the user's own
     /// Windows image.
     pub windows_cpu: bool,
-    /// An old PC's hardware, for Windows XP: the i440FX machine with IDE
-    /// disks, an RTL8139 network card, a Cirrus display and UHCI USB, and
-    /// no virtio device, which XP would ask a driver for.
-    pub old_pc: bool,
+    /// An old PC's hardware, for Windows XP or 7: the i440FX machine with
+    /// IDE disks and UHCI USB, a network card and display the system has a
+    /// driver for, and no virtio device, which it would ask a driver for.
+    pub old_pc: Option<SystemKind>,
     /// The firmware tries the disk before the CDs: an install, whose
     /// installer restarts into the system it put on the disk.
     pub disk_first: bool,
@@ -101,7 +101,8 @@ pub fn build_args(
     let mut add = |flag: &str, value: String| args.extend([flag.to_string(), value]);
 
     add("-name", escape_opt(title));
-    add("-machine", if files.old_pc { "pc" } else { "q35" }.into());
+    let old_pc = files.old_pc.is_some();
+    add("-machine", if old_pc { "pc" } else { "q35" }.into());
     add("-accel", tuning.accel.clone());
     // Windows 11 Enterprise starts its own hypervisor for virtualization-
     // based security when the CPU shows VMX. Under WHPX, which has no nested
@@ -153,7 +154,7 @@ pub fn build_args(
     }
     // Windows setup has no virtio driver for the user's own Windows, so
     // that disk is on the AHCI controller, for the install and every run.
-    if files.disk_first || files.windows_cpu || files.old_pc {
+    if files.disk_first || files.windows_cpu || old_pc {
         add(
             "-drive",
             format!(
@@ -161,7 +162,7 @@ pub fn build_args(
                 escape_path(files.disk)
             ),
         );
-        let device = if files.old_pc {
+        let device = if old_pc {
             "ide-hd,drive=hd0,bus=ide.0,unit=0"
         } else if files.windows_cpu {
             "ide-hd,drive=hd0,bus=ide.5"
@@ -211,7 +212,7 @@ pub fn build_args(
         };
         // The old PC has four IDE places and the disk takes the first: CDs
         // go on the second channel, then beside the disk.
-        let bus = if files.old_pc {
+        let bus = if old_pc {
             match index {
                 0 | 1 => format!("ide.1,unit={index}"),
                 _ => "ide.0,unit=1".to_string(),
@@ -221,10 +222,10 @@ pub fn build_args(
         };
         add("-device", format!("ide-cd,drive=cd{index},bus={bus}{boot}"));
     }
-    let nic = if files.old_pc {
-        "rtl8139,netdev=n0"
-    } else {
-        "virtio-net-pci,netdev=n0"
+    let nic = match files.old_pc {
+        Some(SystemKind::WindowsXp) => "rtl8139,netdev=n0",
+        Some(_) => "e1000,netdev=n0",
+        None => "virtio-net-pci,netdev=n0",
     };
     match spec.network {
         NetworkMode::Internet => {
@@ -244,15 +245,14 @@ pub fn build_args(
         NetworkMode::None => add("-nic", "none".into()),
     }
     let (width, height) = hardware.display;
-    if files.old_pc {
+    let display = match files.old_pc {
         // XP has a driver for this card; the guest picks its own size.
-        add("-device", "cirrus-vga".into());
-    } else {
-        add(
-            "-device",
-            format!("{},xres={width},yres={height}", tuning.display_device),
-        );
-    }
+        Some(SystemKind::WindowsXp) => "cirrus-vga".to_string(),
+        // Windows 7 shows the standard VGA card through its VESA modes.
+        Some(_) => format!("VGA,xres={width},yres={height}"),
+        None => format!("{},xres={width},yres={height}", tuning.display_device),
+    };
+    add("-device", display);
     add(
         "-display",
         if spec.headless || files.vnc_sock.is_some() {
@@ -267,7 +267,7 @@ pub fn build_args(
     }
     add(
         "-device",
-        if files.old_pc {
+        if old_pc {
             "piix3-usb-uhci"
         } else {
             "qemu-xhci"
@@ -287,7 +287,7 @@ pub fn build_args(
     }
     // The socket is there either way: the supervisor connects to it. An old
     // PC has no agent and no device for it.
-    if !files.old_pc {
+    if !old_pc {
         add("-device", "virtio-serial-pci".into());
     }
     add(
@@ -297,7 +297,7 @@ pub fn build_args(
             escape_path(files.agent_sock)
         ),
     );
-    if !files.old_pc {
+    if !old_pc {
         add(
             "-device",
             "virtserialport,chardev=agent0,name=petribox.agent".into(),
@@ -324,7 +324,7 @@ pub fn build_args(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use petribox_core::spec::{Hardware, NetworkMode, VmSpec};
+    use petribox_core::spec::{Hardware, NetworkMode, SystemKind, VmSpec};
     use std::path::Path;
 
     fn spec() -> VmSpec {
@@ -364,7 +364,7 @@ mod tests {
             no_reboot: false,
             no_shutdown: false,
             windows_cpu: false,
-            old_pc: false,
+            old_pc: None,
             disk_first: false,
         }
     }
@@ -495,7 +495,7 @@ mod tests {
         let iso = [Path::new("D/xp.iso")];
         let f = VmFiles {
             windows_cpu: true,
-            old_pc: true,
+            old_pc: Some(SystemKind::WindowsXp),
             disk_first: true,
             vars: None,
             cdroms: &iso,
@@ -538,6 +538,30 @@ mod tests {
         );
     }
 
+    /// Windows 7 has drivers for an Intel e1000 card and a standard VGA
+    /// display, but none for the RTL8139 or for xHCI USB.
+    #[test]
+    fn windows_7_gets_its_own_network_card_and_display() {
+        let f = VmFiles {
+            windows_cpu: true,
+            old_pc: Some(SystemKind::Windows7),
+            vars: None,
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(has(&a, "-machine", "pc"), "{a:?}");
+        assert!(
+            has(&a, "-device", "ide-hd,drive=hd0,bus=ide.0,unit=0"),
+            "{a:?}"
+        );
+        assert!(has(&a, "-device", "e1000,netdev=n0"), "{a:?}");
+        assert!(has(&a, "-device", "VGA,xres=1920,yres=1080"), "{a:?}");
+        assert!(has(&a, "-device", "piix3-usb-uhci"), "{a:?}");
+        for x in &a {
+            assert!(!x.contains("virtio") && !x.contains("xhci"), "{x}");
+        }
+    }
+
     #[test]
     fn an_old_pc_fits_three_cds_beside_its_disk() {
         let cds = [
@@ -546,7 +570,7 @@ mod tests {
             Path::new("D/c.iso"),
         ];
         let f = VmFiles {
-            old_pc: true,
+            old_pc: Some(SystemKind::WindowsXp),
             cdroms: &cds,
             ..files()
         };
@@ -934,7 +958,7 @@ mod tests {
             no_reboot: false,
             no_shutdown: false,
             windows_cpu: false,
-            old_pc: false,
+            old_pc: None,
             disk_first: false,
         };
         let install = QemuInstall {
@@ -1044,7 +1068,7 @@ mod tests {
             no_reboot: true,
             no_shutdown: false,
             windows_cpu: false,
-            old_pc: false,
+            old_pc: None,
             disk_first: false,
         };
         let mut s = spec();

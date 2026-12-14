@@ -146,8 +146,8 @@ pub const VARS_FILE: &str = "vars.fd";
 pub struct ImageBoot {
     pub firmware: Option<Firmware>,
     pub windows_cpu: bool,
-    /// The system needs an old PC's hardware: Windows XP.
-    pub old_pc: bool,
+    /// The system needs an old PC's hardware: Windows XP or 7.
+    pub old_pc: Option<SystemKind>,
     /// The UEFI settings each sandbox starts from a copy of.
     pub vars: Option<PathBuf>,
     /// The system has no Petribox agent, so it never reports in.
@@ -169,7 +169,7 @@ pub fn image_boot(image_dir: &Path, manifest: &ImageManifest) -> ImageBoot {
     ImageBoot {
         firmware: Some(firmware),
         windows_cpu: manifest.kind.is_some_and(SystemKind::is_windows),
-        old_pc: manifest.kind.is_some_and(SystemKind::old_pc),
+        old_pc: manifest.kind.filter(|kind| kind.old_pc()),
         vars: vars.is_file().then_some(vars),
         no_agent: true,
     }
@@ -456,7 +456,7 @@ impl QemuEngine {
             image: ImageBoot {
                 firmware: Some(firmware),
                 windows_cpu: windows,
-                old_pc: install.kind.old_pc(),
+                old_pc: Some(install.kind).filter(|kind| kind.old_pc()),
                 vars: None,
                 no_agent: true,
             },
@@ -734,7 +734,7 @@ mod tests {
         );
         assert_eq!(boot.firmware, Some(Firmware::Uefi));
         assert!(boot.windows_cpu);
-        assert!(!boot.old_pc);
+        assert_eq!(boot.old_pc, None);
     }
 
     #[test]
@@ -745,7 +745,19 @@ mod tests {
             &custom_manifest("bios", Some(SystemKind::WindowsXp)),
         );
         assert_eq!(boot.firmware, Some(Firmware::Bios));
-        assert!(boot.windows_cpu && boot.old_pc);
+        assert!(boot.windows_cpu);
+        assert_eq!(boot.old_pc, Some(SystemKind::WindowsXp));
+    }
+
+    #[test]
+    fn a_windows_7_image_starts_on_an_old_pc() {
+        let d = tempfile::tempdir().unwrap();
+        let boot = image_boot(
+            d.path(),
+            &custom_manifest("bios", Some(SystemKind::Windows7)),
+        );
+        assert!(boot.windows_cpu);
+        assert_eq!(boot.old_pc, Some(SystemKind::Windows7));
     }
 
     #[test]
