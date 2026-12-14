@@ -6,6 +6,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A cleaner system picker: each system has a round badge in its own color,
+  the selected card is tinted, the card menu is quieter, and systems that
+  are not there yet are one line of links under the cards instead of a row
+  of empty cards. The arrow keys skip them.
+
 ## [0.1.2] - 2026-12-14
 
 ### Added

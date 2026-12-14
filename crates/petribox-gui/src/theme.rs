@@ -89,6 +89,45 @@ impl Palette {
     }
 }
 
+/// The color that marks a system on its card: a tint the system is known
+/// by, never its logo.
+pub fn system_color(key: &str) -> Color32 {
+    match key {
+        "ubuntu" => Color32::from_rgb(0xe9, 0x6a, 0x3c),
+        "windows11" => Color32::from_rgb(0x3b, 0x8e, 0xea),
+        "custom" => ACCENT,
+        _ => Color32::from_rgb(0x8a, 0x94, 0xa6),
+    }
+}
+
+/// A round "dish" with the system's first letter: a tinted disc in a ring
+/// of the system's color. Systems that are not there yet are drawn faded.
+pub fn dish(ui: &mut egui::Ui, key: &str, mark: &str, faded: bool, p: Palette) {
+    let size = 38.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let color = system_color(key);
+    let color = if faded {
+        color.gamma_multiply(0.45)
+    } else {
+        color
+    };
+    let center = rect.center();
+    let painter = ui.painter();
+    painter.circle_filled(
+        center,
+        size / 2.0,
+        color.gamma_multiply(if p.dark { 0.18 } else { 0.14 }),
+    );
+    painter.circle_stroke(center, size / 2.0 - 1.0, Stroke::new(2.0, color));
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        mark,
+        FontId::proportional(17.0),
+        color,
+    );
+}
+
 /// A subtle rounded pill badge with optional colored status dot.
 pub fn pill(
     ui: &mut egui::Ui,
