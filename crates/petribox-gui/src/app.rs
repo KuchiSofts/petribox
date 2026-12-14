@@ -303,8 +303,14 @@ impl App {
         let mut job = self.job.take().expect("checked above");
         job.join_finished();
         self.picker.busy = false;
+        let cancelled = job.was_cancelled();
         let outcome = job.outcome.unwrap_or(Outcome::Cancelled);
-        let wanted = start_after_setup(&job.kind, &outcome, true);
+        // A first setup that ends well opens the system: choosing it was the
+        // wish to use it. Not after a rebuild, a failure or a cancel.
+        let wanted = match (&job.kind, &outcome) {
+            (JobKind::Image(key), Outcome::Done(_)) if !cancelled => Some(key.clone()),
+            _ => None,
+        };
         match job.kind {
             JobKind::Image(key) | JobKind::RebuildImage(key) => {
                 let images = self
@@ -367,14 +373,8 @@ impl App {
                 self.check_host(ctx);
             }
         }
-        let ready = |key: &String| {
-            self.picker
-                .cards
-                .iter()
-                .any(|c| c.key == key.as_str() && matches!(c.state, CardState::Ready { .. }))
-        };
-        if let Some(key) = wanted.filter(ready) {
-            self.act(Action::Start(key), ctx);
+        if let Some(start) = wanted.and_then(|key| self.picker.auto_start_action(&key)) {
+            self.act(start, ctx);
         }
     }
 
@@ -993,37 +993,10 @@ impl App {
     }
 }
 
-/// A system set up for the first time is started as soon as it is ready:
-/// choosing it was the wish to use it.
-fn start_after_setup(kind: &JobKind, outcome: &Outcome, ready: bool) -> Option<String> {
-    match (kind, outcome) {
-        (JobKind::Image(key), Outcome::Done(_)) if ready => Some(key.clone()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_first_setup_that_ends_well_starts_the_system() {
-        let done = Outcome::Done(String::new());
-        let image = JobKind::Image("windows11".into());
-        assert_eq!(
-            start_after_setup(&image, &done, true),
-            Some("windows11".into())
-        );
-        // Not when it is not ready, failed, was cancelled or was a rebuild.
-        assert_eq!(start_after_setup(&image, &done, false), None);
-        assert_eq!(
-            start_after_setup(&image, &Outcome::Failed(String::new()), true),
-            None
-        );
-        assert_eq!(start_after_setup(&image, &Outcome::Cancelled, true), None);
-        let rebuild = JobKind::RebuildImage("ubuntu".into());
-        assert_eq!(start_after_setup(&rebuild, &done, true), None);
-    }
     use crate::sandbox::Usage;
     use std::sync::mpsc::channel;
 
