@@ -14,6 +14,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checksum, and that the disk points at no file of this PC. See
   [docs/sharing.md](docs/sharing.md).
 
+### Fixed
+
+- `petri exec` no longer gives up on a program that prints nothing for 30
+  seconds: the sandbox's "still running" notes were never sent, so the
+  command timed out and the program was ended.
+
 ### Changed
 
 - A cleaner system picker: each system has a round badge in its own color,
