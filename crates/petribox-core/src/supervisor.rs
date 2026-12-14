@@ -669,6 +669,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_ends_a_program_that_prints_nothing() {
+        let run = RunRequest {
+            argv: vec!["sleep".into()],
+            cwd: None,
+            timeout_s: 60,
+            max_output: 1 << 20,
+        };
+        let stopped = AtomicBool::new(true);
+        let ended = forward_run(
+            &Silent,
+            &run,
+            &mut |_| true,
+            &stopped,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(ended, Err(Error::Cancelled)), "{ended:?}");
+    }
+
+    #[test]
     fn a_program_that_prints_nothing_still_tells_its_caller_it_runs() {
         let run = RunRequest {
             argv: vec!["sleep".into()],
