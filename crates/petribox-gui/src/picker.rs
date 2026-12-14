@@ -221,7 +221,11 @@ impl Picker {
     /// `last` is the system chosen last time, which starts selected.
     pub fn new(cards: Vec<SystemCard>, last: Option<&str>) -> Picker {
         let selected = last
-            .and_then(|key| cards.iter().position(|card| card.key == key))
+            .and_then(|key| {
+                cards
+                    .iter()
+                    .position(|card| card.key == key && card.state != CardState::ComingSoon)
+            })
             .unwrap_or(0);
         Picker {
             cards,
@@ -334,10 +338,23 @@ impl Picker {
         // Keyboard navigation when no modal or text input is active.
         let editing_text = ui.ctx().egui_wants_keyboard_input();
         if !self.modal_open() && !editing_text {
-            if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) && !self.cards.is_empty() {
-                self.selected = (self.selected + 1) % self.cards.len();
-            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && !self.cards.is_empty() {
-                self.selected = (self.selected + self.cards.len() - 1) % self.cards.len();
+            let step = if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                1
+            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                self.cards.len().saturating_sub(1)
+            } else {
+                0
+            };
+            if step > 0 {
+                // Systems that are not there yet have no card to land on.
+                let mut next = self.selected;
+                for _ in 0..self.cards.len() {
+                    next = (next + step) % self.cards.len();
+                    if self.cards[next].state != CardState::ComingSoon {
+                        self.selected = next;
+                        break;
+                    }
+                }
             }
         }
         if self.modal_open() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -356,14 +373,24 @@ impl Picker {
                         self.update_banner(ui, p, &mut action);
                         self.host_banner(ui, p, &mut action);
 
-                        ui.label(RichText::new("Pick a system").size(20.0).strong());
-                        ui.add_space(12.0);
+                        ui.label(RichText::new("Pick a system").size(22.0).strong());
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(
+                                "Each sandbox starts clean and is deleted when you close it.",
+                            )
+                            .size(13.0)
+                            .color(p.text_muted),
+                        );
+                        ui.add_space(14.0);
 
                         // Responsive card grid.
                         let per_row = cards_per_row(ui.available_width());
+                        let (shown, later): (Vec<usize>, Vec<usize>) = (0..self.cards.len())
+                            .partition(|&i| self.cards[i].state != CardState::ComingSoon);
                         ui.scope(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(CARD_GAP, CARD_GAP);
-                            for row in (0..self.cards.len()).collect::<Vec<_>>().chunks(per_row) {
+                            for row in shown.chunks(per_row) {
                                 ui.horizontal(|ui| {
                                     for &index in row {
                                         self.card(ui, index, p, &mut action);
@@ -371,6 +398,40 @@ impl Picker {
                                 });
                             }
                         });
+
+                        if !later.is_empty() {
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Coming later:")
+                                        .size(12.5)
+                                        .color(p.text_muted),
+                                );
+                                for &i in &later {
+                                    let card = &self.cards[i];
+                                    let hint = match (card.note, card.issue) {
+                                        (Some(note), Some(n)) => {
+                                            format!("{note}. Follow issue #{n}.")
+                                        }
+                                        (None, Some(n)) => format!("Follow issue #{n}."),
+                                        (Some(note), None) => note.to_string(),
+                                        (None, None) => String::new(),
+                                    };
+                                    let link = ui
+                                        .link(RichText::new(card.title).size(12.5).color(p.accent));
+                                    let link = if hint.is_empty() {
+                                        link
+                                    } else {
+                                        link.on_hover_text(hint)
+                                    };
+                                    if link.clicked()
+                                        && let Some(n) = card.issue
+                                    {
+                                        action = Some(Action::OpenIssue(n));
+                                    }
+                                }
+                            });
+                        }
 
                         ui.add_space(16.0);
                         self.config_panel(ui, settings, p, &mut action);
@@ -608,7 +669,7 @@ impl Picker {
             && !self.modal_open()
             && ui.rect_contains_pointer(approx_rect);
         let fill = if selected {
-            p.surface
+            p.surface_hover
         } else if coming_soon {
             p.surface_alt
         } else {
@@ -637,57 +698,73 @@ impl Picker {
                 ui.set_min_height(CARD_HEIGHT);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
+                        theme::dish(ui, card.key, dish_mark(card), coming_soon, p);
+                        ui.add_space(4.0);
                         let title = RichText::new(card.title)
                             .strong()
-                            .size(15.5)
+                            .size(16.0)
                             .color(if coming_soon { p.text_muted } else { p.text });
-                        if ui.selectable_label(selected, title).clicked() {
+                        if ui
+                            .add(egui::Label::new(title).sense(egui::Sense::click()))
+                            .clicked()
+                        {
                             picked = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if matches!(card.state, CardState::Ready { .. }) {
-                                ui.menu_button(RichText::new("...").strong(), |ui| {
-                                    if card.key != "custom" {
+                                // A quiet button: the card is the thing to look at.
+                                let quiet = &mut ui.visuals_mut().widgets.inactive;
+                                quiet.weak_bg_fill = egui::Color32::TRANSPARENT;
+                                quiet.bg_stroke = Stroke::NONE;
+                                ui.menu_button(
+                                    RichText::new("...").strong().size(15.0).color(p.text),
+                                    |ui| {
+                                        if card.key != "custom" {
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new("Rebuild image"),
+                                                )
+                                                .clicked()
+                                            {
+                                                confirm = Some(Confirm::RebuildImage {
+                                                    key: card.key.to_string(),
+                                                    title: card.title.to_string(),
+                                                });
+                                                ui.close();
+                                            }
+                                            if ui.button("View build log").clicked() {
+                                                *action = Some(Action::ViewBuildLog(
+                                                    card.key.to_string(),
+                                                ));
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                        }
                                         if ui
-                                            .add_enabled(!busy, egui::Button::new("Rebuild image"))
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new("Remove image").color(p.danger),
+                                                ),
+                                            )
                                             .clicked()
                                         {
-                                            confirm = Some(Confirm::RebuildImage {
+                                            confirm = Some(Confirm::RemoveImage {
                                                 key: card.key.to_string(),
                                                 title: card.title.to_string(),
                                             });
                                             ui.close();
                                         }
-                                        if ui.button("View build log").clicked() {
-                                            *action =
-                                                Some(Action::ViewBuildLog(card.key.to_string()));
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !busy,
-                                            egui::Button::new(
-                                                RichText::new("Remove image").color(p.danger),
-                                            ),
-                                        )
-                                        .clicked()
-                                    {
-                                        confirm = Some(Confirm::RemoveImage {
-                                            key: card.key.to_string(),
-                                            title: card.title.to_string(),
-                                        });
-                                        ui.close();
-                                    }
-                                });
+                                    },
+                                );
                             }
                         });
                     });
+                    ui.add_space(8.0);
                     if let Some(note) = card.note {
                         ui.label(RichText::new(note).size(12.0).color(p.text_muted));
                     }
-                    ui.add_space(6.0);
                     card_body(
                         ui,
                         card,
@@ -2110,6 +2187,14 @@ fn request_setup(card: &SystemCard, action: &mut Option<Action>, confirm: &mut O
     }
 }
 
+/// The letter in a card's dish.
+fn dish_mark(card: &SystemCard) -> &'static str {
+    match card.key {
+        "custom" => "+",
+        _ => card.title.get(..1).unwrap_or("?"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn card_body(
     ui: &mut egui::Ui,
@@ -2293,8 +2378,14 @@ mod tests {
 
     #[test]
     fn the_last_system_is_selected() {
+        let p = Picker::new(catalog(&[]), Some("windows11"));
+        assert_eq!(p.selected_key(), "windows11");
         let p = Picker::new(catalog(&[]), Some("android"));
-        assert_eq!(p.selected_key(), "android");
+        assert_eq!(
+            p.selected_key(),
+            "ubuntu",
+            "a system that is not there yet is not picked"
+        );
         let p = Picker::new(catalog(&[]), Some("gone"));
         assert_eq!(
             p.selected_key(),
@@ -2451,11 +2542,28 @@ mod tests {
     #[test]
     fn coming_soon_cards_link_their_issue() {
         let mut h = harness(picker(ready_ubuntu()));
-        assert_eq!(h.query_all_by_label("Coming soon").count(), 2);
-        h.get_by_label("Your own media");
-        h.get_by_label("Issue #5").click();
+        // One quiet line, not cards.
+        h.get_by_label("Coming later:");
+        h.get_by_label("Windows XP").click();
         h.run();
         assert_eq!(h.state().2, Some(Action::OpenIssue(5)));
+        h.get_by_label("Android").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::OpenIssue(7)));
+    }
+
+    #[test]
+    fn the_arrow_keys_skip_systems_that_are_not_there_yet() {
+        let mut h = harness(picker(ready_ubuntu()));
+        for _ in 0..3 {
+            h.key_press(egui::Key::ArrowRight);
+            h.run();
+        }
+        // ubuntu -> windows11 -> custom -> ubuntu again
+        assert_eq!(h.state().0.selected_key(), "ubuntu");
+        h.key_press(egui::Key::ArrowLeft);
+        h.run();
+        assert_eq!(h.state().0.selected_key(), "custom");
     }
 
     #[test]
