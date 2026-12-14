@@ -1087,25 +1087,37 @@ impl Picker {
     }
 
     fn action_footer(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         p: Palette,
         editing_text: bool,
         action: &mut Option<Action>,
     ) {
-        let card = &self.cards[self.selected];
+        let card = self.cards[self.selected].clone();
+        // A system that is not there yet is set up, then started by the app.
+        let set_up = self.host == Host::Ready
+            && !self.busy
+            && matches!(
+                card.state,
+                CardState::NotSetUp { .. } | CardState::Failed { .. }
+            );
         let start_label = match self.valid_keep_name() {
+            _ if set_up => format!("Set up and start {}", card.title),
             Some(name) => format!("Start {} ({name})", card.title),
             None => format!("Start {}", card.title),
         };
         ui.horizontal(|ui| {
             let start = theme::primary_button(start_label, egui::vec2(200.0, 38.0), p);
-            let clicked = ui.add_enabled(self.can_start(), start).clicked();
+            let enabled = self.can_start() || set_up;
+            let clicked = ui.add_enabled(enabled, start).clicked();
+            // Enter never starts a download; that takes a click.
             let enter = self.can_start()
                 && !self.modal_open()
                 && !editing_text
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if clicked || enter {
+            if (clicked || enter) && set_up {
+                request_setup(&card, action, &mut self.confirm);
+            } else if clicked || enter {
                 *action = Some(self.start_action_for(card.key));
             }
             ui.add_space(8.0);
@@ -2224,6 +2236,32 @@ mod tests {
         );
     }
 
+    /// One click from choosing a system to using it: the main button sets
+    /// it up, and the app starts it when setup ends.
+    #[test]
+    fn the_start_button_sets_up_a_system_that_is_not_there_yet() {
+        let mut h = harness(picker(catalog(&[])));
+        h.get_by_label("Set up and start Ubuntu 26.04").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::Setup(JobKind::Image("ubuntu".into())))
+        );
+    }
+
+    #[test]
+    fn set_up_and_start_still_asks_for_the_windows_license() {
+        let mut cards = catalog(&[]);
+        let windows = cards.iter().position(|c| c.key == "windows11").unwrap();
+        let mut p = picker(std::mem::take(&mut cards));
+        p.selected = windows;
+        let mut h = harness(p);
+        h.get_by_label("Set up and start Windows 11").click();
+        h.run();
+        assert_eq!(h.state().2, None);
+        h.get_by_label(LICENSE_NOTICE);
+    }
+
     #[test]
     fn setting_up_shows_stage_progress_elapsed_and_cancel() {
         let mut cards = catalog(&[]);
@@ -2301,7 +2339,8 @@ mod tests {
         h.run();
         assert_eq!(h.state().2, Some(Action::Start("ubuntu".into())));
 
-        // A system that is not ready does not start.
+        // A system that is not ready does not start, and Enter downloads
+        // nothing.
         let mut h = harness(picker(catalog(&[])));
         h.key_press(egui::Key::Enter);
         h.run();
