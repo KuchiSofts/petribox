@@ -33,7 +33,8 @@ user's own Windows 10 or 11 ISO gets no trim today and is installed by hand.
 ## Anti-goals
 
 - Defender's real-time protection is never turned off, at any level.
-- No product key is ever stored in the image, the manifest or a log.
+- No product key is ever stored in the manifest or a log, and the image's
+  registry copy is cleared with `slmgr /cpky`.
 - No download of any Windows ISO except Microsoft's own evaluation link.
 
 ## Approach

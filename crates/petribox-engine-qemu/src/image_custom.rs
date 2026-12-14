@@ -138,13 +138,27 @@ pub struct Prepared {
 fn remove_leftovers(dir: &Path, files: &InstallFiles) -> Result<()> {
     let orphan = dir.join(VARS_FILE);
     for file in files.all().into_iter().chain([&orphan]) {
-        match fs::remove_file(file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::io("removing what an earlier install left", e)),
-        }
+        remove_if_there(file)?;
+    }
+    // What a trimmed Windows build left, such as its setup stick.
+    for name in crate::image_windows::BUILD_FILE_NAMES {
+        remove_if_there(&dir.join(name))?;
     }
     Ok(())
+}
+
+/// Removes what an earlier hand install or trimmed Windows build left in
+/// the custom image folder. Only for a folder with no image in it.
+pub fn remove_custom_leftovers(dir: &Path) -> Result<()> {
+    remove_leftovers(dir, &InstallFiles::new(dir))
+}
+
+fn remove_if_there(file: &Path) -> Result<()> {
+    match fs::remove_file(file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("removing what an earlier install left", e)),
+    }
 }
 
 /// Whether an install that has ended is kept. Only a power-off from inside
@@ -311,6 +325,30 @@ mod tests {
             let error = check_firmware(&build(old, "uefi")).unwrap_err();
             assert!(error.to_string().contains("bios"), "{error}");
         }
+    }
+
+    /// A hand install and a trimmed Windows build share the folder. What
+    /// either left, such as a setup stick with a product key, goes before
+    /// the next one.
+    #[test]
+    fn leftovers_of_both_kinds_of_install_are_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let names = [
+            "install.qcow2",
+            "disk.sealed.qcow2",
+            "vars.fd",
+            "disk.partial.qcow2",
+            "setup.img",
+        ];
+        for name in names {
+            fs::write(d.path().join(name), b"x").unwrap();
+        }
+        fs::write(d.path().join("manifest.json"), b"{}").unwrap();
+        remove_custom_leftovers(d.path()).unwrap();
+        for name in names {
+            assert!(!d.path().join(name).exists(), "{name}");
+        }
+        assert!(d.path().join("manifest.json").exists());
     }
 
     #[test]
