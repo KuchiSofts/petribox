@@ -74,6 +74,10 @@ try {
     Remove-Item 'C:\Windows\Panther\unattend*.xml', 'C:\Windows\Panther\Unattend\*.xml' `
         -Force -ErrorAction SilentlyContinue
 
+    # Windows keeps the installed product key in the registry, where any
+    # program could read it. This clears that copy; activation still works.
+    & cscript.exe //nologo "$env:SystemRoot\System32\slmgr.vbs" /cpky | Out-Null
+
     Say "PETRI-STEP trim $Trim"
     Set-Policy 'Windows\DataCollection' 'AllowTelemetry' 0
     Set-Policy 'Windows\CloudContent' 'DisableWindowsConsumerFeatures' 1
@@ -139,6 +143,7 @@ try {
         & powercfg.exe /hibernate off | Out-Null
         # Old copies of updated system files; the image gets smaller. It
         # takes a few minutes and only saves space.
+        # It is never stopped part way: that can break Windows servicing.
         Say 'PETRI-STEP cleanup'
         & dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase /Quiet | Out-Null
         if ($LASTEXITCODE -ne 0) { Say "PETRI-NOTE component cleanup ended with $LASTEXITCODE" }

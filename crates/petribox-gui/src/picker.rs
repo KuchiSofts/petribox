@@ -1576,7 +1576,11 @@ impl Picker {
                             egui::ScrollArea::vertical()
                                 .id_salt("license_notice_scroll")
                                 .max_height(notice_max_h)
-                                .auto_shrink([false, true])
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    scroll_bar: true,
+                    mouse_wheel: true,
+                    ..egui::scroll_area::ScrollSource::NONE
+                })
                                 .scroll_bar_visibility(
                                     egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                                 )
@@ -1699,15 +1703,15 @@ impl Picker {
                     .strong(),
             );
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Choose an installer ISO. It opens in a sandbox window; shut it down from inside when it is set up and Petribox keeps it.",
-                )
-                .size(12.0)
-                .color(p.text_muted),
-            );
+            let intro = if dialog.trimmed().is_some() {
+                "Choose your Windows 10 or 11 ISO (x64). Petribox installs it by itself, trims it and keeps it."
+            } else {
+                "Choose an installer ISO. It opens in a sandbox window; shut it down from inside when it is set up and Petribox keeps it."
+            };
+            ui.label(RichText::new(intro).size(12.0).color(p.text_muted));
             ui.add_space(12.0);
 
+            ui.vertical(|ui| {
             egui::Grid::new("custom_install_grid")
                 .num_columns(2)
                 .spacing([14.0, 10.0])
@@ -1729,22 +1733,32 @@ impl Picker {
                     ui.end_row();
 
                     ui.label(RichText::new("Kind").color(p.text_muted));
-                    ui.horizontal_wrapped(|ui| {
-                        for (kind, label) in [
-                            (SystemKind::Other, "Other (Linux, BSD, ...)"),
-                            (SystemKind::Windows, "Windows 8 or later"),
-                            (SystemKind::Windows7, "Windows 7 or Vista"),
-                            (SystemKind::WindowsXp, "Windows XP or older"),
+                    // Two fixed rows: a wrapped row inside the grid would
+                    // overlap the row under it.
+                    ui.vertical(|ui| {
+                        for pair in [
+                            [
+                                (SystemKind::Other, "Other (Linux, BSD, ...)"),
+                                (SystemKind::Windows, "Windows 8 or later"),
+                            ],
+                            [
+                                (SystemKind::Windows7, "Windows 7 or Vista"),
+                                (SystemKind::WindowsXp, "Windows XP or older"),
+                            ],
                         ] {
-                            if ui.selectable_label(dialog.kind == kind, label).clicked() {
-                                dialog.kind = kind;
-                                if kind.old_pc() {
-                                    dialog.firmware = "bios".into();
+                            ui.horizontal(|ui| {
+                                for (kind, label) in pair {
+                                    if ui.selectable_label(dialog.kind == kind, label).clicked() {
+                                        dialog.kind = kind;
+                                        if kind.old_pc() {
+                                            dialog.firmware = "bios".into();
+                                        }
+                                        if dialog.trimmed().is_some() {
+                                            dialog.firmware = "uefi".into();
+                                        }
+                                    }
                                 }
-                                if dialog.trimmed().is_some() {
-                                    dialog.firmware = "uefi".into();
-                                }
-                            }
+                            });
                         }
                     });
                     ui.end_row();
@@ -1870,12 +1884,13 @@ impl Picker {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "Windows 10 or 11 installs by itself, with no network, and is trimmed. It takes about an hour. Without your key it stays unactivated: activate it with your own license. Defender stays on.",
+                        "It installs with no network and takes about an hour. Without your key, Windows stays unactivated: activate it with your own license. LTSC, Server and single-edition ISOs need your key or \"First on the ISO\". The language must be the ISO's. Defender stays on.",
                     )
                     .size(12.0)
                     .color(p.text_muted),
                 );
             }
+                });
 
             if let Some(err) = &dialog.error {
                 ui.add_space(8.0);

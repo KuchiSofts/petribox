@@ -158,6 +158,9 @@ impl std::str::FromStr for Edition {
 /// so nothing in it can break the XML.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Answer {
+    /// The virtio-win folder of the disk driver setup loads: `w11` for the
+    /// evaluation, `w10` for the user's own media, which starts both.
+    drivers: &'static str,
     edition: Edition,
     key: Option<String>,
     language: String,
@@ -179,6 +182,7 @@ impl Answer {
     /// Microsoft's evaluation: its only edition, no key, US English.
     pub fn evaluation() -> Answer {
         Answer {
+            drivers: "w11",
             edition: Edition::First,
             key: None,
             language: "en-US".into(),
@@ -214,6 +218,7 @@ impl Answer {
             ));
         }
         Ok(Answer {
+            drivers: "w10",
             edition,
             key,
             language: language.to_string(),
@@ -247,15 +252,17 @@ fn language_ok(language: &str) -> bool {
 /// The answer file with the language, the edition, the key, the trim and
 /// the driver folders filled in.
 pub fn autounattend(answer: &Answer) -> String {
-    let mut paths = Vec::new();
-    for version in ["w11", "w10"] {
-        for letter in LETTERS.chars() {
-            paths.push(format!(
+    let version = answer.drivers;
+    let paths: Vec<String> = LETTERS
+        .chars()
+        .enumerate()
+        .map(|(n, letter)| {
+            format!(
                 "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"{}\">\n          <Path>{letter}:\\viostor\\{version}\\amd64</Path>\n        </PathAndCredentials>",
-                paths.len() + 1
-            ));
-        }
-    }
+                n + 1
+            )
+        })
+        .collect();
     let key = answer.key.as_deref().or(answer.edition.setup_key());
     let install_from = match key {
         // The key decides the edition.
@@ -362,6 +369,19 @@ struct Phase {
     limit: Duration,
     /// The first start boots setup's CD, which waits for a key.
     first: bool,
+    /// The new disk. Setup that has written nothing to it after
+    /// `quiet_limit` on the first start shows an error or waits for an
+    /// answer nobody can give.
+    disk: Option<PathBuf>,
+    quiet_limit: Duration,
+}
+
+/// How long setup may run before it writes to the disk. It takes a few
+/// minutes; an error, a key page or a language page never write.
+const QUIET_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 /// Setup restarts the machine about four times. More than this means it
@@ -397,6 +417,7 @@ fn watch_install(
     cancel: &AtomicBool,
 ) -> Result<Finished> {
     let started = Instant::now();
+    let empty_disk = phase.disk.as_deref().map(file_size);
     let mut reported: Option<Instant> = None;
     let mut pressed: Option<Instant> = None;
     loop {
@@ -432,6 +453,17 @@ fn watch_install(
         }
         if reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
             reported = Some(Instant::now());
+            if let (true, Some(disk), Some(empty)) = (phase.first, &phase.disk, empty_disk)
+                && started.elapsed() >= phase.quiet_limit
+                && file_size(disk) <= empty
+            {
+                return Err(Error::Engine(format!(
+                    "Windows setup wrote nothing to the disk in {} minutes, so it stopped at an \
+                     error or a question. Check that the edition or product key matches the ISO \
+                     and that the language is the ISO's",
+                    phase.quiet_limit.as_secs() / 60
+                )));
+            }
             if let Some(line) = whpx_crash(serial) {
                 return Err(Error::Engine(format!(
                     "the virtual CPU crashed while Windows was installing ({line})"
@@ -452,6 +484,10 @@ fn watch_install(
     }
 }
 
+/// The files a Windows build makes in the image folder.
+pub(crate) const BUILD_FILE_NAMES: [&str; 3] =
+    ["disk.partial.qcow2", "setup.img", "disk.sealed.qcow2"];
+
 struct BuildFiles {
     disk: PathBuf,
     stick: PathBuf,
@@ -461,9 +497,9 @@ struct BuildFiles {
 impl BuildFiles {
     fn new(dir: &Path) -> BuildFiles {
         BuildFiles {
-            disk: dir.join("disk.partial.qcow2"),
-            stick: dir.join("setup.img"),
-            sealed: dir.join("disk.sealed.qcow2"),
+            disk: dir.join(BUILD_FILE_NAMES[0]),
+            stick: dir.join(BUILD_FILE_NAMES[1]),
+            sealed: dir.join(BUILD_FILE_NAMES[2]),
         }
     }
 
@@ -535,6 +571,12 @@ struct WindowsBuild<'a> {
     virtio_iso: &'a Path,
     answer: &'a Answer,
     disk_size: &'a str,
+    /// The Windows guest agent, read before anything is downloaded.
+    agent: &'a [u8],
+}
+
+fn read_agent() -> Result<Vec<u8>> {
+    fs::read(agent_binary(&WINDOWS_AGENT)?).map_err(|e| Error::io("reading the guest agent", e))
 }
 
 /// Installs and trims Windows, then packs the disk into the image. Returns
@@ -548,8 +590,6 @@ fn install_and_seal(
     cancel: &AtomicBool,
 ) -> Result<(u64, u64, PartialImage)> {
     let dir = paths.image_dir(build.os);
-    let agent = fs::read(agent_binary(&WINDOWS_AGENT)?)
-        .map_err(|e| Error::io("reading the guest agent", e))?;
     let files = BuildFiles::new(&dir);
     let mut partial = PartialImage::new(&dir);
     for file in files.all() {
@@ -571,7 +611,7 @@ fn install_and_seal(
             ("Autounattend.xml", answer.as_bytes()),
             ("first-logon.ps1", FIRST_LOGON.as_bytes()),
             ("start.ps1", START.as_bytes()),
-            (WINDOWS_AGENT.name, &agent),
+            (WINDOWS_AGENT.name, build.agent),
         ],
     )?;
 
@@ -614,6 +654,8 @@ fn install_and_seal(
             began,
             limit: INSTALL_LIMIT,
             first,
+            disk: Some(files.disk.clone()),
+            quiet_limit: QUIET_LIMIT,
         };
         let watch = &mut |vm: &mut QemuVm, serial: &Path| {
             watch_install(vm, serial, &phase, progress, cancel)
@@ -660,6 +702,7 @@ pub fn build_windows11(
 ) -> Result<ImageManifest> {
     let dir = paths.image_dir(OS);
     let _lock = begin(paths, OS, BUILD_LOCK)?;
+    let agent = read_agent()?;
     let downloads = dir.join("download");
     let windows_iso = downloads.join(WINDOWS_ISO_FILE);
     let virtio_iso = downloads.join(VIRTIO_FILE);
@@ -687,6 +730,7 @@ pub fn build_windows11(
         virtio_iso: &virtio_iso,
         answer: &Answer::evaluation(),
         disk_size: DISK_SIZE,
+        agent: &agent,
     };
     let (disk_bytes, idle_used_kb, partial) =
         install_and_seal(q, tuning, paths, &build, progress, cancel)?;
@@ -734,6 +778,9 @@ pub fn build_own_windows(
     crate::image_custom::check_iso(&own.iso)?;
     let dir = paths.image_dir(CUSTOM);
     let _lock = begin(paths, CUSTOM, OWN_BUILD_LOCK)?;
+    // A hand install shares the folder; what it left goes too.
+    crate::image_custom::remove_custom_leftovers(&dir)?;
+    let agent = read_agent()?;
     let virtio_iso = dir.join("download").join(VIRTIO_FILE);
     fetch(
         VIRTIO_URL,
@@ -752,6 +799,7 @@ pub fn build_own_windows(
         virtio_iso: &virtio_iso,
         answer: &own.answer,
         disk_size: &own.disk_size,
+        agent: &agent,
     };
     let (disk_bytes, idle_used_kb, partial) =
         install_and_seal(q, tuning, paths, &build, progress, cancel)?;
@@ -859,11 +907,46 @@ mod tests {
         assert!(!format!("{answer:?}").contains("ABCDE"));
     }
 
+    /// Setup stops with 0x80070103 when two folders hold the same disk
+    /// driver, so only one version is listed. The Windows 10 driver also
+    /// starts Windows 11 setup; the evaluation keeps the one it was built
+    /// with.
     #[test]
-    fn drivers_are_listed_for_windows_10_and_11() {
+    fn one_disk_driver_version_is_listed() {
         let xml = autounattend(&Answer::evaluation());
-        assert!(xml.contains(":\\viostor\\w10\\amd64</Path>"));
         assert!(xml.contains(":\\viostor\\w11\\amd64</Path>"));
+        assert!(!xml.contains("\\w10\\"));
+        let own = autounattend(&own(Edition::Pro, None, "en-US", Trim::Super).unwrap());
+        assert!(own.contains(":\\viostor\\w10\\amd64</Path>"));
+        assert!(!own.contains("\\w11\\"));
+        assert_eq!(own.matches("wcm:keyValue=").count(), LETTERS.len());
+    }
+
+    #[test]
+    fn setup_that_writes_nothing_to_the_disk_fails_early() {
+        let d = tempfile::tempdir().unwrap();
+        let serial = d.path().join("serial.log");
+        fs::write(&serial, "").unwrap();
+        let disk = d.path().join("disk.qcow2");
+        fs::write(&disk, [0u8; 1000]).unwrap();
+        let phase = Phase {
+            began: Instant::now(),
+            limit: HOUR,
+            first: true,
+            disk: Some(disk),
+            quiet_limit: Duration::ZERO,
+        };
+        let error = watch_install(
+            &mut fake(u32::MAX, 0),
+            &serial,
+            &phase,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("wrote nothing to the disk"), "{error}");
+        assert!(error.contains("edition"), "{error}");
     }
 
     #[test]
@@ -873,6 +956,9 @@ mod tests {
         assert!(FIRST_LOGON.contains("Panther"));
         assert!(FIRST_LOGON.contains("$Trim -eq 'super'"));
         assert!(FIRST_LOGON.contains("w10"));
+        // The installed key is cleared from the registry, where any program
+        // could read it.
+        assert!(FIRST_LOGON.contains("slmgr.vbs") && FIRST_LOGON.contains("/cpky"));
     }
 
     #[test]
@@ -894,7 +980,7 @@ mod tests {
                 "{letter}"
             );
         }
-        assert_eq!(xml.matches("wcm:keyValue=").count(), 2 * LETTERS.len());
+        assert_eq!(xml.matches("wcm:keyValue=").count(), LETTERS.len());
     }
 
     #[test]
@@ -1043,6 +1129,8 @@ mod tests {
             began: Instant::now(),
             limit,
             first: true,
+            disk: None,
+            quiet_limit: HOUR,
         };
         watch_install(vm, &serial, &phase, &mut |_| {}, &AtomicBool::new(false))
     }
@@ -1094,6 +1182,8 @@ mod tests {
             began: Instant::now(),
             limit: HOUR,
             first: false,
+            disk: None,
+            quiet_limit: HOUR,
         };
         watch_install(
             &mut vm,
@@ -1154,6 +1244,8 @@ mod tests {
             began: Instant::now() - Duration::from_secs(120),
             limit: Duration::from_secs(60),
             first: false,
+            disk: None,
+            quiet_limit: HOUR,
         };
         let d = tempfile::tempdir().unwrap();
         let serial = d.path().join("serial.log");
@@ -1200,6 +1292,8 @@ mod tests {
             began: Instant::now(),
             limit: HOUR,
             first: true,
+            disk: None,
+            quiet_limit: HOUR,
         };
         let error = watch_install(
             &mut fake(u32::MAX, 0),
@@ -1228,6 +1322,8 @@ mod tests {
             began: Instant::now(),
             limit: HOUR,
             first: true,
+            disk: None,
+            quiet_limit: HOUR,
         };
         let outcome = watch_install(
             &mut fake(u32::MAX, 0),

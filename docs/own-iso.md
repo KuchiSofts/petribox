@@ -48,9 +48,11 @@ petri image build custom --iso D:\isos\win11.iso --kind windows --trim super
 
 Defender's real-time protection stays on at both levels.
 
-Your product key, if you want to use one, is read from the `PETRIBOX_PRODUCT_KEY` environment variable, so it is not in the process list or your shell history. It picks the edition. It is written only to the setup stick, which is deleted when the build ends, and the trim deletes Windows setup's own copy of the answer file. It is never in the image's manifest or a log.
+Your product key, if you want to use one, is read from the `PETRIBOX_PRODUCT_KEY` environment variable, so it is not in the process list or your shell history. It picks the edition. It is written only to the setup stick, which is deleted when the build ends or before the next build if Petribox was killed. The trim deletes Windows setup's own copy of the answer file and runs `slmgr /cpky`, which clears the key from the registry, where any program in the sandbox could read it; activation still works. It is never in the image's manifest or a log.
 
 Without a key, Petribox uses the KMS client setup key Microsoft publishes for the edition you chose ([KMS client activation and product keys](https://learn.microsoft.com/windows-server/get-started/kms-client-activation-keys)). It installs Windows without activating it. Activate it with your own license. Windows Home has no such key, so it needs your own.
+
+If setup writes nothing to the disk in its first 10 minutes, the build stops: setup is then showing an error or a question nobody can answer, usually because the edition, key or language does not match the ISO. LTSC, Server and single-edition media need your key or `--edition first`.
 
 Windows installs with no network, so setup cannot ask for a Microsoft account. The sandbox gets the Petribox agent, so copying files in and out and running programs work as in the Windows 11 image. Linux, Windows 7, Vista and XP media are not trimmed: their installers differ too much for one script.
 
