@@ -88,48 +88,11 @@ try {
     # checked it against the version pinned in Petribox). It plays the media
     # under test. It is optional: a failure is reported and the build goes on.
     if (Test-Path "$Stick\vlc-setup.exe") {
+        # apps.ps1 installed it before this user existed; its notes say
+        # what did not work.
         Say 'PETRI-STEP apps'
-        try {
-            # No daily update check and no online subtitles: a sandbox sends
-            # nothing on its own. Waiting with Start-Process would also wait for any
-            # program setup starts (the player itself), so only setup is
-            # waited for, for at most 10 minutes.
-            $log = "$home_dir\vlc-setup.log"
-            $vlc = Start-Process -FilePath "$Stick\vlc-setup.exe" -PassThru -ArgumentList `
-                '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS', '/NOUPDATECHECK', '/NOONLINESUBS', `
-                "/LOG=`"$log`""
-            # Read now: PowerShell gives no exit code for a process whose
-            # handle it never opened.
-            $null = $vlc.Handle
-            $finished = $vlc.WaitForExit(600000)
-            # Nothing setup opened may run on into the image.
-            Get-Process -Name 'vlc*' -ErrorAction SilentlyContinue | Stop-Process -Force
-            if (-not $finished) {
-                Stop-Process -Id $vlc.Id -Force -ErrorAction SilentlyContinue
-                $last = Get-Content $log -Tail 1 -ErrorAction SilentlyContinue
-                Say "PETRI-NOTE VLC Redesign setup took over 10 minutes and was stopped: $last"
-            } elseif ($vlc.ExitCode -ne 0) {
-                Say "PETRI-NOTE VLC Redesign setup ended with $($vlc.ExitCode)"
-            } else {
-                # Windows lets a program take file types only through the
-                # user's own choice or this policy, read at every logon.
-                $types = '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.flv', '.m4v', '.mpg', '.mpeg',
-                    '.ts', '.m2ts', '.3gp', '.ogv', '.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.opus',
-                    '.wma', '.m3u', '.m3u8'
-                $lines = foreach ($ext in $types) {
-                    "  <Association Identifier=`"$ext`" ProgId=`"VLCRedesign$ext`" ApplicationName=`"VLC Redesign`" />"
-                }
-                $xml = "<?xml version=`"1.0`" encoding=`"UTF-8`"?>`r`n<DefaultAssociations>`r`n" +
-                    ($lines -join "`r`n") + "`r`n</DefaultAssociations>`r`n"
-                $file = "$home_dir\default-apps.xml"
-                Set-Content -Path $file -Value $xml -Encoding UTF8
-                $path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'
-                if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
-                New-ItemProperty -Path $path -Name 'DefaultAssociationsConfiguration' -Value $file `
-                    -PropertyType String -Force | Out-Null
-            }
-        } catch {
-            Say "PETRI-NOTE VLC Redesign was not installed: $($_.Exception.Message)"
+        foreach ($note in Get-Content "$home_dir\apps-notes.txt" -ErrorAction SilentlyContinue) {
+            Say "PETRI-NOTE $note"
         }
     }
 
