@@ -31,16 +31,37 @@ impl fmt::Display for Summary {
     }
 }
 
-/// The number after `--runs`, or 10.
-pub fn parse_runs(args: &[String]) -> Result<usize, String> {
-    match args {
-        [] => Ok(DEFAULT_RUNS),
-        [flag, count] if flag == "--runs" => match count.parse() {
-            Ok(runs) if runs > 0 => Ok(runs),
-            _ => Err(format!("--runs takes a number from 1 up, not `{count}`")),
-        },
-        _ => Err("usage: cargo xtask bench-start [--runs 10]".to_string()),
+/// How a series is run.
+#[derive(Debug, PartialEq)]
+pub struct Options {
+    pub runs: usize,
+    /// Start the sandboxes with no window.
+    pub headless: bool,
+}
+
+const USAGE: &str = "usage: cargo xtask bench-start [--runs 10] [--headless]";
+
+/// `--runs N` (10 when not given) and `--headless`, in any order.
+pub fn parse_runs(args: &[String]) -> Result<Options, String> {
+    let mut options = Options {
+        runs: DEFAULT_RUNS,
+        headless: false,
+    };
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--headless" => options.headless = true,
+            "--runs" => {
+                let count = rest.next().ok_or(USAGE)?;
+                options.runs = match count.parse() {
+                    Ok(runs) if runs > 0 => runs,
+                    _ => return Err(format!("--runs takes a number from 1 up, not `{count}`")),
+                };
+            }
+            _ => return Err(USAGE.to_string()),
+        }
     }
+    Ok(options)
 }
 
 pub fn summarize(values: &[u64]) -> Option<Summary> {
@@ -89,10 +110,14 @@ fn release_binary(root: &Path) -> Result<PathBuf, String> {
     Ok(root.join("target").join("release").join(name))
 }
 
-/// Starts one windowed sandbox, closes it again and gives its start time.
-fn one_start(petri: &Path) -> Result<u64, String> {
-    let run = Command::new(petri)
-        .args(["run", "ubuntu", "--detach", "--json"])
+/// Starts one sandbox, closes it again and gives its start time.
+fn one_start(petri: &Path, headless: bool) -> Result<u64, String> {
+    let mut run = Command::new(petri);
+    run.args(["run", "ubuntu", "--detach", "--json"]);
+    if headless {
+        run.arg("--headless");
+    }
+    let run = run
         .output()
         .map_err(|e| format!("petri did not start: {e}"))?;
     let (id, start_ms) = started(&String::from_utf8_lossy(&run.stdout))?;
@@ -109,12 +134,12 @@ fn one_start(petri: &Path) -> Result<u64, String> {
 
 /// Measures `runs` starts after one that is thrown away, and prints them.
 pub fn bench_start(root: &Path, args: &[String]) -> Result<Summary, String> {
-    let runs = parse_runs(args)?;
+    let Options { runs, headless } = parse_runs(args)?;
     let petri = release_binary(root)?;
-    println!("warm-up: {} ms (not counted)", one_start(&petri)?);
+    println!("warm-up: {} ms (not counted)", one_start(&petri, headless)?);
     let mut times = Vec::with_capacity(runs);
     for run in 1..=runs {
-        let start_ms = one_start(&petri)?;
+        let start_ms = one_start(&petri, headless)?;
         println!("run {run}: {start_ms} ms");
         times.push(start_ms);
     }
@@ -133,8 +158,27 @@ mod tests {
 
     #[test]
     fn ten_runs_unless_told_otherwise() {
-        assert_eq!(parse_runs(&args(&[])), Ok(10));
-        assert_eq!(parse_runs(&args(&["--runs", "3"])), Ok(3));
+        assert_eq!(parse_runs(&args(&[])).unwrap().runs, 10);
+        assert_eq!(parse_runs(&args(&["--runs", "3"])).unwrap().runs, 3);
+    }
+
+    #[test]
+    fn headless_runs_open_no_window() {
+        assert!(!parse_runs(&args(&[])).unwrap().headless);
+        for given in [
+            &["--headless"][..],
+            &["--runs", "3", "--headless"],
+            &["--headless", "--runs", "3"],
+        ] {
+            let options = parse_runs(&args(given)).unwrap();
+            assert!(options.headless, "{given:?}");
+        }
+        assert_eq!(
+            parse_runs(&args(&["--headless", "--runs", "3"]))
+                .unwrap()
+                .runs,
+            3
+        );
     }
 
     #[test]
