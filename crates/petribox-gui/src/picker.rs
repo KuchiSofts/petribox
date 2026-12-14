@@ -79,6 +79,8 @@ pub enum Action {
     SaveSettings,
     /// Manually check GitHub for a newer release.
     CheckUpdateNow,
+    /// User confirmed closing Petribox while a hand install is running.
+    ConfirmCloseDuringInstall,
 }
 
 /// What the PC still needs before a sandbox can start.
@@ -101,6 +103,7 @@ enum Confirm {
     AcceptLicense { kind: JobKind, title: String },
     ResetSandbox { name: String },
     StopAll { count: usize },
+    CloseDuringInstall,
 }
 
 fn requires_license(key: &str) -> bool {
@@ -161,6 +164,8 @@ pub struct Picker {
     keep_name: String,
     confirm: Option<Confirm>,
     custom_install: Option<CustomInstallDialog>,
+    /// Remembers the last custom ISO choices so "Try again" restores them.
+    last_custom_install: Option<CustomInstallDialog>,
 }
 
 impl Picker {
@@ -189,7 +194,13 @@ impl Picker {
             keep_name: String::new(),
             confirm: None,
             custom_install: None,
+            last_custom_install: None,
         }
+    }
+
+    /// Asks the user before closing Petribox while a hand ISO install is running.
+    pub fn ask_close_install(&mut self) {
+        self.confirm = Some(Confirm::CloseDuringInstall);
     }
 
     /// Sets the `.iso` file chosen in Windows' file dialog for the custom install modal.
@@ -601,7 +612,7 @@ impl Picker {
             self.confirm = Some(c);
         }
         if open_custom_iso {
-            self.custom_install = Some(CustomInstallDialog::default());
+            self.custom_install = Some(self.last_custom_install.clone().unwrap_or_default());
         }
         if picked
             || (!selected
@@ -1317,21 +1328,32 @@ impl Picker {
             ui.add_space(14.0);
             ui.label(RichText::new("Default system").strong());
             ui.add_space(4.0);
-            let active_default = settings
-                .default_system
-                .as_deref()
-                .unwrap_or("ubuntu")
-                .to_string();
-            ui.horizontal(|ui| {
+            let active_default = settings.default_system.clone();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(active_default.is_none(), "Last used")
+                    .clicked()
+                {
+                    settings.default_system = None;
+                    *action = Some(Action::SaveSettings);
+                }
                 for (key, label) in [
                     ("ubuntu", "Ubuntu 26.04"),
                     ("windows11", "Windows 11"),
                     ("custom", "Your own system"),
                 ] {
-                    if ui
-                        .selectable_label(active_default == key, label)
-                        .clicked()
-                    {
+                    let ready = self.is_image_ready(key);
+                    let selected = active_default.as_deref() == Some(key);
+                    let btn = ui.add_enabled(
+                        ready || selected,
+                        egui::Button::selectable(selected, label),
+                    );
+                    let btn = if !ready && !selected {
+                        btn.on_disabled_hover_text("Set up this system first")
+                    } else {
+                        btn
+                    };
+                    if btn.clicked() {
                         settings.default_system = Some(key.to_string());
                         *action = Some(Action::SaveSettings);
                     }
@@ -1589,6 +1611,30 @@ impl Picker {
                         }
                     });
                 }
+                Confirm::CloseDuringInstall => {
+                    ui.label(
+                        RichText::new("Discard the running install?")
+                            .strong()
+                            .size(15.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "An install is running in its window. Closing Petribox discards it. Close anyway?",
+                        )
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::danger_button("Close anyway", p)).clicked() {
+                            *action = Some(Action::ConfirmCloseDuringInstall);
+                            next = Some(None);
+                        }
+                        if ui.button("Keep running").clicked() {
+                            next = Some(None);
+                        }
+                    });
+                }
             }
         });
         if let Some(updated) = next {
@@ -1716,6 +1762,7 @@ impl Picker {
                     .clicked()
                     && let Some(iso) = dialog.iso.clone()
                 {
+                    self.last_custom_install = Some(dialog.clone());
                     *action = Some(Action::Setup(JobKind::InstallCustom(
                         CustomInstallOptions {
                             iso,
@@ -1933,7 +1980,7 @@ fn card_body(
                         request_setup(card, action, confirm);
                     }
                 }
-                if ui.small_button("Log").clicked() {
+                if card.key != "custom" && ui.small_button("Log").clicked() {
                     *action = Some(Action::ViewBuildLog(card.key.to_string()));
                 }
             });
@@ -2715,7 +2762,7 @@ mod tests {
             h.state().2,
             Some(Action::Setup(JobKind::InstallCustom(
                 CustomInstallOptions {
-                    iso,
+                    iso: iso.clone(),
                     kind: SystemKind::Windows,
                     firmware: "bios".into(),
                     disk_size: "100G".into(),
@@ -2723,14 +2770,46 @@ mod tests {
                 }
             )))
         );
+
+        // After a failed custom install, "Log" is hidden and "Try again" restores previous choices.
+        h.state_mut().0.cards[2].state = CardState::Failed {
+            message: "the install ended".into(),
+            log_tail: vec![],
+        };
+        h.state_mut().2 = None;
+        h.run();
+        assert!(h.query_by_label("Log").is_none());
+        h.get_by_label("Try again").click();
+        h.run();
+        h.get_by_label("alpine-3.21.iso");
+        assert!(
+            !h.get_by_label("Start install")
+                .accesskit_node()
+                .is_disabled(),
+            "previous ISO choice should be restored on Try again"
+        );
     }
 
     #[test]
     fn settings_modal_sets_default_system() {
-        let mut p = picker(ready_ubuntu());
+        let mut cards = ready_ubuntu();
+        cards[2].state = CardState::Ready {
+            disk_gb: 4.0,
+            idle_mb: 0,
+        };
+        let mut p = picker(cards);
         p.show_settings = true;
         let mut h = harness(p);
         h.get_by_label("Default system");
+        // Unbuilt Windows 11 is disabled as a default system.
+        assert!(
+            h.query_all_by_label("Windows 11")
+                .last()
+                .unwrap()
+                .accesskit_node()
+                .is_disabled()
+        );
+        // Ready custom system can be selected.
         h.query_all_by_label("Your own system")
             .last()
             .unwrap()
@@ -2738,5 +2817,28 @@ mod tests {
         h.run();
         assert_eq!(h.state().1.default_system.as_deref(), Some("custom"));
         assert_eq!(h.state().2, Some(Action::SaveSettings));
+        // "Last used" resets default_system back to None.
+        h.get_by_label("Last used").click();
+        h.run();
+        assert_eq!(h.state().1.default_system, None);
+    }
+
+    #[test]
+    fn close_during_install_asks_before_discarding() {
+        let mut p = picker(catalog(&[]));
+        p.ask_close_install();
+        let mut h = harness(p);
+        h.get_by_label(
+            "An install is running in its window. Closing Petribox discards it. Close anyway?",
+        );
+        h.get_by_label("Keep running").click();
+        h.run();
+        assert_eq!(h.state().2, None);
+
+        h.state_mut().0.ask_close_install();
+        h.run();
+        h.get_by_label("Close anyway").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::ConfirmCloseDuringInstall));
     }
 }

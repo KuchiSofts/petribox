@@ -331,6 +331,9 @@ impl App {
                     .and_then(|p| list_images(p).ok())
                     .unwrap_or_default();
                 let fresh = catalog(&images);
+                if let Outcome::Done(ref text) = outcome {
+                    self.picker.notice = Some(text.clone());
+                }
                 if let Some(card) = self.picker.cards.iter_mut().find(|c| c.key == "custom") {
                     card.state = match outcome {
                         Outcome::Failed(message) => CardState::Failed {
@@ -527,6 +530,12 @@ impl App {
                 self.save_settings();
                 self.update_manual = true;
                 self.update = Some(crate::update::start(ctx.clone()));
+            }
+            Action::ConfirmCloseDuringInstall => {
+                if let Some(job) = &self.job {
+                    job.cancel();
+                }
+                self.stopping_setup = Some(Instant::now());
             }
         }
     }
@@ -898,12 +907,16 @@ impl eframe::App for App {
         }
         if ui.input(|i| i.viewport().close_requested()) && self.job.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if let Some(job) = &self.job {
-                job.cancel();
+            if matches!(&self.job, Some(j) if matches!(j.kind, JobKind::InstallCustom(_))) {
+                self.picker.ask_close_install();
+            } else {
+                if let Some(job) = &self.job {
+                    job.cancel();
+                }
+                self.stopping_setup = Some(Instant::now());
+                self.handle_close_during_setup(ui, &ctx, p);
+                return;
             }
-            self.stopping_setup = Some(Instant::now());
-            self.handle_close_during_setup(ui, &ctx, p);
-            return;
         }
         self.poll_host_check();
         self.poll_job(&ctx);

@@ -425,6 +425,7 @@ fn install_custom_job(
             None,
         );
         let mut opened = false;
+        let mut open_error: Option<String> = None;
         let run = supervise(
             Supervise {
                 engine: &engine,
@@ -439,24 +440,30 @@ fn install_custom_job(
             &mut |status| {
                 if !opened && status.display.is_some() {
                     opened = true;
-                    let _ = session::open_window(&session::view_command(&status.id));
+                    if let Err(e) = session::open_window(&session::view_command(&status.id)) {
+                        open_error = Some(format!("Could not open the install window: {e}"));
+                        stop.store(true, Ordering::SeqCst);
+                    }
                 }
             },
         );
         cancel_done.store(true, Ordering::SeqCst);
-        run
+        run.map(|_| open_error)
     });
-    if let Err(e) = cancel_poll {
-        return failed(&e);
+    match cancel_poll {
+        Err(e) => return failed(&e),
+        Ok(Some(why)) => {
+            drop(prepared);
+            return Outcome::Failed(why);
+        }
+        Ok(None) => {}
     }
-    if !powered_off.load(Ordering::SeqCst) {
+    let stopped = cancel.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst);
+    if let Err(error) = image_custom::install_outcome(powered_off.load(Ordering::SeqCst), stopped) {
         drop(prepared);
-        return if cancel.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
-            Outcome::Cancelled
-        } else {
-            Outcome::Failed(
-                "The install was not saved. To keep a system, shut it down from inside.".into(),
-            )
+        return match error {
+            Error::Cancelled => Outcome::Cancelled,
+            other => failed(&other),
         };
     }
     report.report("Keeping your system", "Packing the disk image", None);
