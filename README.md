@@ -213,7 +213,7 @@ A virtual machine is a strong boundary, not a mathematical proof: a bug in QEMU 
 | `petri watch <id> <pid>` | Records a guest process's CPU and memory every second (`--every`) until it ends or for `--for` seconds. |
 | `petri copy-out <id> <guest path> <new folder>` | Copies a file or folder from the guest user's home (such as `Desktop/report`) into a new folder on this PC, with Mark-of-the-Web and `--max` (1G). |
 | `petri reset <name>` | Deletes the saved disk of a persistent sandbox. |
-| `petri update` | Installs a newer Petribox release after asking. Each file is checked against the release's checksums and, with the GitHub CLI, its build attestation. `--check` only looks. See [docs/updates.md](docs/updates.md). |
+| `petri update` | Installs a newer Petribox release after asking. Each file is checked against the release's checksums and, when the GitHub CLI is installed, its build attestation. The app has an Install button for it. `--check` only looks. See [docs/updates.md](docs/updates.md). |
 
 Every command accepts `--json` and prints JSON output. On failure it prints `{"error":{"code":"...","message":"..."}}` and exits with 1.
 

@@ -8,14 +8,16 @@ petri update             # ask, download, check, then install it
 petri update --yes       # install without asking (for scripts)
 ```
 
-Close the Petribox app after an update and open it again. Running sandboxes keep running. You need the [GitHub CLI](https://cli.github.com/) for the attestation check (see below).
+In the app, a banner says when a newer release is out (the app checks once a day; Settings can turn that off). Click Install, then Restart now. While it installs, setting up or starting a system waits. From the terminal, close the Petribox app after an update and open it again. Running sandboxes keep running either way.
+
+It works the same for the portable zip: the programs are replaced in the folder they run from.
 
 ## What it does
 
 1. It asks the GitHub API for the latest published release of `KuchiSofts/petribox`. Drafts, pre-releases and tags that are not plain `vX.Y.Z` are ignored. It never installs an older or equal version. The only thing the request says about you is the user agent `petri/<version>`.
 2. It asks you before it downloads anything else. `--yes` answers for you; `--json` without `--yes` stops instead of asking.
 3. It downloads the release's `SHA256SUMS` and the four programs (`Petribox.exe`, `petri.exe`, `petribox-agent`, `petribox-agent.exe`) over HTTPS into a `.update-<tag>` folder next to `petri.exe`. A file whose SHA-256 does not match the list is deleted and the update stops.
-4. The [GitHub CLI](https://cli.github.com/) (`gh`) checks each program's build attestation: the file must have been built by this repository's release workflow, on a GitHub-hosted runner, from the tag being installed. If `gh` says no, the update stops. Without `gh` the update does not start; `--no-attestation` skips this check and keeps only the checksum check, which proves the download is complete but not who built it.
+4. The [GitHub CLI](https://cli.github.com/) (`gh`) checks each program's build attestation: the file must have been built by this repository's release workflow, on a GitHub-hosted runner, from the tag being installed. If `gh` says no, the update stops. Without `gh` the update goes ahead with the checksum check only and says so; that proves each file is the one listed in the release, downloaded over HTTPS from this repository, but not which workflow built it. Install `gh` to have that checked too. `--no-attestation` skips the check even when `gh` is there.
 5. It renames each current program to `<name>.old` and moves the new one into its place. If any step fails, the old programs are put back. The `.old` files are removed the next time `petri update` runs.
 
 Nothing is unpacked. The zip on the release page is for people who install by hand.

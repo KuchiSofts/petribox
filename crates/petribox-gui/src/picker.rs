@@ -81,6 +81,8 @@ pub enum Action {
     CheckUpdateNow,
     /// Install the newer release via `petri update --yes --json`.
     InstallUpdate,
+    /// Close the app and open the newly installed one.
+    RestartApp,
     /// User confirmed closing Petribox while a hand install is running.
     ConfirmCloseDuringInstall,
 }
@@ -194,6 +196,8 @@ pub struct Picker {
     pub update: Option<crate::update::Release>,
     /// True while `petri update --yes --json` is running in the background.
     pub installing_update: bool,
+    /// The release installed while the app runs; it shows until a restart.
+    pub update_installed: Option<String>,
     /// Redacted data folder path shown in Settings.
     pub data_folder: String,
     /// Whether the Settings modal is open.
@@ -228,6 +232,7 @@ impl Picker {
             notice: None,
             update: None,
             installing_update: false,
+            update_installed: None,
             data_folder: String::new(),
             show_settings: false,
             build_log: None,
@@ -384,6 +389,36 @@ impl Picker {
     }
 
     fn update_banner(&mut self, ui: &mut egui::Ui, p: Palette, action: &mut Option<Action>) {
+        if let Some(tag) = &self.update_installed {
+            egui::Frame::NONE
+                .fill(p.accent_bg)
+                .stroke(Stroke::new(1.0, p.accent))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Petribox {tag} is installed."))
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme::primary_button(
+                                    "Restart now",
+                                    egui::vec2(0.0, 24.0),
+                                    p,
+                                ))
+                                .clicked()
+                            {
+                                *action = Some(Action::RestartApp);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(10.0);
+            return;
+        }
         let Some(release) = self.update.clone() else {
             return;
         };
@@ -3265,5 +3300,16 @@ mod tests {
         h.state_mut().0.busy = true;
         h.run();
         assert!(h.get_by_label("Install").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn after_an_update_the_app_offers_to_restart() {
+        let mut p = picker(ready_ubuntu());
+        p.update_installed = Some("v0.2.0".into());
+        let mut h = harness(p);
+        h.get_by_label("Petribox v0.2.0 is installed.");
+        h.get_by_label("Restart now").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::RestartApp));
     }
 }

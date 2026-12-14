@@ -58,6 +58,8 @@ pub struct App {
     update_manual: bool,
     update: Option<Receiver<Option<crate::update::Release>>>,
     update_install: Option<Receiver<crate::update::InstallOutcome>>,
+    /// Open the new app once this one has closed.
+    restart: bool,
 }
 
 /// A sandbox window and the threads that feed it.
@@ -132,6 +134,7 @@ impl App {
             update_manual: false,
             update: None,
             update_install: None,
+            restart: false,
         };
         let ctx = &cc.egui_ctx;
         match (app.mode.clone(), app.paths.clone()) {
@@ -419,11 +422,17 @@ impl App {
         {
             self.update_install = None;
             self.picker.installing_update = false;
-            let (clear_banner, text) = crate::update::install_notice(&outcome);
-            if clear_banner {
+            self.picker.busy = self.job.is_some();
+            if let crate::update::InstallOutcome::Updated { latest } = &outcome {
                 self.picker.update = None;
+                self.picker.update_installed = Some(latest.clone());
+            } else {
+                let (clear_banner, text) = crate::update::install_notice(&outcome);
+                if clear_banner {
+                    self.picker.update = None;
+                }
+                self.picker.notice = Some(text);
             }
-            self.picker.notice = Some(text);
         }
         if self.update_asked {
             if let Some(rx) = &self.update
@@ -437,7 +446,8 @@ impl App {
                         env!("CARGO_PKG_VERSION")
                     ));
                 }
-                self.picker.update = found;
+                self.picker.update =
+                    crate::update::still_new(found, self.picker.update_installed.as_deref());
             }
             return;
         }
@@ -455,7 +465,8 @@ impl App {
                 let Some(paths) = self.paths.clone() else {
                     return;
                 };
-                if self.job.is_some() {
+                // The update swaps the programs a setup runs.
+                if self.job.is_some() || self.update_install.is_some() {
                     return;
                 }
                 if let Some(key) = kind.image_key()
@@ -562,8 +573,14 @@ impl App {
                     return;
                 }
                 self.picker.installing_update = true;
+                // No setup or start while the programs are being swapped.
+                self.picker.busy = true;
                 self.picker.notice = None;
                 self.update_install = Some(crate::update::install(ctx.clone()));
+            }
+            Action::RestartApp => {
+                self.restart = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Action::ConfirmCloseDuringInstall => {
                 if let Some(job) = &self.job {
@@ -977,6 +994,11 @@ impl eframe::App for App {
         self.settings.last_system = Some(self.picker.selected_key().to_string());
         // A settings file that cannot be written loses this run's choices only.
         self.save_settings();
+        if self.restart {
+            // Nothing else can be shown now; a failed start leaves the old
+            // way, opening Petribox by hand.
+            let _ = crate::update::restart();
+        }
     }
 }
 

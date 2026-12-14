@@ -40,6 +40,26 @@ pub enum Attestation {
     Verified,
     /// The user asked to skip it.
     Skipped,
+    /// The GitHub CLI is not installed, so only the checksums were checked.
+    Unavailable,
+}
+
+/// Whether the attestation is checked or why not.
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    Check,
+    Without(Attestation),
+}
+
+/// Most PCs have no GitHub CLI. The update still goes ahead there: every
+/// file must match the release's SHA256SUMS, downloaded over HTTPS from the
+/// Petribox release, and the result says the attestation was not checked.
+fn attestation_plan(skip_asked: bool, have_gh: bool) -> Plan {
+    match (skip_asked, have_gh) {
+        (true, _) => Plan::Without(Attestation::Skipped),
+        (false, true) => Plan::Check,
+        (false, false) => Plan::Without(Attestation::Unavailable),
+    }
 }
 
 impl Attestation {
@@ -47,6 +67,7 @@ impl Attestation {
         match self {
             Attestation::Verified => "verified",
             Attestation::Skipped => "skipped",
+            Attestation::Unavailable => "unavailable",
         }
     }
 }
@@ -90,11 +111,6 @@ pub fn run(args: &Args) -> Result<bool> {
         .parent()
         .ok_or_else(|| Error::Engine("petri.exe has no folder".into()))?;
     update::clean_old(install);
-    if !args.no_attestation && gh().is_none() {
-        return Err(Error::Engine(format!(
-            "the GitHub CLI (gh) is needed to check that Petribox {latest} was built by its release workflow. Install it from https://cli.github.com/ and try again, or add --no-attestation to install with only the checksum check"
-        )));
-    }
     if !args.yes {
         if args.json || !std::io::stdin().is_terminal() {
             return Err(Error::Engine(format!(
@@ -126,8 +142,14 @@ pub fn run(args: &Args) -> Result<bool> {
     let attestation = result?;
     let mut text =
         format!("Updated Petribox to {latest}. Close and reopen the Petribox app if it is open.\n");
-    if attestation == Attestation::Skipped {
-        text.push_str("The build attestation was not checked, as asked.\n");
+    match attestation {
+        Attestation::Verified => {}
+        Attestation::Skipped => {
+            text.push_str("The build attestation was not checked, as asked.\n");
+        }
+        Attestation::Unavailable => text.push_str(
+            "Every file matched the release checksums. The build attestation was not checked: install the GitHub CLI (https://cli.github.com/) to have it checked too.\n",
+        ),
     }
     report(args.json, &latest, true, Some(&attestation), &text);
     Ok(true)
@@ -145,10 +167,9 @@ fn download_and_swap(
     let sums = update::release_sums(&fetch::fetch_text_as(&sums_url, CLIENT)?)?;
     let mut progress = progress_printer();
     update::stage(tag, &sums, staging, &mut progress, stop)?;
-    let attestation = if args.no_attestation {
-        Attestation::Skipped
-    } else {
-        check_attestation(staging, tag, stop)?
+    let attestation = match attestation_plan(args.no_attestation, gh().is_some()) {
+        Plan::Check => check_attestation(staging, tag, stop)?,
+        Plan::Without(why) => why,
     };
     if stop.load(Ordering::SeqCst) {
         return Err(Error::Cancelled);
@@ -242,6 +263,22 @@ fn progress_printer() -> impl FnMut(&str, u64, Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Most PCs have no GitHub CLI; the update must still work there, with
+    /// the checksums, and say that the attestation was not checked.
+    #[test]
+    fn without_the_github_cli_the_update_still_goes_ahead() {
+        assert_eq!(attestation_plan(false, true), Plan::Check);
+        assert_eq!(
+            attestation_plan(false, false),
+            Plan::Without(Attestation::Unavailable)
+        );
+        assert_eq!(
+            attestation_plan(true, true),
+            Plan::Without(Attestation::Skipped)
+        );
+        assert_eq!(Attestation::Unavailable.code(), "unavailable");
+    }
 
     #[test]
     fn the_attestation_must_come_from_the_release_workflow() {

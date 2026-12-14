@@ -121,6 +121,22 @@ pub fn install_notice(outcome: &InstallOutcome) -> (bool, String) {
     }
 }
 
+/// Drops a release the app has just installed, so a check that answers late
+/// does not offer it again.
+pub fn still_new(found: Option<Release>, installed: Option<&str>) -> Option<Release> {
+    found.filter(|release| Some(release.tag.as_str()) != installed)
+}
+
+/// How long an update may take before it is stopped. The programs are about
+/// 30 MB, so this is only reached when the network hangs.
+const INSTALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Starts the Petribox app again, from the same place: after an update that
+/// is the new program.
+pub fn restart() -> std::io::Result<()> {
+    Command::new(std::env::current_exe()?).spawn().map(drop)
+}
+
 /// Runs `petri update --yes --json` next to `Petribox.exe` on a worker thread.
 pub fn install(ctx: egui::Context) -> Receiver<InstallOutcome> {
     let (tx, rx) = channel();
@@ -168,16 +184,49 @@ fn run_install() -> InstallOutcome {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    match cmd.output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            parse_install_output(&stdout, &stderr, out.status.success())
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return InstallOutcome::Failed(format!(
+                "Could not run petri update: {}",
+                scrub(&e.to_string())
+            ));
         }
-        Err(e) => InstallOutcome::Failed(format!(
-            "Could not run petri update: {}",
-            scrub(&e.to_string())
-        )),
+    };
+    // Read both pipes on their own threads so a full pipe never stalls petri.
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            text
+        })
+    };
+    let out = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < INSTALL_DEADLINE => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    match status {
+        Some(status) => parse_install_output(&stdout, &stderr, status.success()),
+        None => InstallOutcome::Failed(
+            "The update took more than 15 minutes, so it was stopped. Check the network and try again."
+                .into(),
+        ),
     }
 }
 
@@ -198,6 +247,17 @@ pub fn start(ctx: egui::Context) -> Receiver<Option<Release>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_late_check_does_not_offer_the_update_just_installed() {
+        let found = Some(Release {
+            tag: "v0.2.0".into(),
+            url: "u".into(),
+        });
+        assert_eq!(still_new(found.clone(), Some("v0.2.0")), None);
+        assert_eq!(still_new(found.clone(), Some("v0.1.9")), found);
+        assert_eq!(still_new(found.clone(), None), found);
+    }
+
     use super::*;
 
     fn reply(tag: &str, url: &str) -> String {
