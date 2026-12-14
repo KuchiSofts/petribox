@@ -10,6 +10,8 @@ The first version: Ubuntu sandboxes on Windows 11, in the Petribox window.
 
 ### Added
 
+- Ubuntu sandboxes start about 2.5 s faster: a new image boots its kernel
+  without a ramdisk (median 10.2 s, was 12.7 s). Rebuild the image to get it.
 - `petri update` installs a newer release after asking. It downloads each
   program on its own, checks it against the release's `SHA256SUMS` and, with the
   GitHub CLI, its build attestation (required unless `--no-attestation`), then swaps the
