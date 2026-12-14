@@ -77,6 +77,11 @@ try {
     # Windows keeps the installed product key in the registry, where any
     # program could read it. This clears that copy; activation still works.
     & cscript.exe //nologo "$env:SystemRoot\System32\slmgr.vbs" /cpky | Out-Null
+    if ($LASTEXITCODE -ne 0) { Say "PETRI-NOTE slmgr /cpky ended with $LASTEXITCODE" }
+    # slmgr leaves a plain-text copy for setup's own use. Windows does not
+    # need it once installed and does not write it again.
+    $spp = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform'
+    Remove-ItemProperty $spp BackupProductKeyDefault -ErrorAction SilentlyContinue
 
     Say "PETRI-STEP trim $Trim"
     Set-Policy 'Windows\DataCollection' 'AllowTelemetry' 0
@@ -101,11 +106,17 @@ try {
         'Microsoft.SecHealthUI', 'Microsoft.VCLibs', 'Microsoft.UI.Xaml', 'Microsoft.NET.Native',
         'Microsoft.WindowsAppRuntime'
     if ($Trim -ne 'super') { $keep += 'Microsoft.Paint', 'Microsoft.Windows.Photos' }
+    $removed = @()
     foreach ($package in Get-AppxProvisionedPackage -Online) {
         $wanted = $keep | Where-Object { $package.DisplayName -like "$_*" }
         if (-not $wanted) {
             Remove-AppxProvisionedPackage -Online -PackageName $package.PackageName -ErrorAction SilentlyContinue | Out-Null
+            $removed += $package.DisplayName
         }
+    }
+    # The user signed in now already has its own copy of each app.
+    foreach ($package in Get-AppxPackage -AllUsers | Where-Object { $removed -contains $_.Name }) {
+        Remove-AppxPackage -Package $package.PackageFullName -AllUsers -ErrorAction SilentlyContinue
     }
 
     if ($Trim -eq 'super') {

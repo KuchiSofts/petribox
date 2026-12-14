@@ -1576,11 +1576,7 @@ impl Picker {
                             egui::ScrollArea::vertical()
                                 .id_salt("license_notice_scroll")
                                 .max_height(notice_max_h)
-                .scroll_source(egui::scroll_area::ScrollSource {
-                    scroll_bar: true,
-                    mouse_wheel: true,
-                    ..egui::scroll_area::ScrollSource::NONE
-                })
+                                .auto_shrink([false, true])
                                 .scroll_bar_visibility(
                                     egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                                 )
@@ -1711,7 +1707,6 @@ impl Picker {
             ui.label(RichText::new(intro).size(12.0).color(p.text_muted));
             ui.add_space(12.0);
 
-            ui.vertical(|ui| {
             egui::Grid::new("custom_install_grid")
                 .num_columns(2)
                 .spacing([14.0, 10.0])
@@ -1890,7 +1885,6 @@ impl Picker {
                     .color(p.text_muted),
                 );
             }
-                });
 
             if let Some(err) = &dialog.error {
                 ui.add_space(8.0);
