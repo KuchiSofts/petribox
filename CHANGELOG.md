@@ -6,6 +6,19 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The app installs updates itself: Install on the update banner, then
+  Restart now. Setup and start wait while it runs, a check that answers late
+  does not offer the same update again, and an update stuck for 15 minutes
+  is stopped.
+
+### Changed
+
+- `petri update` works without the GitHub CLI. Every file must still match
+  the release checksums; the build attestation is checked when `gh` is
+  installed, and the result says when it was not.
+
 ## [0.1.1] - 2026-12-14
 
 ### Added
