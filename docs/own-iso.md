@@ -34,7 +34,7 @@ There is one `custom` image at a time. To replace it, run `petri image remove cu
 
 ## Trim your Windows 10 or 11
 
-With `--trim`, Petribox installs your own Windows 10 or 11 ISO (x64) by itself, with no clicks, and trims it the way it trims the Windows 11 image. It takes about an hour. In the app: "Install from ISO...", "Windows 8 or later", then Super or Standard under Trim.
+With `--trim`, Petribox installs your own Windows 10 or 11 ISO (x64) by itself, with no clicks, and trims it the way it trims the Windows 11 image. The test run took about 10 minutes on a desktop PC; allow up to an hour on a slower one. In the app: "Install from ISO...", "Windows 8 or later", then Super or Standard under Trim.
 
 ```
 petri image build custom --iso D:\isos\win11.iso --kind windows --trim super
@@ -91,7 +91,7 @@ This is not tested with real XP media yet, and the same restart note as above ap
 petri run custom
 ```
 
-Because the system has no Petribox agent, Petribox cannot see when it is ready. The sandbox counts as started at once, and its screen shows when the system is up. For the same reason these commands do not work in a `custom` sandbox and say so:
+A system installed without `--trim` has no Petribox agent, so Petribox cannot see when it is ready. The sandbox counts as started at once, and its screen shows when the system is up. For the same reason these commands do not work in a `custom` sandbox and say so:
 
 - `petri copy` (in and out)
 - `petri exec`
