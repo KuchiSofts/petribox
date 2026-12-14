@@ -551,22 +551,42 @@ fn serve_run(
     caller: &mut Caller,
     cancel: &AtomicBool,
 ) -> Result<RunReport> {
+    forward_run(
+        agent,
+        run,
+        &mut |line| caller.line(line),
+        cancel,
+        RUN_TICK_EVERY,
+    )
+}
+
+/// Runs a program and hands each line for its caller to `send`, with a
+/// tick after `tick_every` without a line. `send` returns `false` when the
+/// caller has gone.
+fn forward_run(
+    agent: &dyn AgentHandle,
+    run: &RunRequest,
+    send: &mut dyn FnMut(&serde_json::Value) -> bool,
+    cancel: &AtomicBool,
+    tick_every: Duration,
+) -> Result<RunReport> {
     let mut last_line = Instant::now();
     agent.run(run, &mut |event| {
-        let sent = match event {
-            RunEvent::Started { pid } => caller.line(&serde_json::json!({"started": {"pid": pid}})),
+        let line = match event {
+            RunEvent::Started { pid } => serde_json::json!({"started": {"pid": pid}}),
             RunEvent::Output { err, text } => {
-                caller.line(&serde_json::json!({"out": {"err": err, "text": text}}))
+                serde_json::json!({"out": {"err": err, "text": text}})
             }
-            RunEvent::Tick if last_line.elapsed() >= RUN_TICK_EVERY => {
-                caller.line(&serde_json::json!({"tick": {}}))
-            }
-            RunEvent::Tick => true,
+            RunEvent::Tick if last_line.elapsed() >= tick_every => serde_json::json!({"tick": {}}),
+            // Only a line sent counts: a tick that is not due yet sends
+            // nothing, so it must not restart the wait for the next one.
+            RunEvent::Tick => return !cancel.load(Ordering::SeqCst),
         };
-        if sent {
-            last_line = Instant::now();
+        if !send(&line) {
+            return false;
         }
-        sent && !cancel.load(Ordering::SeqCst)
+        last_line = Instant::now();
+        !cancel.load(Ordering::SeqCst)
     })
 }
 
@@ -611,6 +631,68 @@ fn shut_down(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that prints nothing: the agent only ticks, every 20 ms.
+    struct Silent;
+
+    impl AgentHandle for Silent {
+        fn stats(&self) -> Result<crate::engine::GuestStats> {
+            Err(Error::Unsupported("stats".into()))
+        }
+        fn copy_in(
+            &self,
+            _: &crate::dropplan::DropPlan,
+            _: &mut dyn FnMut(u64) -> bool,
+        ) -> Result<CopyReport> {
+            Err(Error::Unsupported("copy".into()))
+        }
+        fn run(
+            &self,
+            _: &RunRequest,
+            on: &mut dyn FnMut(RunEvent<'_>) -> bool,
+        ) -> Result<RunReport> {
+            on(RunEvent::Started { pid: 7 });
+            for _ in 0..25 {
+                thread::sleep(Duration::from_millis(20));
+                if !on(RunEvent::Tick) {
+                    return Err(Error::Cancelled);
+                }
+            }
+            Ok(RunReport {
+                pid: 7,
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+                output_cut: false,
+            })
+        }
+    }
+
+    #[test]
+    fn a_program_that_prints_nothing_still_tells_its_caller_it_runs() {
+        let run = RunRequest {
+            argv: vec!["sleep".into()],
+            cwd: None,
+            timeout_s: 60,
+            max_output: 1 << 20,
+        };
+        let mut lines = Vec::new();
+        let report = forward_run(
+            &Silent,
+            &run,
+            &mut |line: &serde_json::Value| {
+                lines.push(line.to_string());
+                true
+            },
+            &AtomicBool::new(false),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(report.code, Some(0));
+        let ticks = lines.iter().filter(|l| l.contains("tick")).count();
+        // 500 ms of silence with a tick due every 100 ms.
+        assert!(ticks >= 3, "{lines:?}");
+    }
 
     #[test]
     fn one_windows11_sandbox_runs_at_a_time() {
