@@ -201,12 +201,33 @@ fn found(paths: &DataPaths, id: &str) -> News {
     match run_dir_of(paths, id) {
         Ok(dir) => match control::request(&dir, &Request::Status, REQUEST_TIMEOUT) {
             Ok(status) => News::Running(status),
+            // The socket is closed and the folder is being removed.
+            Err(e @ Error::NoSuchSandbox(_)) => {
+                if folder_goes(&dir) {
+                    News::Gone
+                } else {
+                    failed(e)
+                }
+            }
             Err(_) if !dir.is_dir() => News::Gone,
             Err(e) => failed(e),
         },
         Err(_) if !paths.run().join(id).is_dir() => News::Gone,
         Err(e) => failed(e),
     }
+}
+
+/// Whether `dir` is gone within the time Petribox takes to remove a run
+/// folder, with some to spare.
+fn folder_goes(dir: &Path) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    while dir.is_dir() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    true
 }
 
 /// The numbers shown in the toolbar.
@@ -460,6 +481,24 @@ mod tests {
         for id in ["..", "C:\\Windows", "not-an-id"] {
             assert!(matches!(found(&paths, id), News::Failed(_)), "{id}");
         }
+    }
+
+    /// The sandbox has closed its control socket but its folder is still
+    /// being removed: the window waits for the folder to go.
+    #[test]
+    fn a_sandbox_whose_folder_is_being_removed_closes_its_window() {
+        let d = tempfile::tempdir().unwrap();
+        let paths =
+            DataPaths::resolve(&|k| (k == "PETRIBOX_HOME").then(|| d.path().display().to_string()))
+                .unwrap();
+        let dir = paths.run().join("d2f610d8");
+        std::fs::create_dir_all(&dir).unwrap();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+        assert!(matches!(found(&paths, "d2f610d8"), News::Gone));
+        remover.join().unwrap();
     }
 
     #[test]
