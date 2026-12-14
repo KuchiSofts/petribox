@@ -396,16 +396,18 @@ fn share_job(paths: &DataPaths, name: &str, file: &std::path::Path) -> Outcome {
         paths,
         name,
         file,
+        // The save dialog asked before a file was replaced.
+        true,
         env!("CARGO_PKG_VERSION"),
         &petribox_core::images::utc_timestamp(std::time::SystemTime::now()),
         &|from, to| petribox_engine_qemu::share::flatten_disk(&engine.install, from, to),
     );
     match packed {
-        Ok(header) => {
+        Ok(_) => {
             let file_name = file.file_name().unwrap_or_default().to_string_lossy();
             Outcome::Done(format!(
                 "Saved '{name}' as {file_name}. {}",
-                petribox_core::share::notice(header.os)
+                petribox_core::share::notice()
             ))
         }
         Err(e) => failed(&e),
