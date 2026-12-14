@@ -36,7 +36,7 @@ There is one `custom` image at a time. To replace it, run `petri image remove cu
 
 `--kind windows` is not ready for use yet:
 
-- Each restart during Windows setup starts a new QEMU, and the Petribox window does not reconnect to it yet, so the screen stops at the first restart. The app update that fixes this is being worked on.
+- Each restart during Windows setup starts a new QEMU. The Petribox window reconnects to it since #44, but a whole Windows setup by hand has not been tested through those restarts yet.
 - Windows 11 setup checks for a TPM and Secure Boot, which this virtual machine does not have, and stops with "This PC can't run Windows 11". For Windows 11, use `petri image build windows11` (see [windows11.md](windows11.md)).
 
 ## Use it
