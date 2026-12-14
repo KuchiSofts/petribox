@@ -996,6 +996,18 @@ mod tests {
         }
     }
 
+    /// `New-Item -Force` on a registry key that exists deletes it with all
+    /// its values, so a key with several policies kept only the last one.
+    #[test]
+    fn the_script_never_recreates_a_registry_key() {
+        let keys = FIRST_LOGON
+            .lines()
+            .filter(|l| l.contains("New-Item ") && !l.contains("Directory"));
+        for line in keys {
+            assert!(line.contains("Test-Path"), "unguarded: {line}");
+        }
+    }
+
     #[test]
     fn the_install_shows_how_far_it_is() {
         assert_eq!(install_fraction(0, ""), 0.0);

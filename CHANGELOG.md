@@ -24,6 +24,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The Windows trim lost policies: where it set several on one registry key,
+  such as Edge's or activity history's, only the last one stayed, because
+  `New-Item -Force` deletes a key that exists. Rebuild the image to get
+  them all.
 - The check that the Windows hypervisor works no longer leaves a paused
   QEMU running when Petribox closes during it.
 

@@ -29,7 +29,8 @@ function Say([string]$line) {
 
 function Set-Policy([string]$key, [string]$name, [int]$value) {
     $path = "HKLM:\SOFTWARE\Policies\Microsoft\$key"
-    New-Item -Path $path -Force | Out-Null
+    # Creating a key that exists with -Force deletes its values.
+    if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
     New-ItemProperty -Path $path -Name $name -Value $value -PropertyType DWord -Force | Out-Null
 }
 
@@ -141,7 +142,7 @@ try {
         foreach ($key in "$user\Explorer\VisualEffects", "$user\Themes\Personalize",
             "$user\Explorer\Advanced", "$user\Explorer\Serialize",
             'HKCU:\Control Panel\Desktop\WindowMetrics') {
-            New-Item $key -Force | Out-Null
+            if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }
         }
         Set-ItemProperty "$user\Explorer\VisualEffects" VisualFXSetting 2 -Type DWord
         Set-ItemProperty "$user\Themes\Personalize" EnableTransparency 0 -Type DWord

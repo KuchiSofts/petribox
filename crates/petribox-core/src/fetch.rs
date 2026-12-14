@@ -154,6 +154,18 @@ const RETRY_PAUSE: Duration = Duration::from_secs(3);
 #[cfg(test)]
 const RETRY_PAUSE: Duration = Duration::ZERO;
 
+/// Waits before a retry, and ends it at once when `cancel` is set.
+fn pause(cancel: &AtomicBool) -> Result<()> {
+    let until = std::time::Instant::now() + RETRY_PAUSE;
+    while std::time::Instant::now() < until {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// The first byte a `Content-Range: bytes <first>-<last>/<size>` answer holds.
 fn range_start(response: &ureq::http::Response<ureq::Body>) -> Option<u64> {
     let value = response.headers().get("content-range")?.to_str().ok()?;
@@ -187,9 +199,13 @@ fn download_to(
         }
         let mut response = match request.call() {
             Ok(response) => response,
+            // Nothing is left to send: the file was whole, and the checksum
+            // says whether it is right.
+            Err(ureq::Error::StatusCode(416)) if done > 0 => break,
+            Err(e @ ureq::Error::StatusCode(_)) => return Err(request_error(&context, e)),
             Err(_) if done > 0 && retries < RETRIES => {
                 retries += 1;
-                std::thread::sleep(RETRY_PAUSE);
+                pause(cancel)?;
                 continue;
             }
             Err(e) => return Err(request_error(&context, e)),
@@ -207,6 +223,7 @@ fn download_to(
             total = response.body().content_length();
         }
         let mut reader = response.body_mut().as_reader();
+        let before = done;
         let cut = loop {
             if cancel.load(Ordering::SeqCst) {
                 return Err(Error::Cancelled);
@@ -229,11 +246,15 @@ fn download_to(
                 io::Error::new(io::ErrorKind::UnexpectedEof, reason)
             })
         });
+        // The limit is for drops in a row: one that moved on starts it again.
+        if resumed && done > before {
+            retries = 0;
+        }
         match cut {
             None => break,
             Some(_) if retries < RETRIES => {
                 retries += 1;
-                std::thread::sleep(RETRY_PAUSE);
+                pause(cancel)?;
             }
             Some(e) => return Err(fail(e)),
         }
@@ -432,6 +453,18 @@ mod tests {
     /// Sends half of `BODY` and drops the connection, then answers a range
     /// request with the rest, as large file servers do.
     fn serve_cut_then_rest() -> Server {
+        serve_cut_then(Resume::Rest)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Resume {
+        /// A 206 with the rest.
+        Rest,
+        /// The whole file again, with a 200.
+        Whole,
+    }
+
+    fn serve_cut_then(resume: Resume) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/f", listener.local_addr().unwrap());
         let hits = Arc::new(AtomicUsize::new(0));
@@ -452,7 +485,15 @@ mod tests {
                 let head = String::from_utf8_lossy(&head).to_lowercase();
                 seen.lock().unwrap().push(head.clone());
                 let half = BODY.len() / 2;
-                if head.contains(&format!("range: bytes={half}-")) {
+                let ranged = head.contains(&format!("range: bytes={half}-"));
+                if ranged && matches!(resume, Resume::Whole) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len()
+                    );
+                    let _ = stream.write_all(BODY);
+                } else if ranged {
                     let rest = &BODY[half..];
                     let _ = write!(
                         stream,
@@ -491,6 +532,41 @@ mod tests {
         assert_eq!(server.hits.load(Ordering::SeqCst), 2);
         let requests = server.requests.lock().unwrap();
         assert!(requests[1].contains(&format!("range: bytes={}-", BODY.len() / 2)));
+    }
+
+    /// A server that ignores the range sends the whole file again; it is
+    /// taken from the start, not added to what was there.
+    #[test]
+    fn a_resume_answered_with_the_whole_file_starts_over() {
+        let server = serve_cut_then(Resume::Whole);
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("f");
+        download_verified(&server.url, &good(), &dest, &mut |_, _| {}).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), BODY);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_cancel_during_the_pause_before_a_retry_stops_it() {
+        let server = serve_cut_then(Resume::Rest);
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("f");
+        let cancel = AtomicBool::new(false);
+        // Cancel as soon as the first half has arrived.
+        let result = download_verified_until(
+            &server.url,
+            &good(),
+            &dest,
+            &mut |done, _| {
+                if done > 0 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+            &cancel,
+        );
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
     }
 
     #[test]
