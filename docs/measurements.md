@@ -17,6 +17,19 @@ Numbers from the step 1 acceptance runs. Start time is the `start_ms` that `petr
 
 Without its one slow run, the direct start series lies between 14.8 s and 18.0 s. The slow run took 82.3 s; what it waited for is described under "Slow starts" below.
 
+## Start without a ramdisk
+
+Measured on 2026-12-14 with `cargo xtask bench-start --runs 10` on the same PC, one image before and one after the change.
+
+| Image | Median | Minimum | Maximum |
+|---|---|---|---|
+| Kernel started with its ramdisk | 12.7 s | 12.4 s | 12.7 s |
+| Kernel started without a ramdisk, root on `/dev/vda1` | 10.2 s | 9.9 s | 10.5 s |
+
+The Ubuntu kernel has the disk, ext4 and virtio drivers built in, so it can mount the root disk on its own. Leaving out the ramdisk saves about 2.5 s. In a guest started this way, no unit failed and `systemd-analyze` reported 1.4 s for the kernel and 3.3 s for user space. Images built before this change name their ramdisk in the manifest and still start with it.
+
+Starting from a saved snapshot was tried as well. QEMU 11.1 under the Windows hypervisor refuses to save one ("State blocked due to missing dirty memory tracking support"), so that path is closed for now.
+
 ## Display device and firmware
 
 Time from QEMU's start to the ready line, without a window, three starts each, measured with a test script that runs QEMU directly. A compile ran on the same PC during some of these starts, so single high values are noise.
