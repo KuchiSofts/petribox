@@ -11,6 +11,7 @@ pub mod locate;
 pub mod qmp;
 pub mod ready;
 pub mod seed;
+pub mod share;
 pub mod vm;
 
 pub use vm::QemuEngine;

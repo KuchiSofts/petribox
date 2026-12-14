@@ -360,7 +360,10 @@ impl App {
                     };
                 }
             }
-            JobKind::RemoveImage(_) | JobKind::ResetSandbox(_) => {
+            JobKind::RemoveImage(_)
+            | JobKind::ResetSandbox(_)
+            | JobKind::ExportSandbox { .. }
+            | JobKind::ImportSandbox(_) => {
                 self.refresh_cards();
                 self.picker.notice = match outcome {
                     Outcome::Done(text) | Outcome::Failed(text) => Some(text),
@@ -518,6 +521,16 @@ impl App {
                     self.picker.notice = session::open_window(&line)
                         .err()
                         .map(|e| format!("The sandbox window could not open: {e}"));
+                }
+            }
+            Action::ShareSandbox(name) => {
+                if let Some(file) = share_dialog(&name) {
+                    self.act(Action::Setup(JobKind::ExportSandbox { name, file }), ctx);
+                }
+            }
+            Action::OpenShared => {
+                if let Some(file) = open_shared_dialog() {
+                    self.act(Action::Setup(JobKind::ImportSandbox(file)), ctx);
                 }
             }
             Action::PickCustomIso => {
@@ -810,6 +823,35 @@ fn copier_for(run_dir: PathBuf) -> crate::copy::Copier {
     std::sync::Arc::new(move |paths, progress| {
         petribox_core::control::copy_in(&run_dir, paths, progress)
     })
+}
+
+/// Where to save a shared sandbox.
+#[cfg(windows)]
+fn share_dialog(name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Share the sandbox")
+        .set_file_name(format!("{name}.{}", petribox_core::share::EXTENSION))
+        .add_filter("Shared sandbox", &[petribox_core::share::EXTENSION])
+        .save_file()
+}
+
+#[cfg(not(windows))]
+fn share_dialog(_name: &str) -> Option<PathBuf> {
+    None
+}
+
+/// A `.petribox` file to open.
+#[cfg(windows)]
+fn open_shared_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Open a shared sandbox")
+        .add_filter("Shared sandbox", &[petribox_core::share::EXTENSION])
+        .pick_file()
+}
+
+#[cfg(not(windows))]
+fn open_shared_dialog() -> Option<PathBuf> {
+    None
 }
 
 /// Where to save a screenshot, asked with Windows' own save dialog.
