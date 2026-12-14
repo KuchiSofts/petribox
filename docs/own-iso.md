@@ -47,7 +47,7 @@ There is one `custom` image at a time. To replace it, run `petri image remove cu
 petri image build custom --iso D:\isos\xp.iso --kind windows-xp
 ```
 
-This is not tested with real XP media yet, and the same restart note as above applies. The hardware starts under WHPX with this QEMU, but whether XP setup finishes on it is still open (#5). Microsoft offers no XP download: you need your own media and key.
+This is not tested with real XP media yet, and the same restart note as above applies. QEMU 11.1 starts this hardware under WHPX with an empty disk and no errors; whether XP setup finishes on it is still open (#5). Microsoft offers no XP download: you need your own media and key.
 
 ## Use it
 

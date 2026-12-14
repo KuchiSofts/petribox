@@ -209,9 +209,13 @@ pub fn build_args(
         } else {
             String::new()
         };
-        // The old PC's first IDE channel holds the disk, its second the CDs.
+        // The old PC has four IDE places and the disk takes the first: CDs
+        // go on the second channel, then beside the disk.
         let bus = if files.old_pc {
-            format!("ide.1,unit={index}")
+            match index {
+                0 | 1 => format!("ide.1,unit={index}"),
+                _ => "ide.0,unit=1".to_string(),
+            }
         } else {
             format!("ide.{index}")
         };
@@ -530,6 +534,33 @@ mod tests {
         // The guest port's socket is still there for the supervisor.
         assert!(
             a.iter().any(|x| x.starts_with("socket,id=agent0,")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn an_old_pc_fits_three_cds_beside_its_disk() {
+        let cds = [
+            Path::new("D/a.iso"),
+            Path::new("D/b.iso"),
+            Path::new("D/c.iso"),
+        ];
+        let f = VmFiles {
+            old_pc: true,
+            cdroms: &cds,
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(
+            has(&a, "-device", "ide-cd,drive=cd0,bus=ide.1,unit=0"),
+            "{a:?}"
+        );
+        assert!(
+            has(&a, "-device", "ide-cd,drive=cd1,bus=ide.1,unit=1"),
+            "{a:?}"
+        );
+        assert!(
+            has(&a, "-device", "ide-cd,drive=cd2,bus=ide.0,unit=1"),
             "{a:?}"
         );
     }

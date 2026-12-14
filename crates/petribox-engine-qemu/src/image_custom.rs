@@ -159,7 +159,19 @@ pub fn install_outcome(powered_off: bool, stopped: bool) -> Result<()> {
     }
 }
 
+/// Windows XP cannot start from UEFI. Checked here for every front end.
+fn check_firmware(build: &CustomBuild) -> Result<()> {
+    if build.kind.old_pc() && build.firmware != "bios" {
+        return Err(Error::config(
+            "firmware",
+            "Windows XP starts only from bios",
+        ));
+    }
+    Ok(())
+}
+
 pub fn prepare(q: &QemuInstall, paths: &DataPaths, build: CustomBuild) -> Result<Prepared> {
+    check_firmware(&build)?;
     check_iso(&build.iso)?;
     let dir = paths.image_dir(OS);
     paths.create_root()?;
@@ -283,6 +295,20 @@ mod tests {
             firmware: "bios".into(),
             disk_size: "64G".into(),
         }
+    }
+
+    #[test]
+    fn windows_xp_is_refused_with_uefi() {
+        let build = |kind, firmware: &str| CustomBuild {
+            iso: "D:/isos/xp.iso".into(),
+            kind,
+            firmware: firmware.into(),
+            disk_size: "64G".into(),
+        };
+        check_firmware(&build(SystemKind::WindowsXp, "bios")).unwrap();
+        check_firmware(&build(SystemKind::Windows, "uefi")).unwrap();
+        let error = check_firmware(&build(SystemKind::WindowsXp, "uefi")).unwrap_err();
+        assert!(error.to_string().contains("bios"), "{error}");
     }
 
     #[test]
