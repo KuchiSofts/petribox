@@ -79,6 +79,8 @@ pub enum Action {
     SaveSettings,
     /// Manually check GitHub for a newer release.
     CheckUpdateNow,
+    /// Install the newer release via `petri update --yes --json`.
+    InstallUpdate,
     /// User confirmed closing Petribox while a hand install is running.
     ConfirmCloseDuringInstall,
 }
@@ -151,6 +153,8 @@ pub struct Picker {
     pub notice: Option<String>,
     /// A newer release than this build.
     pub update: Option<crate::update::Release>,
+    /// True while `petri update --yes --json` is running in the background.
+    pub installing_update: bool,
     /// Redacted data folder path shown in Settings.
     pub data_folder: String,
     /// Whether the Settings modal is open.
@@ -184,6 +188,7 @@ impl Picker {
             busy: false,
             notice: None,
             update: None,
+            installing_update: false,
             data_folder: String::new(),
             show_settings: false,
             build_log: None,
@@ -335,6 +340,7 @@ impl Picker {
             return;
         };
         let mut dismiss = false;
+        let can_install = !self.busy && !self.installing_update;
         egui::Frame::NONE
             .fill(p.accent_bg)
             .stroke(Stroke::new(1.0, p.accent))
@@ -351,8 +357,28 @@ impl Picker {
                         *action = Some(Action::OpenRelease(release.url.clone()));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Dismiss").clicked() {
+                        if ui
+                            .add_enabled(
+                                !self.installing_update,
+                                egui::Button::new("Dismiss").small(),
+                            )
+                            .clicked()
+                        {
                             dismiss = true;
+                        }
+                        let label = if self.installing_update {
+                            "Installing..."
+                        } else {
+                            "Install"
+                        };
+                        if ui
+                            .add_enabled(
+                                can_install,
+                                theme::primary_button(label, egui::vec2(0.0, 24.0), p),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(Action::InstallUpdate);
                         }
                     });
                 });
@@ -457,18 +483,15 @@ impl Picker {
                 }
                 if let Some(notice) = self.notice.clone() {
                     let mut clear = false;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&notice).color(p.text_muted));
-                        if !self.busy {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("Dismiss").clicked() {
-                                        clear = true;
-                                    }
-                                },
-                            );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if !self.busy && ui.small_button("Dismiss").clicked() {
+                            clear = true;
                         }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&notice).color(p.text_muted)).wrap(),
+                            );
+                        });
                     });
                     if clear {
                         self.notice = None;
@@ -2840,5 +2863,37 @@ mod tests {
         h.get_by_label("Close anyway").click();
         h.run();
         assert_eq!(h.state().2, Some(Action::ConfirmCloseDuringInstall));
+    }
+
+    #[test]
+    fn update_banner_has_install_button_and_disables_while_installing() {
+        let mut p = picker(ready_ubuntu());
+        p.update = Some(crate::update::Release {
+            tag: "v0.2.0".into(),
+            url: "https://github.com/KuchiSofts/petribox/releases/tag/v0.2.0".into(),
+        });
+        let mut h = harness(p);
+        h.get_by_label("Petribox v0.2.0 is out.");
+        h.get_by_label("Install").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::InstallUpdate));
+
+        // While installing, the button shows "Installing..." and is disabled,
+        // and Dismiss is also disabled.
+        h.state_mut().0.installing_update = true;
+        h.state_mut().2 = None;
+        h.run();
+        assert!(
+            h.get_by_label("Installing...")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(h.get_by_label("Dismiss").accesskit_node().is_disabled());
+
+        // While another setup job is busy, Install is disabled.
+        h.state_mut().0.installing_update = false;
+        h.state_mut().0.busy = true;
+        h.run();
+        assert!(h.get_by_label("Install").accesskit_node().is_disabled());
     }
 }

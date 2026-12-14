@@ -2,8 +2,12 @@
 //! the settings allow it, the app asks GitHub for the latest release. The
 //! request carries no data about the user or this PC.
 
+use crate::session::petri_near;
 use crate::settings::Settings;
 use eframe::egui;
+use petribox_core::paths::scrub;
+use petribox_core::text::for_terminal;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 
 /// The latest published release. Drafts and pre-releases are never here.
@@ -45,6 +49,136 @@ pub fn parse_latest(json: &str) -> Option<(String, String)> {
 /// The settings allow a check and one is due.
 pub fn should_check(settings: &Settings, now: u64) -> bool {
     settings.check_updates && due(settings.last_update_check, now)
+}
+
+/// Arguments passed to `petri` next to `Petribox.exe` to install an update.
+pub const UPDATE_ARGS: [&str; 3] = ["update", "--yes", "--json"];
+
+/// Result of running `petri update --yes --json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// A newer release was installed; the user must restart Petribox to use it.
+    Updated { latest: String },
+    /// Already on the newest release.
+    UpToDate { current: String },
+    /// The update failed or could not start; the message is ready to show as-is.
+    Failed(String),
+}
+
+/// Parses the JSON output (or fallback stderr/stdout) of `petri update --yes --json`.
+pub fn parse_install_output(stdout: &str, stderr: &str, success: bool) -> InstallOutcome {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        if let Some(msg) = value["error"]["message"].as_str() {
+            let clean = for_terminal(&scrub(msg.trim()));
+            if !clean.is_empty() {
+                return InstallOutcome::Failed(clean);
+            }
+        }
+        if let Some(updated) = value["updated"].as_bool() {
+            if updated && let Some(latest) = value["latest"].as_str() {
+                return InstallOutcome::Updated {
+                    latest: for_terminal(latest.trim()),
+                };
+            }
+            if !updated && let Some(current) = value["current"].as_str() {
+                return InstallOutcome::UpToDate {
+                    current: for_terminal(current.trim()),
+                };
+            }
+        }
+    }
+    let fallback = stdout
+        .lines()
+        .chain(stderr.lines())
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| for_terminal(&scrub(line)))
+        .filter(|line| !line.is_empty());
+    let message = fallback.unwrap_or_else(|| {
+        if success {
+            "The update did not return a readable result.".into()
+        } else {
+            "The update did not finish.".into()
+        }
+    });
+    InstallOutcome::Failed(message)
+}
+
+/// Returns `(clear_update_banner, notice_text)` for an update install outcome.
+pub fn install_notice(outcome: &InstallOutcome) -> (bool, String) {
+    match outcome {
+        InstallOutcome::Updated { latest } => (
+            true,
+            format!(
+                "Updated Petribox to {latest}. Close and reopen the Petribox app to use the new version."
+            ),
+        ),
+        InstallOutcome::UpToDate { current } => {
+            (true, format!("Petribox v{current} is already up to date."))
+        }
+        InstallOutcome::Failed(message) => (false, message.clone()),
+    }
+}
+
+/// Runs `petri update --yes --json` next to `Petribox.exe` on a worker thread.
+pub fn install(ctx: egui::Context) -> Receiver<InstallOutcome> {
+    let (tx, rx) = channel();
+    let spawned = std::thread::Builder::new()
+        .name("petribox-update-install".into())
+        .spawn({
+            let tx = tx.clone();
+            move || {
+                let outcome = run_install();
+                let _ = tx.send(outcome);
+                ctx.request_repaint();
+            }
+        });
+    if let Err(e) = spawned {
+        let _ = tx.send(InstallOutcome::Failed(format!(
+            "Could not start the update: {}",
+            scrub(&e.to_string())
+        )));
+    }
+    rx
+}
+
+fn run_install() -> InstallOutcome {
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(e) => {
+            return InstallOutcome::Failed(format!(
+                "Could not find Petribox.exe: {}",
+                scrub(&e.to_string())
+            ));
+        }
+    };
+    let petri = match petri_near(&exe) {
+        Ok(path) => path,
+        Err(e) => return InstallOutcome::Failed(scrub(&e.to_string())),
+    };
+    let mut cmd = Command::new(&petri);
+    cmd.args(UPDATE_ARGS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            parse_install_output(&stdout, &stderr, out.status.success())
+        }
+        Err(e) => InstallOutcome::Failed(format!(
+            "Could not run petri update: {}",
+            scrub(&e.to_string())
+        )),
+    }
 }
 
 /// Asks GitHub on a worker thread; the answer is a newer release or nothing.
@@ -159,5 +293,53 @@ mod tests {
             ..Settings::default()
         };
         assert!(!should_check(&recent, now));
+    }
+
+    #[test]
+    fn update_command_passes_yes_and_json() {
+        assert_eq!(UPDATE_ARGS, ["update", "--yes", "--json"]);
+    }
+
+    #[test]
+    fn parse_install_output_handles_updated_up_to_date_and_errors() {
+        let updated =
+            r#"{"current":"0.1.0","latest":"v0.2.0","updated":true,"attestation":"verified"}"#;
+        let outcome = parse_install_output(updated, "", true);
+        assert_eq!(
+            outcome,
+            InstallOutcome::Updated {
+                latest: "v0.2.0".into(),
+            }
+        );
+        let (clear, msg) = install_notice(&outcome);
+        assert!(clear);
+        assert!(msg.contains("v0.2.0"), "{msg}");
+        assert!(msg.contains("Close and reopen"), "{msg}");
+
+        let same = r#"{"current":"0.1.0","latest":"v0.1.0","updated":false,"attestation":null}"#;
+        let outcome = parse_install_output(same, "", true);
+        assert_eq!(
+            outcome,
+            InstallOutcome::UpToDate {
+                current: "0.1.0".into(),
+            }
+        );
+        let (clear, msg) = install_notice(&outcome);
+        assert!(clear);
+        assert!(msg.contains("up to date"), "{msg}");
+
+        let no_gh = "the GitHub CLI (gh) is needed to check that Petribox v0.2.0 was built by its release workflow. Install it from https://cli.github.com/ and try again, or add --no-attestation to install with only the checksum check";
+        let err_json = serde_json::json!({
+            "error": { "code": "engine", "message": no_gh }
+        })
+        .to_string();
+        let outcome = parse_install_output(&err_json, "", false);
+        assert_eq!(outcome, InstallOutcome::Failed(no_gh.into()));
+        let (clear, msg) = install_notice(&outcome);
+        assert!(!clear, "keep banner visible when update fails");
+        assert_eq!(msg, no_gh, "missing gh message must be shown as-is");
+
+        let noisy = parse_install_output("", "\x1bnetwork\u{202e} error\n", false);
+        assert_eq!(noisy, InstallOutcome::Failed("network error".into()));
     }
 }

@@ -57,6 +57,7 @@ pub struct App {
     update_asked: bool,
     update_manual: bool,
     update: Option<Receiver<Option<crate::update::Release>>>,
+    update_install: Option<Receiver<crate::update::InstallOutcome>>,
 }
 
 /// A sandbox window and the threads that feed it.
@@ -130,6 +131,7 @@ impl App {
             update_asked: false,
             update_manual: false,
             update: None,
+            update_install: None,
         };
         let ctx = &cc.egui_ctx;
         match (app.mode.clone(), app.paths.clone()) {
@@ -402,6 +404,17 @@ impl App {
     /// Asks GitHub for a newer release once the window is up, at most once a
     /// day, and only when the settings allow it.
     fn check_for_update(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.update_install
+            && let Ok(outcome) = rx.try_recv()
+        {
+            self.update_install = None;
+            self.picker.installing_update = false;
+            let (clear_banner, text) = crate::update::install_notice(&outcome);
+            if clear_banner {
+                self.picker.update = None;
+            }
+            self.picker.notice = Some(text);
+        }
         if self.update_asked {
             if let Some(rx) = &self.update
                 && let Ok(found) = rx.try_recv()
@@ -526,10 +539,21 @@ impl App {
             }
             Action::SaveSettings => self.save_settings(),
             Action::CheckUpdateNow => {
+                if self.update_install.is_some() {
+                    return;
+                }
                 self.settings.last_update_check = Some(unix_now());
                 self.save_settings();
                 self.update_manual = true;
                 self.update = Some(crate::update::start(ctx.clone()));
+            }
+            Action::InstallUpdate => {
+                if self.update_install.is_some() || self.job.is_some() {
+                    return;
+                }
+                self.picker.installing_update = true;
+                self.picker.notice = None;
+                self.update_install = Some(crate::update::install(ctx.clone()));
             }
             Action::ConfirmCloseDuringInstall => {
                 if let Some(job) = &self.job {
