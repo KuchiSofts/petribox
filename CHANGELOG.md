@@ -6,6 +6,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-14
+
 ### Added
 
 - The install stage of a Windows build shows how far it is, in the app's
@@ -102,5 +104,6 @@ The first version: Ubuntu, Windows 11 and your own systems in throwaway sandboxe
 - The data folder and each sandbox's run folder are created with access
   for the current user only.
 
-[Unreleased]: https://github.com/KuchiSofts/petribox/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/KuchiSofts/petribox/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/KuchiSofts/petribox/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/KuchiSofts/petribox/releases/tag/v0.1.0
