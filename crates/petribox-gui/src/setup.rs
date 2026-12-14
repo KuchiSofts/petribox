@@ -13,7 +13,7 @@ use petribox_core::supervisor::{Supervise, supervise};
 use petribox_engine_qemu::host_check;
 use petribox_engine_qemu::image_custom::{self, CustomBuild};
 use petribox_engine_qemu::image_ubuntu::{BuildStage, build_ubuntu};
-use petribox_engine_qemu::image_windows::build_windows11;
+use petribox_engine_qemu::image_windows::{Answer, OwnWindows, build_own_windows, build_windows11};
 use petribox_engine_qemu::locate;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ pub struct CustomInstallOptions {
     /// Virtual disk size such as `64G`.
     pub disk_size: String,
     pub network: NetworkMode,
+    /// Install Windows 10 or 11 with no clicks and trim it.
+    pub trim: Option<Answer>,
 }
 
 /// At most this many progress messages a second reach the window.
@@ -380,6 +382,9 @@ fn install_custom_job(
         Ok(engine) => engine,
         Err(e) => return failed(&e),
     };
+    if let Some(answer) = &opts.trim {
+        return trimmed_windows_job(&engine, opts, answer, paths, report, cancel);
+    }
     report.report("Checking the ISO", "", None);
     let build = CustomBuild {
         iso: opts.iso.clone(),
@@ -517,6 +522,38 @@ fn build_image_job(
     }
 }
 
+/// Installs the user's own Windows with no clicks and trims it.
+fn trimmed_windows_job(
+    engine: &petribox_engine_qemu::vm::QemuEngine,
+    opts: &CustomInstallOptions,
+    answer: &Answer,
+    paths: &DataPaths,
+    report: &mut Reporter,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let own = OwnWindows {
+        iso: opts.iso.clone(),
+        answer: answer.clone(),
+        disk_size: opts.disk_size.clone(),
+    };
+    let mut progress = |stage: BuildStage| {
+        let (name, detail, fraction) = describe_for(GuestOs::Custom, &stage);
+        report.report_with(name, &detail, fraction, None);
+    };
+    match build_own_windows(
+        &engine.install,
+        &engine.tuning,
+        paths,
+        &own,
+        &mut progress,
+        cancel,
+    ) {
+        Ok(_) => Outcome::Done("Your Windows is ready.".into()),
+        Err(Error::Cancelled) => Outcome::Cancelled,
+        Err(e) => failed(&e),
+    }
+}
+
 /// A build stage for Ubuntu as the card shows it.
 #[cfg(test)]
 pub fn describe(stage: &BuildStage) -> (&'static str, String, Option<f32>) {
@@ -534,6 +571,7 @@ pub fn describe_for(os: GuestOs, stage: &BuildStage) -> (&'static str, String, O
             };
             let title = match os {
                 GuestOs::Windows11 => "Downloading Windows 11 and its drivers",
+                GuestOs::Custom => "Downloading the Windows drivers",
                 _ => "Downloading Ubuntu",
             };
             (title, detail, fraction)

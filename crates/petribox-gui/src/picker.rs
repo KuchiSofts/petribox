@@ -14,7 +14,7 @@ use petribox_core::paths::scrub;
 use petribox_core::spec::{GuestOs, NetworkMode, SystemKind};
 use petribox_engine_qemu::host_check::QEMU_DOWNLOAD_MB;
 use petribox_engine_qemu::image_custom::check_iso;
-use petribox_engine_qemu::image_windows::LICENSE_NOTICE;
+use petribox_engine_qemu::image_windows::{Answer, Edition, LICENSE_NOTICE, Trim};
 use std::path::PathBuf;
 
 const CARD_WIDTH: f32 = 216.0;
@@ -115,6 +115,20 @@ const ONE_WINDOWS11_HINT: &str =
 
 const CUSTOM_DISK_OPTIONS: [&str; 4] = ["32G", "64G", "100G", "200G"];
 
+/// Text that is never printed, such as a product key.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct HiddenText(String);
+
+impl std::fmt::Debug for HiddenText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() {
+            "(empty)"
+        } else {
+            "(hidden)"
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CustomInstallDialog {
     iso: Option<PathBuf>,
@@ -122,7 +136,28 @@ struct CustomInstallDialog {
     firmware: String,
     disk_size: String,
     network: NetworkMode,
+    /// For Windows 8 or later: `None` installs by hand, as for any system.
+    trim: Option<Trim>,
+    edition: Edition,
+    key: HiddenText,
+    language: String,
     error: Option<String>,
+}
+
+impl CustomInstallDialog {
+    /// A trimmed Windows install: Windows 8 or later with a trim level.
+    fn trimmed(&self) -> Option<Trim> {
+        self.trim.filter(|_| self.kind == SystemKind::Windows)
+    }
+
+    /// What goes into the answer file, checked.
+    fn answer(&self) -> petribox_core::Result<Option<Answer>> {
+        let Some(trim) = self.trimmed() else {
+            return Ok(None);
+        };
+        let key = Some(self.key.0.trim().to_string()).filter(|k| !k.is_empty());
+        Answer::new(self.edition, key, self.language.trim(), trim).map(Some)
+    }
 }
 
 impl Default for CustomInstallDialog {
@@ -133,6 +168,10 @@ impl Default for CustomInstallDialog {
             firmware: "uefi".into(),
             disk_size: "64G".into(),
             network: NetworkMode::Internet,
+            trim: Some(Trim::Super),
+            edition: Edition::Pro,
+            key: HiddenText::default(),
+            language: "en-US".into(),
             error: None,
         }
     }
@@ -1702,16 +1741,83 @@ impl Picker {
                                 if kind.old_pc() {
                                     dialog.firmware = "bios".into();
                                 }
+                                if dialog.trimmed().is_some() {
+                                    dialog.firmware = "uefi".into();
+                                }
                             }
                         }
                     });
                     ui.end_row();
 
+                    if dialog.kind == SystemKind::Windows {
+                        ui.label(RichText::new("Trim").color(p.text_muted));
+                        ui.horizontal_wrapped(|ui| {
+                            for (trim, label) in [
+                                (Some(Trim::Super), "Super"),
+                                (Some(Trim::Standard), "Standard"),
+                                (None, "Off"),
+                            ] {
+                                if ui.selectable_label(dialog.trim == trim, label).clicked() {
+                                    dialog.trim = trim;
+                                    if trim.is_some() {
+                                        dialog.firmware = "uefi".into();
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if dialog.trimmed().is_some() {
+                        let key_label = ui.label(RichText::new("Product key").color(p.text_muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.key.0)
+                                .password(true)
+                                .hint_text("Optional: your own key")
+                                .desired_width(260.0)
+                                .char_limit(29),
+                        )
+                        .labelled_by(key_label.id);
+                        ui.end_row();
+
+                        if dialog.key.0.trim().is_empty() {
+                            ui.label(RichText::new("Edition").color(p.text_muted));
+                            ui.horizontal_wrapped(|ui| {
+                                for (edition, label) in [
+                                    (Edition::Pro, "Pro"),
+                                    (Edition::Education, "Education"),
+                                    (Edition::Enterprise, "Enterprise"),
+                                    (Edition::First, "First on the ISO"),
+                                ] {
+                                    if ui
+                                        .selectable_label(dialog.edition == edition, label)
+                                        .clicked()
+                                    {
+                                        dialog.edition = edition;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        }
+
+                        let language_label =
+                            ui.label(RichText::new("Language").color(p.text_muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.language)
+                                .hint_text("en-US")
+                                .desired_width(90.0)
+                                .char_limit(12),
+                        )
+                        .labelled_by(language_label.id);
+                        ui.end_row();
+                    }
+
                     ui.label(RichText::new("Firmware").color(p.text_muted));
                     ui.horizontal(|ui| {
                         for (fw, label) in [("uefi", "UEFI"), ("bios", "BIOS")] {
-                            // Windows 7 and XP start only from BIOS.
-                            let allowed = !(dialog.kind.old_pc() && fw == "uefi");
+                            // Windows 7 and XP start only from BIOS, a
+                            // trimmed Windows only from UEFI.
+                            let allowed = !(dialog.kind.old_pc() && fw == "uefi")
+                                && !(dialog.trimmed().is_some() && fw == "bios");
                             if ui
                                 .add_enabled(
                                     allowed,
@@ -1745,8 +1851,12 @@ impl Picker {
                             (NetworkMode::None, "No network"),
                             (NetworkMode::Host, "Host & LAN"),
                         ] {
+                            // A trimmed Windows installs with no network.
                             if ui
-                                .selectable_label(dialog.network == mode, label)
+                                .add_enabled(
+                                    dialog.trimmed().is_none(),
+                                    egui::Button::selectable(dialog.network == mode, label),
+                                )
                                 .clicked()
                             {
                                 dialog.network = mode;
@@ -1755,6 +1865,17 @@ impl Picker {
                     });
                     ui.end_row();
                 });
+
+            if dialog.trimmed().is_some() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Windows 10 or 11 installs by itself, with no network, and is trimmed. It takes about an hour. Without your key it stays unactivated: activate it with your own license. Defender stays on.",
+                    )
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+            }
 
             if let Some(err) = &dialog.error {
                 ui.add_space(8.0);
@@ -1772,17 +1893,24 @@ impl Picker {
                     .clicked()
                     && let Some(iso) = dialog.iso.clone()
                 {
-                    self.last_custom_install = Some(dialog.clone());
-                    *action = Some(Action::Setup(JobKind::InstallCustom(
-                        CustomInstallOptions {
-                            iso,
-                            kind: dialog.kind,
-                            firmware: dialog.firmware.clone(),
-                            disk_size: dialog.disk_size.clone(),
-                            network: dialog.network,
-                        },
-                    )));
-                    close = true;
+                    match dialog.answer() {
+                        Ok(trim) => {
+                            dialog.error = None;
+                            self.last_custom_install = Some(dialog.clone());
+                            *action = Some(Action::Setup(JobKind::InstallCustom(
+                                CustomInstallOptions {
+                                    iso,
+                                    kind: dialog.kind,
+                                    firmware: dialog.firmware.clone(),
+                                    disk_size: dialog.disk_size.clone(),
+                                    network: dialog.network,
+                                    trim,
+                                },
+                            )));
+                            close = true;
+                        }
+                        Err(e) => dialog.error = Some(scrub(&e.to_string())),
+                    }
                 }
                 if ui.button("Cancel").clicked() {
                     close = true;
@@ -2723,6 +2851,68 @@ mod tests {
         );
     }
 
+    fn trimmed_dialog() -> Harness<'static, TestState> {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("win11.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let mut h = harness(picker(catalog(&[])));
+        h.get_by_label("Install from ISO...").click();
+        h.run();
+        h.state_mut().0.set_custom_iso(iso);
+        // The file only has to exist while it is checked.
+        std::mem::forget(dir);
+        h.run();
+        h.get_by_label("Windows 8 or later").click();
+        h.run();
+        h
+    }
+
+    fn started_trim(h: &Harness<'static, TestState>) -> Option<Option<Answer>> {
+        match &h.state().2 {
+            Some(Action::Setup(JobKind::InstallCustom(o))) => Some(o.trim.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn your_windows_is_trimmed_super_by_default() {
+        let mut h = trimmed_dialog();
+        assert!(
+            h.get_by_label("BIOS").accesskit_node().is_disabled(),
+            "a trimmed Windows starts from UEFI"
+        );
+        h.get_by_label("Start install").click();
+        h.run();
+        let expected = Answer::new(Edition::Pro, None, "en-US", Trim::Super).unwrap();
+        assert_eq!(started_trim(&h), Some(Some(expected)));
+    }
+
+    #[test]
+    fn off_installs_by_hand_as_before() {
+        let mut h = trimmed_dialog();
+        h.get_by_label("Off").click();
+        h.run();
+        h.get_by_label("Start install").click();
+        h.run();
+        assert_eq!(started_trim(&h), Some(None));
+    }
+
+    #[test]
+    fn a_bad_product_key_is_shown_and_nothing_starts() {
+        let mut h = trimmed_dialog();
+        h.state_mut().0.custom_install.as_mut().unwrap().key = HiddenText("not a key".into());
+        h.run();
+        h.get_by_label("Start install").click();
+        h.run();
+        assert_eq!(started_trim(&h), None);
+        h.get_by_label_contains("product key");
+        let dialog = h.state().0.custom_install.as_ref().unwrap();
+        assert!(
+            !format!("{dialog:?}").contains("not a key"),
+            "the key is never printed"
+        );
+    }
+
     #[test]
     fn windows_7_installs_from_bios() {
         let dir = tempfile::tempdir().unwrap();
@@ -2774,6 +2964,7 @@ mod tests {
                     firmware: "bios".into(),
                     disk_size: "64G".into(),
                     network: NetworkMode::Internet,
+                    trim: None,
                 }
             )))
         );
@@ -2816,6 +3007,9 @@ mod tests {
         h.run();
         h.get_by_label("Windows 8 or later").click();
         h.run();
+        // Installed by hand, as for any system.
+        h.get_by_label("Off").click();
+        h.run();
         h.get_by_label("BIOS").click();
         h.run();
         h.get_by_label("100G").click();
@@ -2833,6 +3027,7 @@ mod tests {
                     firmware: "bios".into(),
                     disk_size: "100G".into(),
                     network: NetworkMode::None,
+                    trim: None,
                 }
             )))
         );
