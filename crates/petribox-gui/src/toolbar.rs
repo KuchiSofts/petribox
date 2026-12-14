@@ -25,16 +25,26 @@ fn tool_text(compact: bool, icon: char, name: &str) -> String {
     }
 }
 
-/// Gives a tool shown as an icon alone its name, for screen readers, and
-/// puts the name in its tip.
-fn named(response: egui::Response, compact: bool, name: &str, tip: &str) -> egui::Response {
-    if !compact {
-        return response.on_hover_text(tip);
+/// Gives a tool its plain name for screen readers (never the icon glyph),
+/// and whether it is on when it turns on and off. Shown as an icon alone,
+/// the tool also gets its name at the top of its tip.
+fn named(
+    response: egui::Response,
+    compact: bool,
+    name: &str,
+    tip: &str,
+    on: Option<bool>,
+) -> egui::Response {
+    let enabled = response.enabled();
+    response.widget_info(|| match on {
+        Some(on) => egui::WidgetInfo::selected(egui::Role::Button, enabled, on, name),
+        None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, name),
+    });
+    if compact {
+        response.on_hover_text(format!("{name}\n{tip}"))
+    } else {
+        response.on_hover_text(tip)
     }
-    let (enabled, selected) = (response.enabled(), response.highlighted());
-    response
-        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, name));
-    response.on_hover_text(format!("{name}\n{tip}"))
 }
 
 const PRINT_SCREEN: GuestKey = GuestKey {
@@ -123,6 +133,7 @@ impl Bar<'_> {
                         compact,
                         "Copy in",
                         "Or drag files and folders onto the screen.",
+                        None,
                     );
                 });
                 let button = ui.add_enabled(
@@ -134,6 +145,7 @@ impl Bar<'_> {
                     compact,
                     "Copy out",
                     "Safely copy a file or folder out of the sandbox into a new folder",
+                    None,
                 )
                 .clicked()
                 {
@@ -151,6 +163,7 @@ impl Bar<'_> {
                     compact,
                     "Tools",
                     "Run guest commands, monitor CPU/RAM sparklines, or copy files out",
+                    Some(self.tools_open),
                 )
                 .clicked()
                 {
@@ -166,6 +179,7 @@ impl Bar<'_> {
                 compact,
                 "Screenshot",
                 "Save a PNG picture of the guest screen",
+                None,
             )
             .clicked()
             {
@@ -190,6 +204,7 @@ impl Bar<'_> {
                     compact,
                     "Keys",
                     "Send system key combinations to the guest",
+                    None,
                 );
             });
             ui.separator();
@@ -203,14 +218,23 @@ impl Bar<'_> {
                 self.actual_size,
                 tool_text(compact, icon::ACTUAL_SIZE, "Actual size"),
             );
-            named(toggle, compact, "Actual size", &actual_tip);
+            let on = Some(*self.actual_size);
+            named(toggle, compact, "Actual size", &actual_tip, on);
             let (fs_icon, fs_name) = if self.fullscreen {
                 (icon::BACK_TO_WINDOW, "Exit fullscreen")
             } else {
                 (icon::FULLSCREEN, "Fullscreen")
             };
             let button = ui.selectable_label(self.fullscreen, tool_text(compact, fs_icon, fs_name));
-            if named(button, compact, fs_name, "Toggle fullscreen window").clicked() {
+            if named(
+                button,
+                compact,
+                fs_name,
+                "Toggle fullscreen window",
+                Some(self.fullscreen),
+            )
+            .clicked()
+            {
                 tool = Some(Tool::ToggleFullscreen);
             }
             match self.copy {
@@ -383,12 +407,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn each_tool_shows_an_icon_before_its_name() {
+    fn bar_at(width: f32, tools_open: bool) -> Harness<'static> {
         let mut h = Harness::builder()
-            .with_size([1280.0, 48.0])
+            .with_size([width, 48.0])
             .with_context_setup(crate::theme::install_fonts)
-            .build_ui(|ui| {
+            .build_ui(move |ui| {
                 let mut actual = false;
                 let _ = Bar {
                     usage: None,
@@ -396,7 +419,7 @@ mod tests {
                     actual_size: &mut actual,
                     fullscreen: false,
                     has_agent: true,
-                    tools_open: false,
+                    tools_open,
                     can_tools: true,
                     screen: true,
                     resolution: None,
@@ -407,25 +430,39 @@ mod tests {
                 .ui(ui);
             });
         h.run();
-        for name in [
-            "Copy in",
-            "Copy out",
-            "Tools",
-            "Screenshot",
-            "Keys",
-            "Actual size",
-            "Fullscreen",
-        ] {
-            let label = h
-                .get_by_label_contains(name)
-                .accesskit_node()
-                .label()
-                .unwrap_or_default();
-            let icon = label.chars().next().unwrap();
-            assert!(
-                ('\u{E000}'..='\u{F8FF}').contains(&icon),
-                "{name}: {label:?} has no icon"
-            );
+        h
+    }
+
+    /// A screen reader hears each tool's plain name, never its icon glyph.
+    #[test]
+    fn each_tool_is_named_without_its_icon() {
+        for width in [1280.0, 900.0] {
+            let h = bar_at(width, false);
+            for name in [
+                "Copy in",
+                "Copy out",
+                "Tools",
+                "Screenshot",
+                "Keys",
+                "Actual size",
+                "Fullscreen",
+            ] {
+                h.get_by_label(name);
+            }
+        }
+    }
+
+    /// Only the tools that turn on and off say whether they are on.
+    #[test]
+    fn only_switches_say_whether_they_are_on() {
+        use egui::accesskit::Toggled;
+        for width in [1280.0, 900.0] {
+            let h = bar_at(width, true);
+            let toggled = |name: &str| h.get_by_label(name).accesskit_node().toggled();
+            assert_eq!(toggled("Tools"), Some(Toggled::True), "{width}");
+            assert_eq!(toggled("Fullscreen"), Some(Toggled::False), "{width}");
+            assert_eq!(toggled("Screenshot"), None, "{width}");
+            assert_eq!(toggled("Copy out"), None, "{width}");
         }
     }
 }
