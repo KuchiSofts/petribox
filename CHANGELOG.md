@@ -25,6 +25,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The sandbox window's toolbar has Windows' own icons in front of each
+  tool and one quiet button style, and its network badge uses the
+  picker's names ("Internet only", "No network", "Host & LAN"). In a
+  narrow window the tools show their icons alone, so a copy's progress
+  no longer runs under the status badges.
 - A cleaner system picker: each system has a round badge in its own color,
   the selected card is tinted, the card menu is quieter, and systems that
   are not there yet are one line of links under the cards instead of a row
