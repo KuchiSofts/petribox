@@ -143,12 +143,22 @@ pub fn pill(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                if let Some(color) = dot {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 3.0, color);
+                let add_dot = |ui: &mut egui::Ui| {
+                    if let Some(color) = dot {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 3.0, color);
+                    }
+                };
+                let label = egui::RichText::new(text).size(11.5).color(fg).strong();
+                // The dot always reads first, also in a row laid out from the right.
+                if ui.layout().prefer_right_to_left() {
+                    ui.label(label);
+                    add_dot(ui);
+                } else {
+                    add_dot(ui);
+                    ui.label(label);
                 }
-                ui.label(egui::RichText::new(text).size(11.5).color(fg).strong());
             });
         })
         .response
@@ -186,7 +196,34 @@ pub fn danger_button(label: impl Into<String>, p: Palette) -> egui::Button<'stat
 
 /// Fonts are read from Windows and never shipped with Petribox. The first
 /// one found in each list is used first; the others fill in missing letters.
-const TEXT_FONTS: [&str; 4] = ["SegUIVar.ttf", "segoeui.ttf", "seguisym.ttf", "arial.ttf"];
+/// Last come Windows' icon fonts (Windows 11's, then Windows 10's), for the
+/// `icon` glyphs.
+const TEXT_FONTS: [&str; 6] = [
+    "SegUIVar.ttf",
+    "segoeui.ttf",
+    "seguisym.ttf",
+    "arial.ttf",
+    "SegoeIcons.ttf",
+    "segmdl2.ttf",
+];
+
+/// Glyphs of Windows' icon fonts (Segoe Fluent Icons and Segoe MDL2 Assets
+/// share these code points).
+pub mod icon {
+    pub const COPY_IN: char = '\u{E8B5}';
+    pub const COPY_OUT: char = '\u{EDE1}';
+    pub const TOOLS: char = '\u{EC7A}';
+    pub const CAMERA: char = '\u{E722}';
+    pub const KEYBOARD: char = '\u{E765}';
+    pub const ACTUAL_SIZE: char = '\u{E799}';
+    pub const FULLSCREEN: char = '\u{E740}';
+    pub const BACK_TO_WINDOW: char = '\u{E73F}';
+}
+
+/// A label with an icon in front.
+pub fn with_icon(icon: char, label: &str) -> String {
+    format!("{icon}  {label}")
+}
 const CODE_FONTS: [&str; 3] = ["consola.ttf", "cour.ttf", "seguisym.ttf"];
 
 /// The fonts in `dir` (Windows' font folder) for text and for code.

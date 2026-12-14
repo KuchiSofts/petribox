@@ -3,13 +3,39 @@
 use crate::copy::CopyState;
 use crate::sandbox::Usage;
 use crate::screen::{ALT, CTRL, DELETE, GuestKey, SUPER, TAB};
-use crate::theme::{self, Palette};
+use crate::theme::{self, Palette, icon, with_icon};
 use eframe::egui::{self, Color32, RichText};
 use petribox_core::spec::NetworkMode;
 
 /// The warning colour for a sandbox that can reach this PC.
 pub const AMBER: Color32 = theme::AMBER;
 pub const HOST_WARNING: &str = "This sandbox can reach this PC and your local network";
+
+/// Below this width the tools show their icons alone, their names in tips.
+const FULL_LABELS_WIDTH: f32 = 1100.0;
+/// The room a copy's progress takes, beside the tools.
+const COPY_PROGRESS_WIDTH: f32 = 280.0;
+
+/// A tool's text: its icon, and its name when there is room.
+fn tool_text(compact: bool, icon: char, name: &str) -> String {
+    if compact {
+        icon.to_string()
+    } else {
+        with_icon(icon, name)
+    }
+}
+
+/// Gives a tool shown as an icon alone its name, for screen readers, and
+/// puts the name in its tip.
+fn named(response: egui::Response, compact: bool, name: &str, tip: &str) -> egui::Response {
+    if !compact {
+        return response.on_hover_text(tip);
+    }
+    let (enabled, selected) = (response.enabled(), response.highlighted());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, name));
+    response.on_hover_text(format!("{name}\n{tip}"))
+}
 
 const PRINT_SCREEN: GuestKey = GuestKey {
     keysym: 0xff61,
@@ -63,10 +89,20 @@ impl Bar<'_> {
         let mut tool = None;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            // One look for every tool: no fill or border until hovered or
+            // turned on, with the usual padding.
+            let quiet = &mut ui.visuals_mut().widgets.inactive;
+            quiet.weak_bg_fill = Color32::TRANSPARENT;
+            quiet.bg_stroke = egui::Stroke::NONE;
             let copying = matches!(self.copy, Some(CopyState::Copying { .. }));
+            let copy_shown = self
+                .copy
+                .is_some_and(|c| !matches!(c, CopyState::Failed(_)));
+            let room = FULL_LABELS_WIDTH + if copy_shown { COPY_PROGRESS_WIDTH } else { 0.0 };
+            let compact = ui.available_width() < room;
             if self.has_agent {
                 ui.add_enabled_ui(self.screen && self.can_copy && !copying, |ui| {
-                    ui.menu_button("Copy in", |ui| {
+                    let menu = ui.menu_button(tool_text(compact, icon::COPY_IN, "Copy in"), |ui| {
                         if ui.button("Files").clicked() {
                             tool = Some(Tool::CopyIn { folder: false });
                             ui.close();
@@ -81,41 +117,62 @@ impl Bar<'_> {
                                 .size(11.0)
                                 .color(p.text_muted),
                         );
-                    })
-                    .response
-                    .on_hover_text("Or drag files and folders onto the screen.");
+                    });
+                    named(
+                        menu.response,
+                        compact,
+                        "Copy in",
+                        "Or drag files and folders onto the screen.",
+                    );
                 });
-                if ui
-                    .add_enabled(self.can_tools, egui::Button::new("Copy out"))
-                    .on_hover_text(
-                        "Safely copy a file or folder out of the sandbox into a new folder",
-                    )
-                    .clicked()
+                let button = ui.add_enabled(
+                    self.can_tools,
+                    egui::Button::new(tool_text(compact, icon::COPY_OUT, "Copy out")),
+                );
+                if named(
+                    button,
+                    compact,
+                    "Copy out",
+                    "Safely copy a file or folder out of the sandbox into a new folder",
+                )
+                .clicked()
                 {
                     tool = Some(Tool::OpenCopyOut);
                 }
-                if ui
-                    .add_enabled(
-                        self.can_tools,
-                        egui::Button::selectable(self.tools_open, "Tools"),
-                    )
-                    .on_hover_text(
-                        "Run guest commands, monitor CPU/RAM sparklines, or copy files out",
-                    )
-                    .clicked()
+                let button = ui.add_enabled(
+                    self.can_tools,
+                    egui::Button::selectable(
+                        self.tools_open,
+                        tool_text(compact, icon::TOOLS, "Tools"),
+                    ),
+                );
+                if named(
+                    button,
+                    compact,
+                    "Tools",
+                    "Run guest commands, monitor CPU/RAM sparklines, or copy files out",
+                )
+                .clicked()
                 {
                     tool = Some(Tool::ToggleTools);
                 }
             }
-            if ui
-                .add_enabled(self.screen, egui::Button::new("Screenshot"))
-                .on_hover_text("Save a PNG picture of the guest screen")
-                .clicked()
+            let button = ui.add_enabled(
+                self.screen,
+                egui::Button::new(tool_text(compact, icon::CAMERA, "Screenshot")),
+            );
+            if named(
+                button,
+                compact,
+                "Screenshot",
+                "Save a PNG picture of the guest screen",
+            )
+            .clicked()
             {
                 tool = Some(Tool::Screenshot);
             }
             ui.add_enabled_ui(self.screen, |ui| {
-                ui.menu_button("Keys", |ui| {
+                let menu = ui.menu_button(tool_text(compact, icon::KEYBOARD, "Keys"), |ui| {
                     for (label, keys) in [
                         ("Ctrl+Alt+Del", vec![CTRL, ALT, DELETE]),
                         ("Windows key", vec![SUPER]),
@@ -127,9 +184,13 @@ impl Bar<'_> {
                             ui.close();
                         }
                     }
-                })
-                .response
-                .on_hover_text("Send system key combinations to the guest");
+                });
+                named(
+                    menu.response,
+                    compact,
+                    "Keys",
+                    "Send system key combinations to the guest",
+                );
             });
             ui.separator();
             let actual_tip = match self.resolution {
@@ -138,18 +199,18 @@ impl Bar<'_> {
                 }
                 None => "Show 1:1 guest pixels instead of scaling to fit".to_string(),
             };
-            ui.toggle_value(self.actual_size, "Actual size")
-                .on_hover_text(actual_tip);
-            let fs_label = if self.fullscreen {
-                "Exit fullscreen"
+            let toggle = ui.toggle_value(
+                self.actual_size,
+                tool_text(compact, icon::ACTUAL_SIZE, "Actual size"),
+            );
+            named(toggle, compact, "Actual size", &actual_tip);
+            let (fs_icon, fs_name) = if self.fullscreen {
+                (icon::BACK_TO_WINDOW, "Exit fullscreen")
             } else {
-                "Fullscreen"
+                (icon::FULLSCREEN, "Fullscreen")
             };
-            if ui
-                .selectable_label(self.fullscreen, fs_label)
-                .on_hover_text("Toggle fullscreen window")
-                .clicked()
-            {
+            let button = ui.selectable_label(self.fullscreen, tool_text(compact, fs_icon, fs_name));
+            if named(button, compact, fs_name, "Toggle fullscreen window").clicked() {
                 tool = Some(Tool::ToggleFullscreen);
             }
             match self.copy {
@@ -181,20 +242,25 @@ impl Bar<'_> {
                 Some(CopyState::Failed(_)) | None => {}
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let network = format!("Network: {}", self.network.as_str());
+                // The names the picker gives the same choices.
+                let network = match self.network {
+                    NetworkMode::Internet => "Internet only",
+                    NetworkMode::None => "No network",
+                    NetworkMode::Host => "Host & LAN",
+                };
                 match self.network {
                     NetworkMode::Host => {
-                        theme::pill(ui, &network, AMBER, p.amber_bg, Some(AMBER))
+                        theme::pill(ui, network, AMBER, p.amber_bg, Some(AMBER))
                             .on_hover_text(HOST_WARNING);
                     }
                     NetworkMode::Internet => {
-                        theme::pill(ui, &network, p.accent, p.accent_bg, Some(p.accent))
+                        theme::pill(ui, network, p.accent, p.accent_bg, Some(p.accent))
                             .on_hover_text(
                                 "Public internet only; blocks this PC and local network",
                             );
                     }
                     NetworkMode::None => {
-                        theme::pill(ui, &network, p.text_muted, p.pill_bg, None)
+                        theme::pill(ui, network, p.text_muted, p.pill_bg, None)
                             .on_hover_text("No network card in the guest");
                     }
                 }
@@ -246,5 +312,120 @@ impl Bar<'_> {
             });
         });
         tool
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    fn bar_harness(clicked: &'static str) -> Option<Tool> {
+        bar_harness_at(1280.0, clicked)
+    }
+
+    fn bar_harness_at(width: f32, clicked: &'static str) -> Option<Tool> {
+        let out;
+        {
+            let mut h = Harness::builder()
+                .with_size([width, 48.0])
+                .with_context_setup(crate::theme::install_fonts)
+                .build_ui_state(
+                    |ui, out: &mut Option<Tool>| {
+                        let mut actual = false;
+                        let got = Bar {
+                            usage: None,
+                            network: NetworkMode::Internet,
+                            actual_size: &mut actual,
+                            fullscreen: false,
+                            has_agent: true,
+                            tools_open: false,
+                            can_tools: true,
+                            screen: true,
+                            resolution: None,
+                            saved_name: None,
+                            can_copy: true,
+                            copy: None,
+                        }
+                        .ui(ui);
+                        if got.is_some() {
+                            *out = got;
+                        }
+                    },
+                    None,
+                );
+            h.run();
+            h.get_by_label_contains(clicked).click();
+            h.run();
+            out = h.state().clone();
+        }
+        out
+    }
+
+    #[test]
+    fn each_tool_answers_its_button() {
+        assert_eq!(bar_harness("Screenshot"), Some(Tool::Screenshot));
+        assert_eq!(bar_harness("Copy out"), Some(Tool::OpenCopyOut));
+        assert_eq!(bar_harness("Tools"), Some(Tool::ToggleTools));
+        assert_eq!(bar_harness("Fullscreen"), Some(Tool::ToggleFullscreen));
+    }
+
+    /// A narrow window shows the tools as icons alone; each keeps its name.
+    #[test]
+    fn a_narrow_toolbar_keeps_every_tool_by_name() {
+        assert_eq!(bar_harness_at(900.0, "Screenshot"), Some(Tool::Screenshot));
+        assert_eq!(bar_harness_at(900.0, "Copy out"), Some(Tool::OpenCopyOut));
+        assert_eq!(bar_harness_at(900.0, "Tools"), Some(Tool::ToggleTools));
+        assert_eq!(
+            bar_harness_at(900.0, "Fullscreen"),
+            Some(Tool::ToggleFullscreen)
+        );
+    }
+
+    #[test]
+    fn each_tool_shows_an_icon_before_its_name() {
+        let mut h = Harness::builder()
+            .with_size([1280.0, 48.0])
+            .with_context_setup(crate::theme::install_fonts)
+            .build_ui(|ui| {
+                let mut actual = false;
+                let _ = Bar {
+                    usage: None,
+                    network: NetworkMode::Internet,
+                    actual_size: &mut actual,
+                    fullscreen: false,
+                    has_agent: true,
+                    tools_open: false,
+                    can_tools: true,
+                    screen: true,
+                    resolution: None,
+                    saved_name: None,
+                    can_copy: true,
+                    copy: None,
+                }
+                .ui(ui);
+            });
+        h.run();
+        for name in [
+            "Copy in",
+            "Copy out",
+            "Tools",
+            "Screenshot",
+            "Keys",
+            "Actual size",
+            "Fullscreen",
+        ] {
+            let label = h
+                .get_by_label_contains(name)
+                .accesskit_node()
+                .label()
+                .unwrap_or_default();
+            let icon = label.chars().next().unwrap();
+            assert!(
+                ('\u{E000}'..='\u{F8FF}').contains(&icon),
+                "{name}: {label:?} has no icon"
+            );
+        }
     }
 }

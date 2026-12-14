@@ -795,20 +795,20 @@ mod tests {
     fn host_mode_is_shown_as_a_warning() {
         let mut h = harness(running(Role::Viewer, NetworkMode::Host));
         h.ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
-        h.get_by_label("Network: host").hover();
+        h.get_by_label("Host & LAN").hover();
         h.run_steps(3);
         h.get_by_label("This sandbox can reach this PC and your local network");
         let h = harness(running(Role::Viewer, NetworkMode::Internet));
-        h.get_by_label("Network: internet");
+        h.get_by_label("Internet only");
     }
 
     #[test]
     fn fullscreen_toggle_emits_fullscreen_command() {
         let mut h = harness(running(Role::Owner { keep: false }, NetworkMode::Internet));
-        h.get_by_label("Fullscreen").click();
+        h.get_by_label_contains("Fullscreen").click();
         h.run_steps(2);
         assert_eq!(h.state().1, [Out::Fullscreen(true)]);
-        h.get_by_label("Exit fullscreen").click();
+        h.get_by_label_contains("Exit fullscreen").click();
         h.run_steps(2);
         assert_eq!(h.state().1, [Out::Fullscreen(true), Out::Fullscreen(false)]);
     }
@@ -1018,7 +1018,7 @@ mod tests {
         };
         let mut h = harness(s);
         h.get_by_label("Starting, 3 s");
-        h.get_by_label("Actual size").click();
+        h.get_by_label_contains("Actual size").click();
         h.run_steps(2);
         assert!(h.state().0.actual_size);
     }
@@ -1042,7 +1042,7 @@ mod tests {
         }));
         let mut h = harness(s);
         assert!(!h.state().0.devtools.open);
-        h.get_by_label("Tools").click();
+        h.get_by_label_contains("Tools").click();
         h.run_steps(2);
         assert!(h.state().0.devtools.open);
         assert_eq!(h.state().0.devtools.tab, Tab::Run);
@@ -1065,11 +1065,11 @@ mod tests {
 
         let h = harness(s);
         h.get_by_label(INSTALLING_NOTICE);
-        assert!(h.query_by_label("Copy in").is_none());
-        assert!(h.query_by_label("Copy out").is_none());
-        assert!(h.query_by_label("Tools").is_none());
+        assert!(h.query_by_label_contains("Copy in").is_none());
+        assert!(h.query_by_label_contains("Copy out").is_none());
+        assert!(h.query_by_label_contains("Tools").is_none());
         // Screenshot and Keys still work for custom sandboxes.
-        h.get_by_label("Screenshot");
-        h.get_by_label("Keys");
+        h.get_by_label_contains("Screenshot");
+        h.get_by_label_contains("Keys");
     }
 }
