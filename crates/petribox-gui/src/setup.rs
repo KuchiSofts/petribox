@@ -224,6 +224,10 @@ impl Job {
         self.outcome.is_some()
     }
 
+    pub fn was_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }

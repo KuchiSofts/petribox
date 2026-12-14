@@ -288,6 +288,15 @@ impl Picker {
             .any(|c| c.key == key && matches!(c.state, CardState::Ready { .. }))
     }
 
+    /// What to start when `key`'s first setup has ended, with the same rules
+    /// as the Start button: a ready PC and image, the one-copy rule, and a
+    /// valid name when Keep my files is on. None starts nothing.
+    pub fn auto_start_action(&self, key: &str) -> Option<Action> {
+        let ready = self.host == Host::Ready && self.is_image_ready(key);
+        let named = !self.keep_files || self.valid_keep_name().is_some();
+        (ready && named && !self.blocked_by_single_copy(key)).then(|| self.start_action_for(key))
+    }
+
     fn start_action_for(&self, key: &str) -> Action {
         match self.valid_keep_name() {
             Some(name) => Action::StartKept {
@@ -1097,12 +1106,14 @@ impl Picker {
         // A system that is not there yet is set up, then started by the app.
         let set_up = self.host == Host::Ready
             && !self.busy
+            && card.key != "custom"
             && matches!(
                 card.state,
                 CardState::NotSetUp { .. } | CardState::Failed { .. }
             );
         let start_label = match self.valid_keep_name() {
-            _ if set_up => format!("Set up and start {}", card.title),
+            Some(name) if set_up => format!("Set up and start {} ({name})", card.title),
+            None if set_up => format!("Set up and start {}", card.title),
             Some(name) => format!("Start {} ({name})", card.title),
             None => format!("Start {}", card.title),
         };
@@ -1133,7 +1144,7 @@ impl Picker {
             {
                 *action = Some(Action::OpenConfig);
             }
-            if !self.can_start() {
+            if !self.can_start() && !set_up {
                 let hint = if self.host == Host::Checking {
                     Some("Checking this PC...")
                 } else if self.host != Host::Ready {
@@ -2250,6 +2261,51 @@ mod tests {
     }
 
     #[test]
+    fn after_setup_the_system_starts_as_the_user_chose() {
+        let mut p = picker(ready_ubuntu());
+        assert_eq!(
+            p.auto_start_action("ubuntu"),
+            Some(Action::Start("ubuntu".into()))
+        );
+        p.keep_files = true;
+        assert_eq!(
+            p.auto_start_action("ubuntu"),
+            None,
+            "no name, no throwaway start"
+        );
+        p.keep_name = "dev-box".into();
+        assert_eq!(
+            p.auto_start_action("ubuntu"),
+            Some(Action::StartKept {
+                os: "ubuntu".into(),
+                name: "dev-box".into()
+            })
+        );
+        p.host = Host::NoQemu;
+        assert_eq!(p.auto_start_action("ubuntu"), None);
+        let p = picker(catalog(&[]));
+        assert_eq!(
+            p.auto_start_action("ubuntu"),
+            None,
+            "an image that is not ready"
+        );
+    }
+
+    #[test]
+    fn a_failed_own_system_is_not_set_up_as_an_image() {
+        let mut cards = catalog(&[]);
+        let custom = cards.iter().position(|c| c.key == "custom").unwrap();
+        cards[custom].state = CardState::Failed {
+            log_tail: Vec::new(),
+            message: "the install failed".into(),
+        };
+        let mut p = picker(cards);
+        p.selected = custom;
+        let h = harness(p);
+        assert!(h.query_by_label_contains("Set up and start").is_none());
+    }
+
+    #[test]
     fn set_up_and_start_still_asks_for_the_windows_license() {
         let mut cards = catalog(&[]);
         let windows = cards.iter().position(|c| c.key == "windows11").unwrap();
@@ -2652,9 +2708,14 @@ mod tests {
 
     #[test]
     fn disabled_start_hints_quick_pick_and_build_log_copy() {
-        // Not set up card shows an inline explanation beside the disabled Start button.
+        // A card that is not set up offers to set it up and start it, with
+        // no hint that says otherwise.
         let h = harness(picker(catalog(&[])));
-        h.get_by_label("Download and set up this system above first");
+        h.get_by_label("Set up and start Ubuntu 26.04");
+        assert!(
+            h.query_by_label("Download and set up this system above first")
+                .is_none()
+        );
 
         // Build log modal displays line count and Copy log button.
         let mut p = picker(ready_ubuntu());
