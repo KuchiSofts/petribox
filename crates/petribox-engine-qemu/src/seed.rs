@@ -13,8 +13,9 @@ const SEED_BYTES: u64 = 8 * 1024 * 1024;
 const LABEL: [u8; 11] = *b"CIDATA     ";
 
 /// The size of the USB stick Windows setup reads its answer file from. It
-/// holds that file, the first-logon script and the guest agent.
-const SETUP_BYTES: u64 = 32 * 1024 * 1024;
+/// holds that file, the first-logon script, the guest agent and the
+/// installer of VLC Redesign (about 71 MiB).
+const SETUP_BYTES: u64 = 128 * 1024 * 1024;
 const SETUP_LABEL: [u8; 11] = *b"PETRISETUP ";
 
 fn write_volume(
@@ -243,7 +244,7 @@ mod tests {
             ("petribox-agent.exe", &agent),
         ];
         write_setup_stick(&p, &files).unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().len(), 32 * 1024 * 1024);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), SETUP_BYTES);
         let fs = open(&p);
         assert_eq!(fs.volume_label().trim(), "PETRISETUP");
         assert_eq!(read(&fs, "Autounattend.xml"), "<unattend/>");
@@ -260,7 +261,7 @@ mod tests {
     fn a_setup_stick_that_fails_leaves_nothing() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("setup.img");
-        let huge = vec![1u8; 40 * 1024 * 1024];
+        let huge = vec![1u8; SETUP_BYTES as usize + 1024 * 1024];
         assert!(write_setup_stick(&p, &[("big", &huge)]).is_err());
         assert!(!p.exists());
     }
@@ -271,5 +272,12 @@ mod tests {
         let p = d.path().join("seed.img");
         let huge = "x".repeat(2 * SEED_BYTES as usize);
         assert!(write_seed(&p, &huge, "m", &[]).is_err());
+    }
+
+    #[test]
+    fn the_setup_stick_holds_the_media_player_installer() {
+        // The answer file, the scripts and the agent take a few MiB.
+        let room = crate::apps::vlc::WINDOWS_BYTES + 16 * 1024 * 1024;
+        assert!(SETUP_BYTES >= room, "{SETUP_BYTES} < {room}");
     }
 }

@@ -143,6 +143,23 @@ runcmd:
       timeout 900 $apt purge --autoremove -y $gone < /dev/null || echo "petri: the second removal list failed"
     fi
     rm -f /var/tmp/petribox-removal-plan
+  - |
+    # VLC Redesign, pinned in Petribox (crates/petribox-engine-qemu/src/apps.rs).
+    # The package is checked against the pinned sum before apt sees it. It
+    # is optional: a failure is reported and the build goes on.
+    export DEBIAN_FRONTEND=noninteractive
+    deb=/var/tmp/vlc-redesign.deb
+    if curl -fsSL --retry 3 --max-time 900 -o "$deb" https://github.com/KuchiSofts/vlc-redesign/releases/download/v0.9.8/vlc-redesign_0.9.8_amd64.deb \
+      && echo "a0c8fadeb37ff57dce52395497eedc40a1339fc5b6d479eac162d55e75d4f886  /var/tmp/vlc-redesign.deb" | sha256sum -c --quiet \
+      && apt-get -o DPkg::Lock::Timeout=300 install -y /var/tmp/vlc-redesign.deb < /dev/null; then
+      # It opens videos and music, for every user.
+      desktop=org.kuchisofts.VLCRedesign.desktop
+      types=$(sed -n 's/^MimeType=//p' "/usr/share/applications/$desktop" | tr ';' '\n' | grep -E '^(video|audio)/')
+      { echo '[Default Applications]'; for t in $types; do echo "$t=$desktop"; done; } > /etc/xdg/mimeapps.list
+    else
+      echo "petri: note: VLC Redesign was not installed" | tee /dev/console
+    fi
+    rm -f "$deb"
   - systemctl mask systemd-networkd-wait-online.service NetworkManager-wait-online.service apt-daily.timer apt-daily-upgrade.timer man-db.timer motd-news.timer e2scrub_all.timer fstrim.timer grub-common.service grub-initrd-fallback.service e2scrub_reap.service
   - systemctl --global mask localsearch-3.service
   - systemctl set-default graphical.target
