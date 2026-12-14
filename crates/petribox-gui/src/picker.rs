@@ -1694,9 +1694,13 @@ impl Picker {
                         for (kind, label) in [
                             (SystemKind::Other, "Other (Linux, BSD, ...)"),
                             (SystemKind::Windows, "Windows"),
+                            (SystemKind::WindowsXp, "Windows XP or older"),
                         ] {
                             if ui.selectable_label(dialog.kind == kind, label).clicked() {
                                 dialog.kind = kind;
+                                if kind.old_pc() {
+                                    dialog.firmware = "bios".into();
+                                }
                             }
                         }
                     });
@@ -1705,8 +1709,13 @@ impl Picker {
                     ui.label(RichText::new("Firmware").color(p.text_muted));
                     ui.horizontal(|ui| {
                         for (fw, label) in [("uefi", "UEFI"), ("bios", "BIOS")] {
+                            // Windows XP starts only from BIOS.
+                            let allowed = !(dialog.kind.old_pc() && fw == "uefi");
                             if ui
-                                .selectable_label(dialog.firmware == fw, label)
+                                .add_enabled(
+                                    allowed,
+                                    egui::Button::selectable(dialog.firmware == fw, label),
+                                )
                                 .clicked()
                             {
                                 dialog.firmware = fw.to_string();
@@ -2710,6 +2719,39 @@ mod tests {
         assert!(
             bounds.y1 <= 320.0,
             "Accept and build fell off the short window: {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn windows_xp_installs_from_bios() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("xp.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+
+        let mut h = harness(picker(catalog(&[])));
+        h.get_by_label("Install from ISO...").click();
+        h.run();
+        h.state_mut().0.set_custom_iso(iso.clone());
+        h.run();
+        h.get_by_label("Windows XP or older").click();
+        h.run();
+        assert!(
+            h.get_by_label("UEFI").accesskit_node().is_disabled(),
+            "Windows XP has no UEFI support"
+        );
+        h.get_by_label("Start install").click();
+        h.run();
+        assert_eq!(
+            h.state().2,
+            Some(Action::Setup(JobKind::InstallCustom(
+                CustomInstallOptions {
+                    iso,
+                    kind: SystemKind::WindowsXp,
+                    firmware: "bios".into(),
+                    disk_size: "64G".into(),
+                    network: NetworkMode::Internet,
+                }
+            )))
         );
     }
 
