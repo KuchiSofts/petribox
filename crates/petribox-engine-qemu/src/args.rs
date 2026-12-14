@@ -362,6 +362,21 @@ mod tests {
         assert!(!a.iter().any(|x| x == "-initrd"));
     }
 
+    /// A kernel started without a ramdisk finds its root as `/dev/vda1`, so
+    /// the system disk must stay the first virtio disk.
+    #[test]
+    fn the_system_disk_is_the_first_virtio_disk() {
+        let f = VmFiles {
+            kernel: Some((Path::new("K/vmlinuz"), None, "root=/dev/vda1")),
+            seed: Some(Path::new("R/seed.img")),
+            export: Some(Path::new("R/export.img")),
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        let first = a.iter().find(|x| x.starts_with("if=virtio,")).unwrap();
+        assert!(first.ends_with("file=R/disk.qcow2"), "{first}");
+    }
+
     #[test]
     fn the_export_disk_is_writable() {
         let f = VmFiles {
