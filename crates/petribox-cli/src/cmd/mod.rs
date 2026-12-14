@@ -9,6 +9,7 @@ pub mod reset;
 pub mod run;
 pub mod screenshot;
 pub mod setup;
+pub mod share;
 pub mod stop;
 pub mod supervise;
 pub mod update;

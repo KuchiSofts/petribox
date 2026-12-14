@@ -53,6 +53,10 @@ pub enum Action {
     StartKept { os: String, name: String },
     /// Open a `.toml` config file to launch a custom or persistent sandbox.
     OpenConfig,
+    /// Pack the saved sandbox with this name into a `.petribox` file.
+    ShareSandbox(String),
+    /// Open a `.petribox` file as a saved sandbox.
+    OpenShared,
     /// Open Windows' file picker to choose an `.iso` file for "Your own system".
     PickCustomIso,
     /// Open a window on the running sandbox with this id.
@@ -1300,6 +1304,16 @@ impl Picker {
             {
                 *action = Some(Action::OpenConfig);
             }
+            if ui
+                .add_enabled(
+                    self.host == Host::Ready && !self.busy,
+                    egui::Button::new("Open shared...").min_size(egui::vec2(0.0, 38.0)),
+                )
+                .on_hover_text("Open a .petribox file someone shared, as a saved sandbox")
+                .clicked()
+            {
+                *action = Some(Action::OpenShared);
+            }
             if !self.can_start() && !set_up {
                 let hint = if self.host == Host::Checking {
                     Some("Checking this PC...")
@@ -1463,6 +1477,20 @@ impl Picker {
                                     };
                                     if reset.clicked() {
                                         reset_name = Some(kept.name.clone());
+                                    }
+                                    if kept.os.is_some_and(petribox_core::share::shareable) {
+                                        let share = ui
+                                            .add_enabled(
+                                                !self.busy && !is_running,
+                                                egui::Button::new("Share..."),
+                                            )
+                                            .on_hover_text(
+                                                "Save this sandbox as one .petribox file that \
+                                                 another PC with Petribox can open",
+                                            );
+                                        if share.clicked() {
+                                            *action = Some(Action::ShareSandbox(kept.name.clone()));
+                                        }
                                     }
                                     if let Some(id) = running_id {
                                         if ui.button("Open window").clicked() {
@@ -2738,6 +2766,27 @@ mod tests {
             h.state().2,
             Some(Action::Setup(JobKind::ResetSandbox("dev-box".into())))
         );
+    }
+
+    #[test]
+    fn a_saved_sandbox_can_be_shared_when_it_is_not_running() {
+        let mut p = picker(ready_ubuntu());
+        p.kept = vec![KeptSandbox {
+            name: "dev-box".into(),
+            os: Some(petribox_core::spec::GuestOs::Ubuntu),
+        }];
+        let mut h = harness(p);
+        h.get_by_label("Share...").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::ShareSandbox("dev-box".into())));
+    }
+
+    #[test]
+    fn a_shared_sandbox_can_be_opened() {
+        let mut h = harness(picker(ready_ubuntu()));
+        h.get_by_label("Open shared...").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Action::OpenShared));
     }
 
     #[test]

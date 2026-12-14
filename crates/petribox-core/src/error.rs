@@ -68,6 +68,10 @@ pub enum Error {
          `petri image build {0}` in a terminal to read and accept them, or pass --accept-license."
     )]
     LicenseNotAccepted(String),
+    /// A shared sandbox file that is damaged, not a Petribox file, or holds
+    /// something Petribox will not open.
+    #[error("{0}")]
+    BadShare(String),
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -82,7 +86,7 @@ pub enum Error {
 }
 
 /// Every value `Error::code` can give.
-const CODES: [&str; 20] = [
+const CODES: [&str; 21] = [
     "config",
     "unsupported",
     "missing_engine",
@@ -103,6 +107,7 @@ const CODES: [&str; 20] = [
     "copy_out",
     "license_not_accepted",
     "no_agent",
+    "bad_share",
 ];
 
 impl Error {
@@ -132,6 +137,7 @@ impl Error {
             Error::CannotStart(_) => "cannot_start",
             Error::CopyOut(_) => "copy_out",
             Error::LicenseNotAccepted(_) => "license_not_accepted",
+            Error::BadShare(_) => "bad_share",
             Error::Io { .. } => "io",
             Error::Remote { code, .. } => code,
         }

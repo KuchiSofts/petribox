@@ -52,6 +52,13 @@ pub enum JobKind {
     RemoveImage(String),
     /// Deletes a kept sandbox's disk.
     ResetSandbox(String),
+    /// Packs a kept sandbox into a `.petribox` file.
+    ExportSandbox {
+        name: String,
+        file: PathBuf,
+    },
+    /// Opens a `.petribox` file as a kept sandbox.
+    ImportSandbox(PathBuf),
 }
 
 impl JobKind {
@@ -313,6 +320,8 @@ fn first_stage(kind: &JobKind) -> &'static str {
         JobKind::InstallCustom(_) => "Checking the ISO",
         JobKind::RemoveImage(_) => "Removing image",
         JobKind::ResetSandbox(_) => "Deleting saved sandbox",
+        JobKind::ExportSandbox { .. } => "Packing the sandbox",
+        JobKind::ImportSandbox(_) => "Checking the shared file",
     }
 }
 
@@ -351,6 +360,8 @@ fn work(kind: &JobKind, paths: &DataPaths, report: &mut Reporter, cancel: &Atomi
             Ok(()) => Outcome::Done(format!("Deleted saved sandbox '{name}'.")),
             Err(e) => failed(&e),
         },
+        JobKind::ExportSandbox { name, file } => share_job(paths, name, file),
+        JobKind::ImportSandbox(file) => open_shared_job(paths, file),
         JobKind::RebuildImage(key) => {
             let Ok(os) = key.parse::<GuestOs>() else {
                 return Outcome::Failed(format!("{key} cannot be set up yet."));
@@ -373,6 +384,47 @@ fn work(kind: &JobKind, paths: &DataPaths, report: &mut Reporter, cancel: &Atomi
             }
             _ => Outcome::Failed(format!("{key} cannot be set up yet.")),
         },
+    }
+}
+
+fn share_job(paths: &DataPaths, name: &str, file: &std::path::Path) -> Outcome {
+    let engine = match host_check::engine(paths, &|k| std::env::var(k).ok()) {
+        Ok(engine) => engine,
+        Err(e) => return failed(&e),
+    };
+    let packed = petribox_core::share::export_sandbox(
+        paths,
+        name,
+        file,
+        env!("CARGO_PKG_VERSION"),
+        &petribox_core::images::utc_timestamp(std::time::SystemTime::now()),
+        &|from, to| petribox_engine_qemu::share::flatten_disk(&engine.install, from, to),
+    );
+    match packed {
+        Ok(header) => {
+            let file_name = file.file_name().unwrap_or_default().to_string_lossy();
+            Outcome::Done(format!(
+                "Saved '{name}' as {file_name}. {}",
+                petribox_core::share::notice(header.os)
+            ))
+        }
+        Err(e) => failed(&e),
+    }
+}
+
+fn open_shared_job(paths: &DataPaths, file: &std::path::Path) -> Outcome {
+    let engine = match host_check::engine(paths, &|k| std::env::var(k).ok()) {
+        Ok(engine) => engine,
+        Err(e) => return failed(&e),
+    };
+    let opened = petribox_core::share::import_sandbox(paths, file, None, &|disk| {
+        petribox_engine_qemu::share::check_disk(&engine.install, disk)
+    });
+    match opened {
+        Ok((name, _)) => Outcome::Done(format!(
+            "Opened the shared sandbox as '{name}'. It is under Saved sandboxes."
+        )),
+        Err(e) => failed(&e),
     }
 }
 

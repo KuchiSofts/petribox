@@ -13,6 +13,7 @@ pub mod launch;
 pub mod os;
 pub mod paths;
 pub mod rundir;
+pub mod share;
 pub mod spec;
 pub mod supervisor;
 pub mod text;
