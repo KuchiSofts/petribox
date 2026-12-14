@@ -51,13 +51,14 @@ pub fn export(args: &ExportArgs) -> Result<bool> {
         &paths,
         &args.name,
         &file,
+        false,
         env!("CARGO_PKG_VERSION"),
         &utc_timestamp(SystemTime::now()),
         &|from, to| flatten_disk(&q, from, to),
     )?;
     report(args.json, "exported", &args.name, &file, &header);
     if !args.json {
-        output::say(&format!("{}\n", share::notice(header.os)));
+        output::say(&format!("{}\n", share::notice()));
     }
     Ok(true)
 }

@@ -213,7 +213,7 @@ A virtual machine is a strong boundary, not a mathematical proof: a bug in QEMU 
 | `petri watch <id> <pid>` | Records a guest process's CPU and memory every second (`--every`) until it ends or for `--for` seconds. |
 | `petri copy-out <id> <guest path> <new folder>` | Copies a file or folder from the guest user's home (such as `Desktop/report`) into a new folder on this PC, with Mark-of-the-Web and `--max` (1G). |
 | `petri reset <name>` | Deletes the saved disk of a persistent sandbox. |
-| `petri export <name> [file]` | Saves a persistent sandbox as one `.petribox` file to share. See [docs/sharing.md](docs/sharing.md). |
+| `petri export <name> [file]` | Saves a persistent Ubuntu sandbox as one `.petribox` file to share. See [docs/sharing.md](docs/sharing.md). |
 | `petri import <file>` | Opens a shared `.petribox` file as a persistent sandbox, after checking it. `--name` picks its name. |
 | `petri update` | Installs a newer Petribox release after asking. Each file is checked against the release's checksums and, when the GitHub CLI is installed, its build attestation. The app has an Install button for it. `--check` only looks. See [docs/updates.md](docs/updates.md). |
 

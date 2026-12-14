@@ -33,9 +33,9 @@ pub const FORMAT: u32 = 1;
 const MAGIC: &[u8; 16] = b"PETRIBOX SHARE\n\x1a";
 /// A header is a few hundred bytes; anything near this is not one.
 const MAX_HEADER: u32 = 64 * 1024;
-/// The largest disk a shared sandbox may say it has: 4 TiB.
-const MAX_VIRTUAL_BYTES: u64 = 4 << 40;
 const DISK_FILE: &str = "disk.qcow2";
+const PARTIAL_DISK: &str = "disk.qcow2.partial";
+const LOCK_FILE: &str = "lock";
 
 /// What a shared sandbox says about itself.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -51,25 +51,17 @@ pub struct ShareHeader {
     pub petribox: String,
 }
 
-/// The systems a sandbox can be shared of: the ones Petribox builds itself.
-/// A sandbox of the user's own ISO depends on that ISO's image.
+/// The systems a sandbox can be shared of. Ubuntu may be passed on freely.
+/// Windows may not: a Windows sandbox holds a copy of Windows, and its
+/// license does not allow giving copies to others.
 pub fn shareable(os: GuestOs) -> bool {
-    matches!(os, GuestOs::Ubuntu | GuestOs::Windows11)
+    os == GuestOs::Ubuntu
 }
 
 /// What the person sharing should know before the file leaves this PC.
-pub fn notice(os: GuestOs) -> &'static str {
-    match os {
-        GuestOs::Windows11 => {
-            "The file holds everything in the sandbox, with browser history and saved \
-             sign-ins, and a copy of Windows 11 Enterprise Evaluation, which Microsoft \
-             licenses for your own testing: keep it on your own PCs."
-        }
-        _ => {
-            "The file holds everything in the sandbox, with browser history and saved \
-             sign-ins: share it only with people who may see them."
-        }
-    }
+pub fn notice() -> &'static str {
+    "The file holds everything in the sandbox, with browser history and saved sign-ins: \
+     share it only with people who may see them."
 }
 
 fn bad(reason: impl Into<String>) -> Error {
@@ -82,11 +74,13 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Packs the kept sandbox `name` into `dest`. `flatten` writes a qcow2 disk
 /// with no backing file from the sandbox's disk (qemu-img convert). The
-/// sandbox must not be running. `dest` is never overwritten.
+/// sandbox must not be running. An existing `dest` is replaced only when
+/// `replace` is set (the save dialog asked already).
 pub fn export_sandbox(
     paths: &DataPaths,
     name: &str,
     dest: &Path,
+    replace: bool,
     version: &str,
     created_utc: &str,
     flatten: &dyn Fn(&Path, &Path) -> Result<()>,
@@ -104,10 +98,16 @@ pub fn export_sandbox(
             format!("sandbox '{name}' has not been started yet, so there is nothing to share"),
         ));
     }
-    if dest.exists() {
+    let flat = with_suffix(dest, ".disk.partial");
+    let partial = with_suffix(dest, ".partial");
+    let in_the_way = [flat.as_path(), partial.as_path()]
+        .into_iter()
+        .chain((!replace).then_some(dest))
+        .find(|path| path.exists());
+    if let Some(path) = in_the_way {
         return Err(Error::config(
             "file",
-            format!("{} exists already; pick another file name", dest.display()),
+            format!("{} exists already; pick another file name", path.display()),
         ));
     }
     let _lock = lock_sandbox(&dir, name)?;
@@ -115,8 +115,6 @@ pub fn export_sandbox(
         .map(|m| m.release)
         .unwrap_or_default();
 
-    let flat = with_suffix(dest, ".disk.partial");
-    let partial = with_suffix(dest, ".partial");
     let packed = flatten(&disk, &flat).and_then(|()| {
         let (disk_sha256, disk_bytes) = hash_file(&flat)?;
         let header = ShareHeader {
@@ -160,32 +158,84 @@ pub fn import_sandbox(
     if load_manifest(paths, header.os)?.is_none() {
         return Err(Error::MissingImage(header.os));
     }
+    // A shared disk may grow no larger than this PC's own image of the
+    // system, so a guest cannot fill this PC's drive.
+    let max_virtual = virtual_size(&paths.golden_disk(header.os))?;
+    fs::create_dir_all(paths.sandboxes())
+        .map_err(|e| Error::io("creating the sandboxes folder", e))?;
     let dir = paths.sandbox_dir(&name);
-    if dir.exists() {
-        return Err(Error::config(
-            "name",
-            format!("a sandbox named '{name}' exists already; give the shared one another name"),
-        ));
+    remove_leftover(&dir, &name);
+    // Made in one step, so a sandbox that appears at the same moment is
+    // never taken over or deleted.
+    if let Err(e) = fs::create_dir(&dir) {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            return Err(Error::config(
+                "name",
+                format!(
+                    "a sandbox named '{name}' exists already; give the shared one another name"
+                ),
+            ));
+        }
+        return Err(Error::io("creating the sandbox folder", e));
     }
-    fs::create_dir_all(&dir).map_err(|e| Error::io("creating the sandbox folder", e))?;
-    let lock = lock_sandbox(&dir, &name);
-    let opened = lock.and_then(|lock| {
-        let partial = dir.join("disk.qcow2.partial");
-        let unpacked = unpack_disk(&mut reader, &header, &partial)
-            .and_then(|()| check(&partial))
-            .and_then(|()| save_sandbox_info(&dir, &SandboxInfo { os: header.os }))
-            .and_then(|()| {
-                fs::rename(&partial, dir.join(DISK_FILE))
-                    .map_err(|e| Error::io("putting the disk in place", e))
-            });
-        drop(lock);
-        unpacked
-    });
+    // If someone else holds it now, whatever is in it is theirs.
+    let lock = lock_sandbox(&dir, &name)?;
+    let partial = dir.join(PARTIAL_DISK);
+    let opened = unpack_disk(&mut reader, &header, max_virtual, &partial)
+        .and_then(|()| check(&partial))
+        .and_then(|()| save_sandbox_info(&dir, &SandboxInfo { os: header.os }))
+        .and_then(|()| {
+            fs::rename(&partial, dir.join(DISK_FILE))
+                .map_err(|e| Error::io("putting the disk in place", e))
+        });
     if let Err(error) = opened {
-        let _ = fs::remove_dir_all(&dir);
+        // Only what this import wrote goes, while it still holds the lock;
+        // the folder goes only if that leaves it empty.
+        let _ = fs::remove_file(&partial);
+        let _ = fs::remove_file(dir.join(DISK_FILE));
+        let _ = fs::remove_file(dir.join("sandbox.json"));
+        drop(lock);
+        let _ = fs::remove_file(dir.join(LOCK_FILE));
+        let _ = fs::remove_dir(&dir);
         return Err(error);
     }
+    drop(lock);
     Ok((name, header))
+}
+
+/// Removes what an import that was stopped half way left in `dir`: a lock
+/// file and a partial disk, nothing else. Anything more is a sandbox, and
+/// stays.
+fn remove_leftover(dir: &Path, name: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let only_leftovers = entries.flatten().all(|entry| {
+        let file = entry.file_name();
+        file == LOCK_FILE || file == PARTIAL_DISK
+    });
+    if !only_leftovers {
+        return;
+    }
+    let Ok(lock) = lock_sandbox(dir, name) else {
+        return;
+    };
+    let _ = fs::remove_file(dir.join(PARTIAL_DISK));
+    drop(lock);
+    let _ = fs::remove_file(dir.join(LOCK_FILE));
+    let _ = fs::remove_dir(dir);
+}
+
+/// The size a qcow2 disk shows its guest, from its header.
+fn virtual_size(disk: &Path) -> Result<u64> {
+    const CONTEXT: &str = "reading the size of this PC's image";
+    let mut head = [0u8; 32];
+    File::open(disk)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map_err(|e| Error::io(CONTEXT, e))?;
+    Ok(u64::from_be_bytes(
+        head[24..32].try_into().expect("8 bytes"),
+    ))
 }
 
 /// Reads and checks the header at the start of a shared sandbox.
@@ -239,8 +289,9 @@ pub fn read_header(reader: &mut impl Read) -> Result<ShareHeader> {
 }
 
 /// Checks the first bytes of a qcow2 disk: it must be qcow2, have no
-/// backing file, no external data file and a sane size.
-pub fn check_qcow2_header(head: &[u8]) -> Result<()> {
+/// backing file, no external data file, and show its guest no more than
+/// `max_virtual` bytes.
+pub fn check_qcow2_header(head: &[u8], max_virtual: u64) -> Result<()> {
     let damaged = || bad("The shared disk is not a disk Petribox opens.");
     let be32 = |at: usize| -> Option<u32> {
         head.get(at..at + 4)
@@ -262,8 +313,10 @@ pub fn check_qcow2_header(head: &[u8]) -> Result<()> {
             "The shared disk points at another file, which could be a file of this PC. It was not opened.",
         ));
     }
-    if be64(24).ok_or_else(damaged)? > MAX_VIRTUAL_BYTES {
-        return Err(bad("The shared disk is larger than 4 TiB."));
+    if be64(24).ok_or_else(damaged)? > max_virtual {
+        return Err(bad(
+            "The shared disk is larger than this PC's own image of the system. It was not opened.",
+        ));
     }
     if version == 3 {
         // Bit 2 of the incompatible features: the data is in another file.
@@ -334,7 +387,7 @@ impl Write for HashWriter<'_> {
 fn write_package(dest: &Path, header: &ShareHeader, disk: &Path) -> Result<()> {
     const CONTEXT: &str = "writing the shared file";
     let text = serde_json::to_vec(header).map_err(|e| Error::io(CONTEXT, io::Error::other(e)))?;
-    let file = File::create(dest).map_err(|e| Error::io(CONTEXT, e))?;
+    let file = File::create_new(dest).map_err(|e| Error::io(CONTEXT, e))?;
     let mut out = BufWriter::new(file);
     let mut source = File::open(disk).map_err(|e| Error::io(CONTEXT, e))?;
     out.write_all(MAGIC)
@@ -348,9 +401,14 @@ fn write_package(dest: &Path, header: &ShareHeader, disk: &Path) -> Result<()> {
 
 /// Copies the disk out of a shared file, checking its length, its SHA-256
 /// and its qcow2 header. Bytes after the disk make the file damaged.
-fn unpack_disk(reader: &mut impl Read, header: &ShareHeader, to: &Path) -> Result<()> {
+fn unpack_disk(
+    reader: &mut impl Read,
+    header: &ShareHeader,
+    max_virtual: u64,
+    to: &Path,
+) -> Result<()> {
     const CONTEXT: &str = "unpacking the shared disk";
-    let file = File::create(to).map_err(|e| Error::io(CONTEXT, e))?;
+    let file = File::create_new(to).map_err(|e| Error::io(CONTEXT, e))?;
     let mut out = BufWriter::new(file);
     let mut hasher = Sha256::new();
     let mut head = Vec::with_capacity(104);
@@ -389,7 +447,7 @@ fn unpack_disk(reader: &mut impl Read, header: &ShareHeader, to: &Path) -> Resul
     out.flush()
         .and_then(|()| out.get_ref().sync_all())
         .map_err(|e| Error::io(CONTEXT, e))?;
-    check_qcow2_header(&head)
+    check_qcow2_header(&head, max_virtual)
 }
 
 #[cfg(test)]
@@ -439,6 +497,8 @@ mod tests {
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
+        // The image's own disk: 20 GiB, as Petribox builds Ubuntu.
+        fs::write(paths.golden_disk(os), qcow2(20 << 30)).unwrap();
     }
 
     fn kept(paths: &DataPaths, name: &str, os: GuestOs, disk: &[u8]) {
@@ -464,6 +524,7 @@ mod tests {
             paths,
             name,
             dest,
+            false,
             "0.1.3",
             "2026-12-14T10:00:00Z",
             &copy_flat,
@@ -525,11 +586,15 @@ mod tests {
             export(&paths, "nothing", &file),
             Err(Error::NoSuchSavedSandbox(_))
         ));
-        kept(&paths, "mine", GuestOs::Custom, &qcow2(1 << 20));
-        assert!(matches!(
-            export(&paths, "mine", &file),
-            Err(Error::Unsupported(_))
-        ));
+        // A Windows sandbox holds a copy of Windows, which its license does
+        // not allow giving to others.
+        for os in [GuestOs::Custom, GuestOs::Windows11] {
+            kept(&paths, os.as_str(), os, &qcow2(1 << 20));
+            assert!(matches!(
+                export(&paths, os.as_str(), &file),
+                Err(Error::Unsupported(_))
+            ));
+        }
         assert!(!file.exists());
     }
 
@@ -561,8 +626,14 @@ mod tests {
         (d, paths)
     }
 
+    /// qemu-img must never see a disk that failed a check: it would follow
+    /// a backing file.
+    fn never_reached(_: &Path) -> Result<()> {
+        panic!("qemu-img ran on a disk that was refused");
+    }
+
     fn assert_refused(paths: &DataPaths, file: &Path, name: &str) -> String {
-        let error = import_sandbox(paths, file, Some(name), &no_check).unwrap_err();
+        let error = import_sandbox(paths, file, Some(name), &never_reached).unwrap_err();
         assert!(matches!(error, Error::BadShare(_)), "{error}");
         assert!(!paths.sandbox_dir(name).exists(), "nothing is left behind");
         error.to_string()
@@ -641,9 +712,62 @@ mod tests {
         fs::write(&file, package(&header_for(&external), &external)).unwrap();
         assert!(assert_refused(&theirs, &file, "x").contains("another file"));
 
+        let mut v2 = qcow2(1 << 20);
+        v2[4..8].copy_from_slice(&2u32.to_be_bytes());
+        v2[8..16].copy_from_slice(&512u64.to_be_bytes());
+        v2[16..20].copy_from_slice(&9u32.to_be_bytes());
+        fs::write(&file, package(&header_for(&v2), &v2)).unwrap();
+        assert!(assert_refused(&theirs, &file, "x").contains("points at another file"));
+
         let raw = vec![0u8; 4096];
         fs::write(&file, package(&header_for(&raw), &raw)).unwrap();
         assert!(assert_refused(&theirs, &file, "x").contains("not a disk"));
+    }
+
+    #[test]
+    fn a_disk_larger_than_this_pcs_image_is_refused() {
+        let (_b, theirs) = receiver();
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("x.petribox");
+        let huge = qcow2(4 << 40);
+        fs::write(&file, package(&header_for(&huge), &huge)).unwrap();
+        assert!(assert_refused(&theirs, &file, "x").contains("larger than"));
+        let same = qcow2(20 << 30);
+        fs::write(&file, package(&header_for(&same), &same)).unwrap();
+        import_sandbox(&theirs, &file, Some("x"), &no_check).unwrap();
+    }
+
+    #[test]
+    fn what_a_stopped_import_left_is_cleaned_up() {
+        let (_a, file) = shared(&qcow2(1 << 20));
+        let (_b, theirs) = receiver();
+        let dir = theirs.sandbox_dir("tools");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LOCK_FILE), b"").unwrap();
+        fs::write(dir.join(PARTIAL_DISK), b"half").unwrap();
+        import_sandbox(&theirs, &file, Some("tools"), &no_check).unwrap();
+        assert!(dir.join(DISK_FILE).is_file());
+        assert!(!dir.join(PARTIAL_DISK).exists());
+    }
+
+    #[test]
+    fn a_saved_dialog_answer_replaces_the_file_and_nothing_else_does() {
+        let (_a, paths) = home();
+        kept(&paths, "tools", GuestOs::Ubuntu, &qcow2(1 << 20));
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("tools.petribox");
+        fs::write(&file, b"old").unwrap();
+        let replace = |yes| export_sandbox(&paths, "tools", &file, yes, "0.1.3", "t", &copy_flat);
+        assert!(replace(false).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        replace(true).unwrap();
+        assert!(fs::read(&file).unwrap().starts_with(MAGIC));
+        // A file of the person's that has a temporary file's name is not
+        // touched either.
+        let theirs = out.path().join("tools.petribox.partial");
+        fs::write(&theirs, b"mine").unwrap();
+        assert!(replace(true).is_err());
+        assert_eq!(fs::read(&theirs).unwrap(), b"mine");
     }
 
     #[test]
@@ -657,10 +781,12 @@ mod tests {
         newer["extra"] = "from the future".into();
         fs::write(&file, package(&newer, &disk)).unwrap();
         assert!(assert_refused(&theirs, &file, "x").contains("newer Petribox"));
-        let mut custom = header_for(&disk);
-        custom["os"] = "custom".into();
-        fs::write(&file, package(&custom, &disk)).unwrap();
-        assert!(assert_refused(&theirs, &file, "x").contains("does not open"));
+        for os in ["custom", "windows11"] {
+            let mut other = header_for(&disk);
+            other["os"] = os.into();
+            fs::write(&file, package(&other, &disk)).unwrap();
+            assert!(assert_refused(&theirs, &file, "x").contains("does not open"));
+        }
     }
 
     #[test]
@@ -698,10 +824,7 @@ mod tests {
 
     #[test]
     fn sharing_says_what_goes_into_the_file() {
-        for os in [GuestOs::Ubuntu, GuestOs::Windows11] {
-            assert!(notice(os).contains("browser history"));
-        }
-        assert!(notice(GuestOs::Windows11).contains("your own PCs"));
+        assert!(notice().contains("browser history"));
     }
 
     #[test]

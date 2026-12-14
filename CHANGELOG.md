@@ -8,7 +8,7 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Share a saved sandbox: **Share...** in the app or `petri export` saves it
+- Share a saved Ubuntu sandbox: **Share...** in the app or `petri export` saves it
   as one `.petribox` file, and **Open shared...** or `petri import` opens
   one on another PC. An opened file is checked before its disk is used: its
   checksum, and that the disk points at no file of this PC. See
