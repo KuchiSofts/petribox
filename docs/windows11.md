@@ -8,6 +8,7 @@
 |---|---|---|---|
 | Windows 11 Enterprise Evaluation, 26H2, en-US, x64 | Microsoft, through the Evaluation Center link `go.microsoft.com/fwlink/?LinkId=2382600` | 8.2 GB | SHA-256 published by Microsoft in support article KB5130867, pinned in Petribox |
 | virtio-win 0.1.302 (drivers for QEMU's virtual hardware) | fedorapeople.org, the virtio-win project | 837 MB | SHA-256 pinned in Petribox |
+| VLC Redesign 0.9.8 setup (media player) | github.com, the KuchiSofts/vlc-redesign release | 74 MB | SHA-256 pinned in Petribox, taken from the release's signed `SHA256SUMS.txt` |
 
 The virtio-win project publishes no hash or signature for its ISO. The pinned hash was taken from a maintainer's download on 2026-12-12. A file that changes on the server is refused, but this check is weaker than a publisher's own hash.
 
@@ -61,3 +62,5 @@ The image gets the Super level of [your own Windows](own-iso.md#trim-your-window
 The guest agent starts at sign-in as `tester`, with the account's full administrator rights: Windows lets only an elevated program open the agent's virtio serial port. Programs started with `petri exec` therefore run elevated inside the guest, so an installer under test gets no UAC prompt that nobody could answer. This changes nothing outside the guest.
 
 Copy in, `petri exec`, `petri watch` and `copy-out` work as they do for Ubuntu.
+
+VLC Redesign is installed and opens videos, music and playlists (24 file types, such as `.mp4`, `.mkv` and `.mp3`). Setup installs it as SYSTEM before the `tester` account exists and imports its file types with `DISM /Import-DefaultAppAssociations`, so the account starts with them as its defaults. It runs with `/NOUPDATECHECK` and `/NOONLINESUBS`: the player checks for no updates and fetches no subtitles on its own. If its download or setup fails, the image is built without it and the build log says why. VLC Redesign is free software under the GPL, a separate project from Petribox.
