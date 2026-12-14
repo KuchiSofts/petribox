@@ -140,6 +140,12 @@ const NEEDS_XSAVE: &[&str] = &[
     "amx-movrs",
     "amx-tf32",
     "xfd",
+    "apxf",
+    "mpx",
+    "avx10-128",
+    "avx10-256",
+    "avx10-512",
+    "avx10-vnni-int",
 ];
 
 pub fn build_args(
@@ -754,6 +760,9 @@ mod tests {
             "vpclmulqdq",
             "amx-tile",
             "avx10",
+            "avx10-512",
+            "apxf",
+            "mpx",
         ] {
             assert!(hidden.contains(&needs_xsave), "{needs_xsave}: {a:?}");
         }
@@ -845,6 +854,28 @@ mod tests {
 
     fn args(spec: &VmSpec, t: &Tuning) -> Vec<String> {
         build_args(&q(), spec, &files(), t, "petribox ubuntu 3fa9c2d1")
+    }
+
+    /// QEMU refuses to start on a CPU feature it does not know, so every
+    /// hidden name must be one it lists. Needs QEMU: set PETRIBOX_QEMU_DIR.
+    #[test]
+    #[ignore = "runs QEMU from PETRIBOX_QEMU_DIR"]
+    fn qemu_knows_every_hidden_feature() {
+        let dir = std::env::var_os("PETRIBOX_QEMU_DIR").expect("PETRIBOX_QEMU_DIR");
+        let exe = std::path::Path::new(&dir).join("qemu-system-x86_64.exe");
+        let out = std::process::Command::new(exe)
+            .args(["-cpu", "help"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let flags = text
+            .split("Recognized CPUID flags:")
+            .nth(1)
+            .expect("flag list");
+        let known: Vec<&str> = flags.split_whitespace().collect();
+        for feature in NEEDS_XSAVE {
+            assert!(known.contains(feature), "QEMU does not know {feature}");
+        }
     }
 
     /// The features a Windows CPU under WHPX hides after VMX and XSAVE.
