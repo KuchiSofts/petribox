@@ -11,7 +11,7 @@ use petribox_core::control::{self, Request, Status};
 use petribox_core::engine::Engine;
 use petribox_core::launch::start_supervisor;
 use petribox_core::paths::{DataPaths, scrub};
-use petribox_core::rundir::list_ids;
+use petribox_core::rundir::{is_run_id, list_ids};
 use petribox_core::spec::NetworkMode;
 use petribox_core::{Error, Result, os};
 use petribox_proto::GuestStats;
@@ -29,6 +29,8 @@ pub enum News {
     /// The sandbox has its id; it is still starting.
     Id(String),
     Running(Status),
+    /// The sandbox this window was opened for has already ended.
+    Gone,
     Failed(String),
 }
 
@@ -183,13 +185,28 @@ pub fn find(id: String, paths: DataPaths, ctx: egui::Context) -> Receiver<News> 
     let _ = std::thread::Builder::new()
         .name("petribox-find".into())
         .spawn(move || {
-            let news = run_dir_of(&paths, &id)
-                .and_then(|dir| control::request(&dir, &Request::Status, REQUEST_TIMEOUT))
-                .map_or_else(|e| News::Failed(scrub(&e.to_string())), News::Running);
-            let _ = tx.send(news);
+            let _ = tx.send(found(&paths, &id));
             ctx.request_repaint();
         });
     rx
+}
+
+/// What became of sandbox `id`. A well-formed id with no run folder, or
+/// whose folder went while it was asked, is a sandbox that already ended.
+fn found(paths: &DataPaths, id: &str) -> News {
+    let failed = |e: Error| News::Failed(scrub(&e.to_string()));
+    if !is_run_id(id) {
+        return failed(Error::Engine(format!("{id} is not a sandbox id")));
+    }
+    match run_dir_of(paths, id) {
+        Ok(dir) => match control::request(&dir, &Request::Status, REQUEST_TIMEOUT) {
+            Ok(status) => News::Running(status),
+            Err(_) if !dir.is_dir() => News::Gone,
+            Err(e) => failed(e),
+        },
+        Err(_) if !paths.run().join(id).is_dir() => News::Gone,
+        Err(e) => failed(e),
+    }
 }
 
 /// The numbers shown in the toolbar.
@@ -428,6 +445,20 @@ mod tests {
                 .unwrap();
         for id in ["d2f610d8", "..", "../images", "C:\\Windows"] {
             assert!(run_dir_of(&paths, id).is_err(), "{id}");
+        }
+    }
+
+    /// `petri run` opens the window and the sandbox may stop before the
+    /// window looks for it: the window then has nothing to show and closes.
+    #[test]
+    fn a_sandbox_that_already_ended_closes_its_window() {
+        let d = tempfile::tempdir().unwrap();
+        let paths =
+            DataPaths::resolve(&|k| (k == "PETRIBOX_HOME").then(|| d.path().display().to_string()))
+                .unwrap();
+        assert!(matches!(found(&paths, "d2f610d8"), News::Gone));
+        for id in ["..", "C:\\Windows", "not-an-id"] {
+            assert!(matches!(found(&paths, id), News::Failed(_)), "{id}");
         }
     }
 
