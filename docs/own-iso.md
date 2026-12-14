@@ -2,7 +2,7 @@
 
 `petri image build custom --iso <file>` installs a system from an installer ISO you already have, such as a Linux distribution or your own Windows media. You install it by hand in the Petribox window, the same way you would on a new PC. When you shut the system down from inside, Petribox keeps the disk as the `custom` image. Every sandbox started from it begins from that state and is thrown away when it closes, like any other sandbox.
 
-Petribox changes nothing in the installed system: no debloat, no agent, no settings.
+Petribox changes nothing in the installed system: no debloat, no agent, no settings. The one exception is Windows 10 or 11 with `--trim`, below, which Petribox installs and trims for you.
 
 ## Build it
 
@@ -32,9 +32,33 @@ Closing the window, pressing Ctrl+C or running `petri stop` cancels the install.
 
 There is one `custom` image at a time. To replace it, run `petri image remove custom` and build again.
 
-## Windows media
+## Trim your Windows 10 or 11
 
-`--kind windows` is not ready for use yet:
+With `--trim`, Petribox installs your own Windows 10 or 11 ISO (x64) by itself, with no clicks, and trims it the way it trims the Windows 11 image. It takes about an hour. In the app: "Install from ISO...", "Windows 8 or later", then Super or Standard under Trim.
+
+```
+petri image build custom --iso D:\isos\win11.iso --kind windows --trim super
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--trim standard\|super` | (off) | `standard` removes the store apps a sandbox does not need and turns off web search, OneDrive, consumer features and Windows Update. `super` also turns off telemetry services and tasks, Copilot, Recall, Widgets, Game DVR, the advertising ID, activity history, error reporting and location, turns off hibernation, removes Paint and Photos, and cleans up the component store. |
+| `--edition pro\|education\|enterprise\|first` | `pro` | The edition to install when you give no product key. `first` is the ISO's first edition, for media that has only one. |
+| `--language <tag>` | `en-US` | The ISO's language, such as `de-DE`. Setup stops if it does not match the ISO. |
+
+Defender's real-time protection stays on at both levels.
+
+Your product key, if you want to use one, is read from the `PETRIBOX_PRODUCT_KEY` environment variable, so it is not in the process list or your shell history. It picks the edition. It is written only to the setup stick, which is deleted when the build ends, and the trim deletes Windows setup's own copy of the answer file. It is never in the image's manifest or a log.
+
+Without a key, Petribox uses the KMS client setup key Microsoft publishes for the edition you chose ([KMS client activation and product keys](https://learn.microsoft.com/windows-server/get-started/kms-client-activation-keys)). It installs Windows without activating it. Activate it with your own license. Windows Home has no such key, so it needs your own.
+
+Windows installs with no network, so setup cannot ask for a Microsoft account. The sandbox gets the Petribox agent, so copying files in and out and running programs work as in the Windows 11 image. Linux, Windows 7, Vista and XP media are not trimmed: their installers differ too much for one script.
+
+Tested with the Windows 11 Enterprise evaluation ISO standing in for your own media (`--edition first`). Not yet tested with Home, Pro or Education media.
+
+## Windows media by hand
+
+`--kind windows` without `--trim` is not ready for use yet:
 
 - Each restart during Windows setup starts a new QEMU. The Petribox window reconnects to it since #44, but a whole Windows setup by hand has not been tested through those restarts yet.
 - Windows 11 setup checks for a TPM and Secure Boot, which this virtual machine does not have, and stops with "This PC can't run Windows 11". For Windows 11, use `petri image build windows11` (see [windows11.md](windows11.md)).

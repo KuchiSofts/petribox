@@ -10,6 +10,10 @@ The first version: Ubuntu sandboxes on Windows 11, in the Petribox window.
 
 ### Added
 
+- Your own Windows 10 or 11 ISO installs by itself and is trimmed:
+  `--kind windows --trim standard|super`, or Trim in the app's install
+  dialog. Super also turns off telemetry, Copilot, Recall, Widgets and more,
+  and keeps Defender on. The sandbox gets the Petribox agent.
 - Your own Windows 7 media: `--kind windows-7`, or "Windows 7 or Vista" in the app,
   installs on an old PC's hardware with a network card and display Windows 7
   has drivers for. Not yet tested with real Windows 7 media.
