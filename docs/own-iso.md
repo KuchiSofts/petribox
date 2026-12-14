@@ -41,7 +41,7 @@ There is one `custom` image at a time. To replace it, run `petri image remove cu
 
 ## Windows 7 media
 
-`--kind windows-7` (in the app: "Windows 7") uses the same old PC as Windows XP below, with an Intel e1000 network card and a standard VGA display, which Windows 7 has drivers for. It always starts from BIOS: 64-bit Windows 7 often stops at "Starting Windows" under this machine's UEFI.
+`--kind windows-7` (in the app: "Windows 7 or Vista", which suits Vista too) uses the same old PC as Windows XP below, with an Intel e1000 network card and a standard VGA display, which Windows 7 has drivers for. It always starts from BIOS: 64-bit Windows 7 often stops at "Starting Windows" under this machine's UEFI.
 
 ```
 petri image build custom --iso D:\isos\win7.iso --kind windows-7

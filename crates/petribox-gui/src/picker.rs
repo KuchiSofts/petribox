@@ -1690,11 +1690,11 @@ impl Picker {
                     ui.end_row();
 
                     ui.label(RichText::new("Kind").color(p.text_muted));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for (kind, label) in [
                             (SystemKind::Other, "Other (Linux, BSD, ...)"),
-                            (SystemKind::Windows, "Windows"),
-                            (SystemKind::Windows7, "Windows 7"),
+                            (SystemKind::Windows, "Windows 8 or later"),
+                            (SystemKind::Windows7, "Windows 7 or Vista"),
                             (SystemKind::WindowsXp, "Windows XP or older"),
                         ] {
                             if ui.selectable_label(dialog.kind == kind, label).clicked() {
@@ -2734,7 +2734,7 @@ mod tests {
         h.run();
         h.state_mut().0.set_custom_iso(iso.clone());
         h.run();
-        h.get_by_label("Windows 7").click();
+        h.get_by_label("Windows 7 or Vista").click();
         h.run();
         assert!(h.get_by_label("UEFI").accesskit_node().is_disabled());
         h.get_by_label("Start install").click();
@@ -2814,7 +2814,7 @@ mod tests {
         // Valid .iso file enables Start install and passes all chosen options.
         h.state_mut().0.set_custom_iso(iso.clone());
         h.run();
-        h.get_by_label("Windows").click();
+        h.get_by_label("Windows 8 or later").click();
         h.run();
         h.get_by_label("BIOS").click();
         h.run();

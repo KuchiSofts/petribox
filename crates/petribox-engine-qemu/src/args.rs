@@ -248,7 +248,8 @@ pub fn build_args(
     let display = match files.old_pc {
         // XP has a driver for this card; the guest picks its own size.
         Some(SystemKind::WindowsXp) => "cirrus-vga".to_string(),
-        // Windows 7 shows the standard VGA card through its VESA modes.
+        // Windows 7 drives the standard VGA card through its VESA modes and
+        // picks its own size; the sandbox's size is only offered to it.
         Some(_) => format!("VGA,xres={width},yres={height}"),
         None => format!("{},xres={width},yres={height}", tuning.display_device),
     };
