@@ -1156,6 +1156,19 @@ mod tests {
     }
 
     #[test]
+    fn a_media_player_setup_that_hangs_cannot_hold_up_the_build() {
+        let step = &FIRST_LOGON[FIRST_LOGON.find("PETRI-STEP apps").unwrap()..];
+        let step = &step[..step.find("PETRI-STEP trim").unwrap()];
+        // Start-Process -Wait also waits for every program setup started,
+        // such as the player itself, which never ends.
+        assert!(!step.contains("-Wait"), "{step}");
+        assert!(step.contains(".WaitForExit(600000)"), "{step}");
+        assert!(step.contains("/LOG="), "{step}");
+        // Nothing setup opened keeps running into the image.
+        assert!(step.contains("Get-Process -Name 'vlc*'"), "{step}");
+    }
+
+    #[test]
     fn the_media_player_opens_videos_and_music_by_default() {
         assert!(FIRST_LOGON.contains("DefaultAssociationsConfiguration"));
         for ext in [".mp4", ".mkv", ".mp3", ".flac"] {

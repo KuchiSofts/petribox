@@ -91,10 +91,24 @@ try {
         Say 'PETRI-STEP apps'
         try {
             # No daily update check and no online subtitles: a sandbox sends
-            # nothing on its own.
-            $vlc = Start-Process -FilePath "$Stick\vlc-setup.exe" -Wait -PassThru -ArgumentList `
-                '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS', '/NOUPDATECHECK', '/NOONLINESUBS'
-            if ($vlc.ExitCode -ne 0) {
+            # nothing on its own. Waiting with Start-Process would also wait for any
+            # program setup starts (the player itself), so only setup is
+            # waited for, for at most 10 minutes.
+            $log = "$home_dir\vlc-setup.log"
+            $vlc = Start-Process -FilePath "$Stick\vlc-setup.exe" -PassThru -ArgumentList `
+                '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS', '/NOUPDATECHECK', '/NOONLINESUBS', `
+                "/LOG=`"$log`""
+            # Read now: PowerShell gives no exit code for a process whose
+            # handle it never opened.
+            $null = $vlc.Handle
+            $finished = $vlc.WaitForExit(600000)
+            # Nothing setup opened may run on into the image.
+            Get-Process -Name 'vlc*' -ErrorAction SilentlyContinue | Stop-Process -Force
+            if (-not $finished) {
+                Stop-Process -Id $vlc.Id -Force -ErrorAction SilentlyContinue
+                $last = Get-Content $log -Tail 1 -ErrorAction SilentlyContinue
+                Say "PETRI-NOTE VLC Redesign setup took over 10 minutes and was stopped: $last"
+            } elseif ($vlc.ExitCode -ne 0) {
                 Say "PETRI-NOTE VLC Redesign setup ended with $($vlc.ExitCode)"
             } else {
                 # Windows lets a program take file types only through the
