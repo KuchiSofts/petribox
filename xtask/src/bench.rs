@@ -41,7 +41,8 @@ pub struct Options {
 
 const USAGE: &str = "usage: cargo xtask bench-start [--runs 10] [--headless]";
 
-/// `--runs N` (10 when not given) and `--headless`, in any order.
+/// `--runs N` (10 when not given) and `--headless`, in any order. When a
+/// flag is given twice, the last one counts.
 pub fn parse_runs(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         runs: DEFAULT_RUNS,
@@ -58,7 +59,7 @@ pub fn parse_runs(args: &[String]) -> Result<Options, String> {
                     _ => return Err(format!("--runs takes a number from 1 up, not `{count}`")),
                 };
             }
-            _ => return Err(USAGE.to_string()),
+            _ => return Err(format!("unknown argument `{arg}`\n{USAGE}")),
         }
     }
     Ok(options)

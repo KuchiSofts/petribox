@@ -39,9 +39,9 @@ Measured on 2026-12-14 with `cargo xtask bench-start --runs 10 --headless`, one 
 | None (image without a ramdisk) | 12.9 s | 12.6 s | 13.4 s |
 | `/boot` and `/boot/efi` mounted on first use, and the phone, camera, online accounts, modem and smart card services masked | 13.8 s | 12.9 s | 14.0 s |
 
-Neither change helps. `/boot` is mounted during the start anyway, because the `/boot/efi` automount inside it needs it, and systemd-logind opens `/boot/efi` 6.5 s in. GNOME still asks for the masked services over D-Bus, gets an error for each, and its session ends later.
+Together the two changes do not help, and they were not measured one at a time. The guest's log suggests why: `/boot` is mounted during the start anyway, because the `/boot/efi` automount inside it needs it, and systemd-logind opens `/boot/efi` 6.5 s in. GNOME still asks for the masked services over D-Bus and gets an error for each.
 
-A sandbox started with no window takes longer than one with a window: 12.9 s against 10.2 s on the same image. The cause is not known yet.
+The 12.9 s here and the 10.2 s above are the same image measured in two different sessions. A window cannot change the time: it opens only after the start time is taken, and QEMU gets the same arguments either way. Compare numbers only within one session.
 
 ## Display device and firmware
 
