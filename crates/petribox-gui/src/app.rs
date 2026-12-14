@@ -676,7 +676,7 @@ impl Window {
             };
         }
         self.sandbox.system = status.os.to_string();
-        self.sandbox.has_agent = status.os != petribox_core::spec::GuestOs::Custom;
+        self.sandbox.has_agent = petribox_core::images::has_agent(paths, status.os);
         self.sandbox.installing = status.os == petribox_core::spec::GuestOs::Custom
             && !paths
                 .golden_disk(petribox_core::spec::GuestOs::Custom)

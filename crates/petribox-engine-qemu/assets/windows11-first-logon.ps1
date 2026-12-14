@@ -3,9 +3,13 @@
 # and shuts the machine down. Every line it reports goes to the first serial
 # port, which the host keeps in the build log.
 #
-# The trim uses documented policies only. Defender's real-time protection
-# stays on.
-param([Parameter(Mandatory = $true)][string]$Stick)
+# The trim uses documented policies, services and scheduled tasks only.
+# Defender's real-time protection stays on at every level. -Trim super takes
+# out more than the standard trim.
+param(
+    [Parameter(Mandatory = $true)][string]$Stick,
+    [ValidateSet('standard', 'super')][string]$Trim = 'standard'
+)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -33,9 +37,11 @@ try {
     Say 'PETRI-STEP drivers'
     $virtio = Get-Volume | Where-Object { $_.FileSystemLabel -like 'virtio-win*' } | Select-Object -First 1
     if (-not $virtio) { throw 'the virtio-win CD is not in the machine' }
+    # Windows 11 is build 22000 and later; the CD has a folder for each.
+    $version = if ([Environment]::OSVersion.Version.Build -ge 22000) { 'w11' } else { 'w10' }
     foreach ($driver in 'vioserial', 'Balloon', 'NetKVM', 'viogpudo', 'vioinput') {
-        $dir = "$($virtio.DriveLetter):\$driver\w11\amd64"
-        if (-not (Test-Path $dir)) { throw "the virtio-win CD has no $driver driver for Windows 11" }
+        $dir = "$($virtio.DriveLetter):\$driver\$version\amd64"
+        if (-not (Test-Path $dir)) { throw "the virtio-win CD has no $driver driver for $version" }
         & pnputil.exe /add-driver "$dir\*.inf" /install | Out-Null
         # 0 is done, 3010 is done and wants a restart, 259 is nothing to do.
         if ($LASTEXITCODE -notin 0, 3010, 259) { throw "pnputil could not install $driver ($LASTEXITCODE)" }
@@ -63,7 +69,12 @@ try {
     Set-ItemProperty $winlogon -Name DefaultPassword -Value ''
     Remove-ItemProperty $winlogon -Name AutoLogonCount -ErrorAction SilentlyContinue
 
-    Say 'PETRI-STEP trim'
+    # Setup keeps a copy of the answer file. A product key in it is masked,
+    # but nothing in it is needed any more.
+    Remove-Item 'C:\Windows\Panther\unattend*.xml', 'C:\Windows\Panther\Unattend\*.xml' `
+        -Force -ErrorAction SilentlyContinue
+
+    Say "PETRI-STEP trim $Trim"
     Set-Policy 'Windows\DataCollection' 'AllowTelemetry' 0
     Set-Policy 'Windows\CloudContent' 'DisableWindowsConsumerFeatures' 1
     Set-Policy 'Windows\CloudContent' 'DisableSoftLanding' 1
@@ -82,14 +93,55 @@ try {
         Set-Service $service -StartupType Disabled
     }
     $keep = 'Microsoft.WindowsStore', 'Microsoft.WindowsCalculator', 'Microsoft.WindowsNotepad',
-        'Microsoft.Paint', 'Microsoft.Windows.Photos', 'Microsoft.WindowsTerminal',
-        'Microsoft.DesktopAppInstaller', 'Microsoft.StorePurchaseApp', 'Microsoft.SecHealthUI',
-        'Microsoft.VCLibs', 'Microsoft.UI.Xaml', 'Microsoft.NET.Native', 'Microsoft.WindowsAppRuntime'
+        'Microsoft.WindowsTerminal', 'Microsoft.DesktopAppInstaller', 'Microsoft.StorePurchaseApp',
+        'Microsoft.SecHealthUI', 'Microsoft.VCLibs', 'Microsoft.UI.Xaml', 'Microsoft.NET.Native',
+        'Microsoft.WindowsAppRuntime'
+    if ($Trim -ne 'super') { $keep += 'Microsoft.Paint', 'Microsoft.Windows.Photos' }
     foreach ($package in Get-AppxProvisionedPackage -Online) {
         $wanted = $keep | Where-Object { $package.DisplayName -like "$_*" }
         if (-not $wanted) {
             Remove-AppxProvisionedPackage -Online -PackageName $package.PackageName -ErrorAction SilentlyContinue | Out-Null
         }
+    }
+
+    if ($Trim -eq 'super') {
+        Set-Policy 'Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1
+        Set-Policy 'Windows\WindowsAI' 'DisableAIDataAnalysis' 1
+        Set-Policy 'Windows\GameDVR' 'AllowGameDVR' 0
+        Set-Policy 'Windows\AdvertisingInfo' 'DisabledByGroupPolicy' 1
+        Set-Policy 'Windows\System' 'EnableActivityFeed' 0
+        Set-Policy 'Windows\System' 'PublishUserActivities' 0
+        Set-Policy 'Windows\System' 'UploadUserActivities' 0
+        Set-Policy 'Windows\Windows Error Reporting' 'Disabled' 1
+        Set-Policy 'Windows\LocationAndSensors' 'DisableLocation' 1
+        Set-Policy 'Windows\Windows Chat' 'ChatIcon' 3
+        Set-Policy 'Windows\CloudContent' 'DisableCloudOptimizedContent' 1
+        Set-Policy 'Edge' 'HideFirstRunExperience' 1
+        Set-Policy 'Edge' 'StartupBoostEnabled' 0
+        Set-Policy 'Edge' 'BackgroundModeEnabled' 0
+        # Services that only collect data, push messages or serve hardware a
+        # sandbox does not have. A service missing on this build is skipped.
+        foreach ($service in 'DiagTrack', 'dmwappushservice', 'WerSvc', 'MapsBroker', 'lfsvc',
+            'RetailDemo', 'wisvc', 'Fax', 'XblAuthManager', 'XblGameSave', 'XboxNetApiSvc',
+            'XboxGipSvc', 'SysMain', 'PcaSvc') {
+            if (Get-Service $service -ErrorAction SilentlyContinue) {
+                Stop-Service $service -Force -ErrorAction SilentlyContinue
+                Set-Service $service -StartupType Disabled -ErrorAction SilentlyContinue
+            }
+        }
+        foreach ($folder in '\Microsoft\Windows\Application Experience\',
+            '\Microsoft\Windows\Customer Experience Improvement Program\',
+            '\Microsoft\Windows\Feedback\Siuf\', '\Microsoft\Windows\Maps\',
+            '\Microsoft\Windows\Windows Error Reporting\') {
+            Get-ScheduledTask -TaskPath $folder -ErrorAction SilentlyContinue |
+                Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+        }
+        & powercfg.exe /hibernate off | Out-Null
+        # Old copies of updated system files; the image gets smaller. It
+        # takes a few minutes and only saves space.
+        Say 'PETRI-STEP cleanup'
+        & dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase /Quiet | Out-Null
+        if ($LASTEXITCODE -ne 0) { Say "PETRI-NOTE component cleanup ended with $LASTEXITCODE" }
     }
 
     # Freed blocks go back to the host, so the sealed image is smaller. It

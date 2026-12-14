@@ -71,6 +71,9 @@ pub struct VmFiles<'a> {
     /// The guest is Windows, whatever `spec.os` says: the user's own
     /// Windows image.
     pub windows_cpu: bool,
+    /// The system disk is on the SATA (AHCI) controller: the user's own
+    /// Windows, whose setup has no virtio driver.
+    pub sata_disk: bool,
     /// An old PC's hardware, for Windows XP or 7: the i440FX machine with
     /// IDE disks and UHCI USB, a network card and display the system has a
     /// driver for, and no virtio device, which it would ask a driver for.
@@ -154,7 +157,7 @@ pub fn build_args(
     }
     // Windows setup has no virtio driver for the user's own Windows, so
     // that disk is on the AHCI controller, for the install and every run.
-    if files.disk_first || files.windows_cpu || old_pc {
+    if files.disk_first || files.sata_disk || old_pc {
         add(
             "-drive",
             format!(
@@ -164,7 +167,7 @@ pub fn build_args(
         );
         let device = if old_pc {
             "ide-hd,drive=hd0,bus=ide.0,unit=0"
-        } else if files.windows_cpu {
+        } else if files.sata_disk {
             "ide-hd,drive=hd0,bus=ide.5"
         } else {
             "virtio-blk-pci,drive=hd0"
@@ -365,6 +368,7 @@ mod tests {
             no_reboot: false,
             no_shutdown: false,
             windows_cpu: false,
+            sata_disk: false,
             old_pc: None,
             disk_first: false,
         }
@@ -461,6 +465,7 @@ mod tests {
     fn your_own_windows_gets_a_disk_its_setup_can_see() {
         let own = VmFiles {
             windows_cpu: true,
+            sata_disk: true,
             ..files()
         };
         let a = build_args(&q(), &spec(), &own, &tuning(), "t");
@@ -645,6 +650,22 @@ mod tests {
             "{plain:?}"
         );
         assert!(!plain.iter().any(|x| x.contains("bootindex")), "{plain:?}");
+    }
+
+    /// A Windows that Petribox installed has the virtio disk driver.
+    #[test]
+    fn the_windows_cpu_alone_keeps_the_virtio_disk() {
+        let f = VmFiles {
+            windows_cpu: true,
+            ..files()
+        };
+        let a = build_args(&q(), &spec(), &f, &tuning(), "t");
+        assert!(
+            a.iter().any(|x| x.starts_with("if=virtio,format=qcow2")),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x.contains("ide-hd")), "{a:?}");
+        assert!(has(&a, "-cpu", "host,-vmx,-xsave"), "{a:?}");
     }
 
     #[test]
@@ -959,6 +980,7 @@ mod tests {
             no_reboot: false,
             no_shutdown: false,
             windows_cpu: false,
+            sata_disk: false,
             old_pc: None,
             disk_first: false,
         };
@@ -1069,6 +1091,7 @@ mod tests {
             no_reboot: true,
             no_shutdown: false,
             windows_cpu: false,
+            sata_disk: false,
             old_pc: None,
             disk_first: false,
         };

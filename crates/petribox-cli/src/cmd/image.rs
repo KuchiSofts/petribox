@@ -10,7 +10,9 @@ use petribox_engine_qemu::image_custom::{self, CustomBuild};
 use petribox_engine_qemu::image_ubuntu::{
     BuildStage, UBUNTU_DISK_BUDGET, UBUNTU_IDLE_BUDGET_KB, UBUNTU_RELEASE, build_ubuntu,
 };
-use petribox_engine_qemu::image_windows::{LICENSE_NOTICE, build_windows11};
+use petribox_engine_qemu::image_windows::{
+    Answer, Edition, LICENSE_NOTICE, OwnWindows, Trim, build_own_windows, build_windows11,
+};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -53,7 +55,7 @@ pub enum Action {
         #[arg(long)]
         accept_license: bool,
         #[command(flatten)]
-        own: CustomFlags,
+        own: Box<CustomFlags>,
     },
     /// Show the images that are built
     List,
@@ -85,20 +87,100 @@ pub struct CustomFlags {
     /// For custom: the network during the install: internet, none or host
     #[arg(long)]
     net: Option<String>,
+    /// For custom with --kind windows: install Windows 10 or 11 with no
+    /// clicks and trim it, standard or super. Your product key, if any, is
+    /// read from the PETRIBOX_PRODUCT_KEY environment variable
+    #[arg(long)]
+    trim: Option<String>,
+    /// For --trim without a product key: pro (the default), education,
+    /// enterprise, or first for the ISO's first edition. Windows stays
+    /// unactivated until you activate it with your own license
+    #[arg(long)]
+    edition: Option<String>,
+    /// For --trim: the ISO's language, such as en-US (the default)
+    #[arg(long)]
+    language: Option<String>,
+}
+
+/// The environment variable a product key is read from, so that it is in
+/// no process list and no shell history.
+const PRODUCT_KEY_VAR: &str = "PETRIBOX_PRODUCT_KEY";
+
+/// What `petri image build custom` does.
+#[derive(Debug)]
+enum CustomJob {
+    /// Install by hand in the Petribox window.
+    Install(CustomBuild),
+    /// Install Windows with no clicks and trim it.
+    Trimmed(OwnWindows),
+}
+
+/// The job the flags ask for: `None` for a system Petribox builds. `key`
+/// is the user's product key, read only for a trimmed install.
+fn custom_job(os: GuestOs, flags: &CustomFlags, key: Option<String>) -> Result<Option<CustomJob>> {
+    let custom_only = flags.kind.is_some()
+        || flags.firmware.is_some()
+        || flags.disk.is_some()
+        || flags.net.is_some()
+        || flags.trim.is_some()
+        || flags.edition.is_some()
+        || flags.language.is_some();
+    if os != GuestOs::Custom && custom_only {
+        return Err(Error::config(
+            "custom",
+            "--kind, --firmware, --disk, --net, --trim, --edition and --language are only for custom",
+        ));
+    }
+    let Some(build) = custom_build(os, flags)? else {
+        return Ok(None);
+    };
+    let Some(trim) = &flags.trim else {
+        if flags.edition.is_some() || flags.language.is_some() {
+            return Err(Error::config(
+                "trim",
+                "--edition and --language are only for --trim",
+            ));
+        }
+        return Ok(Some(CustomJob::Install(build)));
+    };
+    let trim: Trim = trim
+        .parse()
+        .map_err(|()| Error::config("trim", "expected standard or super"))?;
+    if build.kind != SystemKind::Windows {
+        return Err(Error::config(
+            "trim",
+            "only Windows 10 and 11 are trimmed: add --kind windows",
+        ));
+    }
+    if build.firmware != "uefi" {
+        return Err(Error::config(
+            "firmware",
+            "a trimmed Windows always starts from uefi",
+        ));
+    }
+    if flags.net.is_some() {
+        return Err(Error::config(
+            "net",
+            "a trimmed Windows installs with no network",
+        ));
+    }
+    let edition: Edition = flags
+        .edition
+        .as_deref()
+        .unwrap_or("pro")
+        .parse()
+        .map_err(|()| Error::config("edition", "expected pro, education, enterprise or first"))?;
+    let language = flags.language.as_deref().unwrap_or("en-US");
+    let answer = Answer::new(edition, key, language, trim)?;
+    Ok(Some(CustomJob::Trimmed(OwnWindows {
+        iso: build.iso,
+        answer,
+        disk_size: build.disk_size,
+    })))
 }
 
 /// The install the flags ask for: `None` for a system Petribox builds.
 fn custom_build(os: GuestOs, flags: &CustomFlags) -> Result<Option<CustomBuild>> {
-    let custom_only = flags.kind.is_some()
-        || flags.firmware.is_some()
-        || flags.disk.is_some()
-        || flags.net.is_some();
-    if os != GuestOs::Custom && custom_only {
-        return Err(Error::config(
-            "custom",
-            "--kind, --firmware, --disk and --net are only for custom",
-        ));
-    }
     match (os, &flags.iso) {
         (GuestOs::Custom, None) => Err(Error::config(
             "iso",
@@ -173,8 +255,16 @@ pub fn run(args: &Args) -> Result<bool> {
             own,
         } => {
             let os = parse_os(os)?;
-            match custom_build(os, own)? {
-                Some(build) => build_custom(build, own.net.as_deref(), args.json),
+            let key = own
+                .trim
+                .as_ref()
+                .and_then(|_| std::env::var(PRODUCT_KEY_VAR).ok())
+                .filter(|key| !key.trim().is_empty());
+            match custom_job(os, own, key)? {
+                Some(CustomJob::Install(build)) => {
+                    build_custom(build, own.net.as_deref(), args.json)
+                }
+                Some(CustomJob::Trimmed(own)) => build_trimmed(&own, args.json, *quiet),
                 None => build(os, *accept_license, args.json, *quiet),
             }
         }
@@ -264,6 +354,7 @@ fn stage_title(os: GuestOs, stage: &BuildStage) -> &'static str {
         BuildStage::Download(..) if os == GuestOs::Windows11 => {
             "Downloading Windows 11 and its drivers"
         }
+        BuildStage::Download(..) if os == GuestOs::Custom => "Downloading the Windows drivers",
         BuildStage::Download(..) => {
             const { assert!(matches!(UBUNTU_RELEASE.as_bytes(), b"26.04")) };
             "Downloading Ubuntu 26.04"
@@ -463,6 +554,44 @@ fn build_custom(build: CustomBuild, net: Option<&str>, json: bool) -> Result<boo
     Ok(true)
 }
 
+/// Installs and trims the user's own Windows into the `custom` image.
+fn build_trimmed(own: &OwnWindows, json: bool, quiet: bool) -> Result<bool> {
+    let paths = data_paths()?;
+    paths.create_root()?;
+    check_not_built(&paths, GuestOs::Custom)?;
+    let engine = engine(&paths)?;
+    let mut progress = Progress::new(GuestOs::Custom, quiet || json);
+    if !json && !quiet {
+        output::say(
+            "Installing and trimming your Windows. This takes about an hour. Ctrl+C stops it.\n",
+        );
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
+        .map_err(|e| Error::io("setting up Ctrl+C", std::io::Error::other(e)))?;
+    let built = build_own_windows(
+        &engine.install,
+        &engine.tuning,
+        &paths,
+        own,
+        &mut |stage| progress.show(&stage),
+        &cancel,
+    );
+    progress.end_line();
+    let image = built?;
+    if json {
+        output::print_json(&result_json(&image));
+    } else {
+        output::say(&format!(
+            "Your Windows ({}) is ready, {} on disk. Start it with `petri run custom`.\n",
+            image.release,
+            gb(image.disk_bytes)
+        ));
+    }
+    Ok(true)
+}
+
 fn build(os: GuestOs, accept_license: bool, json: bool, quiet: bool) -> Result<bool> {
     let (minutes, builder): (&str, BuildFn) = match os {
         GuestOs::Ubuntu => ("5 to 15 minutes", build_ubuntu),
@@ -619,15 +748,109 @@ mod tests {
             firmware: None,
             disk: None,
             net: None,
+            trim: None,
+            edition: None,
+            language: None,
+        }
+    }
+
+    fn custom_build_for_test(os: GuestOs, flags: &CustomFlags) -> Result<Option<CustomBuild>> {
+        custom_job(os, flags, None).map(|job| match job {
+            Some(CustomJob::Install(build)) => Some(build),
+            Some(CustomJob::Trimmed(_)) => panic!("not trimmed here"),
+            None => None,
+        })
+    }
+
+    fn job(flags: &CustomFlags, key: Option<&str>) -> Result<Option<CustomJob>> {
+        custom_job(GuestOs::Custom, flags, key.map(str::to_string))
+    }
+
+    fn trimmed(flags: &CustomFlags, key: Option<&str>) -> OwnWindows {
+        match job(flags, key).unwrap() {
+            Some(CustomJob::Trimmed(own)) => own,
+            other => panic!("{other:?}"),
         }
     }
 
     #[test]
+    fn your_windows_can_be_trimmed() {
+        let mut flags = own(Some("D:/isos/win11.iso"));
+        flags.kind = Some("windows".into());
+        flags.trim = Some("super".into());
+        let own = trimmed(&flags, None);
+        assert_eq!(own.answer.trim, Trim::Super);
+        assert_eq!(own.disk_size, "64G");
+        assert!(
+            format!("{:?}", own.answer).contains("Pro"),
+            "Pro is the default edition"
+        );
+        flags.edition = Some("first".into());
+        flags.language = Some("de-DE".into());
+        let own = trimmed(&flags, None);
+        assert!(format!("{:?}", own.answer).contains("First"));
+        assert!(format!("{:?}", own.answer).contains("de-DE"));
+    }
+
+    #[test]
+    fn your_key_comes_from_the_environment_and_is_checked() {
+        let mut flags = own(Some("a.iso"));
+        flags.kind = Some("windows".into());
+        flags.trim = Some("standard".into());
+        trimmed(
+            &flags,
+            Some(&["ABCDE", "FGHIJ", "KLMNO", "PQRST", "UVW12"].join("-")),
+        );
+        let error = job(&flags, Some("not a key")).unwrap_err();
+        assert!(error.to_string().contains("product key"), "{error}");
+        // Without --trim the key is not used, so it is not asked for.
+        flags.trim = None;
+        assert!(matches!(
+            job(&flags, Some("not a key")).unwrap(),
+            Some(CustomJob::Install(_))
+        ));
+    }
+
+    #[test]
+    fn only_windows_is_trimmed() {
+        for kind in ["other", "windows-7", "windows-xp"] {
+            let mut flags = own(Some("a.iso"));
+            flags.kind = Some(kind.into());
+            flags.trim = Some("super".into());
+            let error = job(&flags, None).unwrap_err();
+            assert!(
+                error.to_string().contains("--kind windows"),
+                "{kind}: {error}"
+            );
+        }
+        let mut flags = own(Some("a.iso"));
+        flags.kind = Some("windows".into());
+        flags.trim = Some("everything".into());
+        assert!(job(&flags, None).is_err());
+        for set in [
+            |f: &mut CustomFlags| f.edition = Some("pro".into()),
+            |f: &mut CustomFlags| f.language = Some("en-US".into()),
+        ] {
+            let mut flags = own(Some("a.iso"));
+            flags.kind = Some("windows".into());
+            set(&mut flags);
+            let error = job(&flags, None).unwrap_err();
+            assert!(error.to_string().contains("--trim"), "{error}");
+        }
+        let mut flags = own(Some("a.iso"));
+        flags.kind = Some("windows".into());
+        flags.trim = Some("super".into());
+        flags.firmware = Some("bios".into());
+        let error = job(&flags, None).unwrap_err();
+        assert!(error.to_string().contains("uefi"), "{error}");
+    }
+
+    #[test]
     fn custom_needs_an_iso() {
-        let error = custom_build(GuestOs::Custom, &own(None)).unwrap_err();
+        let error = custom_build_for_test(GuestOs::Custom, &own(None)).unwrap_err();
         assert_eq!(error.code(), "config");
         assert!(error.to_string().contains("--iso"), "{error}");
-        let build = custom_build(GuestOs::Custom, &own(Some("C:/isos/a.iso")))
+        let build = custom_build_for_test(GuestOs::Custom, &own(Some("C:/isos/a.iso")))
             .unwrap()
             .unwrap();
         assert_eq!(build.iso, PathBuf::from("C:/isos/a.iso"));
@@ -640,8 +863,12 @@ mod tests {
 
     #[test]
     fn only_custom_takes_an_iso() {
-        assert!(custom_build(GuestOs::Ubuntu, &own(None)).unwrap().is_none());
-        let error = custom_build(GuestOs::Windows11, &own(Some("a.iso"))).unwrap_err();
+        assert!(
+            custom_build_for_test(GuestOs::Ubuntu, &own(None))
+                .unwrap()
+                .is_none()
+        );
+        let error = custom_build_for_test(GuestOs::Windows11, &own(Some("a.iso"))).unwrap_err();
         assert!(error.to_string().contains("custom"), "{error}");
         for set in [
             |f: &mut CustomFlags| f.kind = Some("windows".into()),
@@ -651,7 +878,7 @@ mod tests {
         ] {
             let mut flags = own(None);
             set(&mut flags);
-            let error = custom_build(GuestOs::Ubuntu, &flags).unwrap_err();
+            let error = custom_build_for_test(GuestOs::Ubuntu, &flags).unwrap_err();
             assert!(error.to_string().contains("only for custom"), "{error}");
         }
     }
@@ -661,7 +888,7 @@ mod tests {
         let with = |f: fn(&mut CustomFlags)| {
             let mut flags = own(Some("a.iso"));
             f(&mut flags);
-            custom_build(GuestOs::Custom, &flags)
+            custom_build_for_test(GuestOs::Custom, &flags)
         };
         assert!(with(|f| f.kind = Some("linux".into())).is_err());
         assert!(with(|f| f.firmware = Some("coreboot".into())).is_err());
@@ -670,7 +897,10 @@ mod tests {
         ] {
             let mut flags = own(Some("a.iso"));
             flags.disk = Some(bad.into());
-            assert!(custom_build(GuestOs::Custom, &flags).is_err(), "{bad}");
+            assert!(
+                custom_build_for_test(GuestOs::Custom, &flags).is_err(),
+                "{bad}"
+            );
         }
         let windows = with(|f| {
             f.kind = Some("windows".into());
@@ -690,22 +920,26 @@ mod tests {
     fn windows_7_starts_from_bios() {
         let mut flags = own(Some("a.iso"));
         flags.kind = Some("windows-7".into());
-        let seven = custom_build(GuestOs::Custom, &flags).unwrap().unwrap();
+        let seven = custom_build_for_test(GuestOs::Custom, &flags)
+            .unwrap()
+            .unwrap();
         assert_eq!(seven.kind, SystemKind::Windows7);
         assert_eq!(seven.firmware, "bios");
         flags.firmware = Some("uefi".into());
-        assert!(custom_build(GuestOs::Custom, &flags).is_err());
+        assert!(custom_build_for_test(GuestOs::Custom, &flags).is_err());
     }
 
     #[test]
     fn windows_xp_starts_from_bios() {
         let mut flags = own(Some("a.iso"));
         flags.kind = Some("windows-xp".into());
-        let xp = custom_build(GuestOs::Custom, &flags).unwrap().unwrap();
+        let xp = custom_build_for_test(GuestOs::Custom, &flags)
+            .unwrap()
+            .unwrap();
         assert_eq!(xp.kind, SystemKind::WindowsXp);
         assert_eq!(xp.firmware, "bios");
         flags.firmware = Some("uefi".into());
-        let error = custom_build(GuestOs::Custom, &flags).unwrap_err();
+        let error = custom_build_for_test(GuestOs::Custom, &flags).unwrap_err();
         assert!(error.to_string().contains("bios"), "{error}");
     }
 

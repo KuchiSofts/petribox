@@ -93,6 +93,17 @@ pub fn load_manifest(paths: &DataPaths, os: GuestOs) -> Result<Option<ImageManif
     read_json(&paths.image_dir(os).join(MANIFEST_FILE))
 }
 
+/// Whether sandboxes of `os` have the Petribox agent. Every system Petribox
+/// builds has it; the user's own system has it only when Petribox installed
+/// it, as for a trimmed Windows.
+pub fn has_agent(paths: &DataPaths, os: GuestOs) -> bool {
+    os != GuestOs::Custom
+        || load_manifest(paths, os)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.agent.is_some())
+}
+
 pub fn list_images(paths: &DataPaths) -> Result<Vec<ImageManifest>> {
     let mut images = Vec::new();
     for os in GuestOs::ALL {
@@ -418,6 +429,28 @@ mod tests {
             root: dir.path().into(),
         };
         (dir, paths)
+    }
+
+    #[test]
+    fn a_custom_image_has_the_agent_only_when_petribox_put_it_there() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: d.path().to_path_buf(),
+        };
+        assert!(has_agent(&paths, GuestOs::Ubuntu));
+        assert!(!has_agent(&paths, GuestOs::Custom), "no image yet");
+        let mut custom = manifest();
+        custom.os = GuestOs::Custom;
+        fs::create_dir_all(paths.image_dir(GuestOs::Custom)).unwrap();
+        let mut partial = PartialImage::new(&paths.image_dir(GuestOs::Custom));
+        partial.track(&paths.image_dir(GuestOs::Custom).join("x"));
+        partial.commit(&custom).unwrap();
+        assert!(!has_agent(&paths, GuestOs::Custom), "installed by hand");
+        custom.agent = Some(1);
+        PartialImage::new(&paths.image_dir(GuestOs::Custom))
+            .commit(&custom)
+            .unwrap();
+        assert!(has_agent(&paths, GuestOs::Custom), "a trimmed Windows");
     }
 
     fn manifest() -> ImageManifest {
