@@ -375,13 +375,12 @@ impl Picker {
 
                         ui.label(RichText::new("Pick a system").size(22.0).strong());
                         ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(
-                                "Each sandbox starts clean and is deleted when you close it.",
-                            )
-                            .size(13.0)
-                            .color(p.text_muted),
-                        );
+                        let lifetime = if self.keep_files {
+                            "This sandbox keeps its files when you close it."
+                        } else {
+                            "Each sandbox starts clean and is deleted when you close it."
+                        };
+                        ui.label(RichText::new(lifetime).size(13.0).color(p.text_muted));
                         ui.add_space(14.0);
 
                         // Responsive card grid.
@@ -409,16 +408,18 @@ impl Picker {
                                 );
                                 for &i in &later {
                                     let card = &self.cards[i];
-                                    let hint = match (card.note, card.issue) {
-                                        (Some(note), Some(n)) => {
-                                            format!("{note}. Follow issue #{n}.")
+                                    let hint = card
+                                        .issue
+                                        .map(|n| format!("Follow issue #{n}."))
+                                        .unwrap_or_default();
+                                    let name = match card.note {
+                                        Some(note) => {
+                                            format!("{} ({})", card.title, note.to_lowercase())
                                         }
-                                        (None, Some(n)) => format!("Follow issue #{n}."),
-                                        (Some(note), None) => note.to_string(),
-                                        (None, None) => String::new(),
+                                        None => card.title.to_string(),
                                     };
-                                    let link = ui
-                                        .link(RichText::new(card.title).size(12.5).color(p.accent));
+                                    let link =
+                                        ui.link(RichText::new(name).size(12.5).color(p.accent));
                                     let link = if hint.is_empty() {
                                         link
                                     } else {
@@ -704,10 +705,18 @@ impl Picker {
                             .strong()
                             .size(16.0)
                             .color(if coming_soon { p.text_muted } else { p.text });
-                        if ui
-                            .add(egui::Label::new(title).sense(egui::Sense::click()))
-                            .clicked()
-                        {
+                        let title_resp =
+                            ui.add(egui::Label::new(title).sense(egui::Sense::click()));
+                        // Read out as a choice with its selected state.
+                        title_resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                true,
+                                selected,
+                                card.title,
+                            )
+                        });
+                        if title_resp.clicked() {
                             picked = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2544,12 +2553,36 @@ mod tests {
         let mut h = harness(picker(ready_ubuntu()));
         // One quiet line, not cards.
         h.get_by_label("Coming later:");
-        h.get_by_label("Windows XP").click();
+        h.get_by_label("Windows XP (your own media)").click();
         h.run();
         assert_eq!(h.state().2, Some(Action::OpenIssue(5)));
         h.get_by_label("Android").click();
         h.run();
         assert_eq!(h.state().2, Some(Action::OpenIssue(7)));
+    }
+
+    #[test]
+    fn a_screen_reader_hears_which_system_is_selected() {
+        use egui::accesskit::Toggled;
+        // egui reports a chosen item as toggled, as for selectable labels.
+        let h = harness(picker(ready_ubuntu()));
+        assert_eq!(
+            h.get_by_label("Ubuntu 26.04").accesskit_node().toggled(),
+            Some(Toggled::True)
+        );
+        assert_eq!(
+            h.get_by_label("Windows 11").accesskit_node().toggled(),
+            Some(Toggled::False)
+        );
+    }
+
+    #[test]
+    fn the_heading_does_not_promise_a_deletion_when_files_are_kept() {
+        harness(picker(ready_ubuntu()))
+            .get_by_label("Each sandbox starts clean and is deleted when you close it.");
+        let mut p = picker(ready_ubuntu());
+        p.keep_files = true;
+        harness(p).get_by_label("This sandbox keeps its files when you close it.");
     }
 
     #[test]
