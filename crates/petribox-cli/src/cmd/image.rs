@@ -375,13 +375,12 @@ fn detail(stage: &BuildStage) -> Option<String> {
         BuildStage::Install {
             elapsed_s,
             last_line,
+            fraction,
         } => {
-            let minutes = elapsed_s / 60;
-            Some(if last_line.is_empty() {
-                format!("{minutes} min")
-            } else {
-                format!("{minutes} min, {last_line}")
-            })
+            let mut parts = vec![format!("{} min", elapsed_s / 60)];
+            parts.extend(fraction.map(|f| format!("{}%", (f * 100.0) as u32)));
+            parts.extend((!last_line.is_empty()).then(|| last_line.clone()));
+            Some(parts.join(", "))
         }
         BuildStage::Settle | BuildStage::Seal => None,
     }
@@ -987,6 +986,7 @@ mod tests {
         let install = BuildStage::Install {
             elapsed_s: 185,
             last_line: "Setting up gdm3".into(),
+            fraction: None,
         };
         assert_eq!(
             stage_title(GuestOs::Ubuntu, &install),
@@ -996,8 +996,18 @@ mod tests {
         let quiet = BuildStage::Install {
             elapsed_s: 59,
             last_line: String::new(),
+            fraction: None,
         };
         assert_eq!(detail(&quiet).as_deref(), Some("0 min"));
+        let windows = BuildStage::Install {
+            elapsed_s: 300,
+            last_line: "PETRI-STEP trim".into(),
+            fraction: Some(0.857),
+        };
+        assert_eq!(
+            detail(&windows).as_deref(),
+            Some("5 min, 85%, PETRI-STEP trim")
+        );
 
         assert_eq!(
             stage_title(GuestOs::Ubuntu, &BuildStage::Settle),

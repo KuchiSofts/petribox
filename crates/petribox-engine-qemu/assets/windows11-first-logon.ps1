@@ -134,6 +134,24 @@ try {
         Set-Policy 'Edge' 'HideFirstRunExperience' 1
         Set-Policy 'Edge' 'StartupBoostEnabled' 0
         Set-Policy 'Edge' 'BackgroundModeEnabled' 0
+        Set-Policy 'Windows\AppPrivacy' 'LetAppsRunInBackground' 2
+        # A quick desktop over the sandbox screen: no animations or
+        # transparency, no wait before startup apps, full power.
+        $user = 'HKCU:\Software\Microsoft\Windows\CurrentVersion'
+        foreach ($key in "$user\Explorer\VisualEffects", "$user\Themes\Personalize",
+            "$user\Explorer\Advanced", "$user\Explorer\Serialize",
+            'HKCU:\Control Panel\Desktop\WindowMetrics') {
+            New-Item $key -Force | Out-Null
+        }
+        Set-ItemProperty "$user\Explorer\VisualEffects" VisualFXSetting 2 -Type DWord
+        Set-ItemProperty "$user\Themes\Personalize" EnableTransparency 0 -Type DWord
+        Set-ItemProperty "$user\Explorer\Advanced" TaskbarAnimations 0 -Type DWord
+        Set-ItemProperty "$user\Explorer\Serialize" StartupDelayInMSec 0 -Type DWord
+        Set-ItemProperty 'HKCU:\Control Panel\Desktop\WindowMetrics' MinAnimate '0'
+        Set-ItemProperty 'HKCU:\Control Panel\Desktop' MenuShowDelay '0'
+        Set-ItemProperty 'HKCU:\Control Panel\Desktop' UserPreferencesMask `
+            ([byte[]](0x90, 0x12, 0x03, 0x80, 0x10, 0x00, 0x00, 0x00)) -Type Binary
+        & powercfg.exe /setactive SCHEME_MIN | Out-Null
         # Services that only collect data, push messages or serve hardware a
         # sandbox does not have. A service missing on this build is skipped.
         foreach ($service in 'DiagTrack', 'dmwappushservice', 'WerSvc', 'MapsBroker', 'lfsvc',

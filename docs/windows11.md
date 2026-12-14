@@ -52,7 +52,9 @@ Only documented policies, set under `HKLM\SOFTWARE\Policies\Microsoft`:
 - Windows Update off (policies, and the service disabled); rebuild the image to update;
 - Delivery Optimization off, and Defender sends no samples.
 
-Search indexing is turned off, and inbox Store apps are removed except the Store, Calculator, Notepad, Paint, Photos, Terminal and Windows Security. Defender's real-time protection stays on.
+Search indexing is turned off, and inbox Store apps are removed except the Store, Calculator, Notepad, Terminal and Windows Security. Defender's real-time protection stays on.
+
+The image gets the Super level of [your own Windows](own-iso.md#trim-your-windows-10-or-11) too: telemetry services and tasks, Copilot, Recall, Widgets, Game DVR, the advertising ID, activity history, error reporting and location are off, there is no hibernation file, Paint and Photos are removed and the component store is cleaned up. For a quick desktop over the sandbox screen it also turns off animations and transparency, lets no app run in the background, starts sign-in apps with no delay and uses the high performance power plan. Edge stays as the browser.
 
 ## Inside the sandbox
 

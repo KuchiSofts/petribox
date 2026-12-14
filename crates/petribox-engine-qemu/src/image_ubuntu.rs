@@ -65,8 +65,13 @@ const BUILD_LOCK: &str = "the ubuntu image (a build of it is running)";
 pub enum BuildStage {
     /// Bytes received so far, and the full size when the server gave it.
     Download(u64, Option<u64>),
-    /// The system installs itself. `last_line` is what its console shows.
-    Install { elapsed_s: u64, last_line: String },
+    /// The system installs itself. `last_line` is what its console shows,
+    /// and `fraction` how far along it is, from 0 to 1, when that can be told.
+    Install {
+        elapsed_s: u64,
+        last_line: String,
+        fraction: Option<f32>,
+    },
     /// The new system starts once, and its memory use is measured.
     Settle,
     /// The disk is packed into the image file.
@@ -364,6 +369,7 @@ fn watch_install(
             progress(BuildStage::Install {
                 elapsed_s: began.elapsed().as_secs(),
                 last_line: last_console_line(&read_tail(serial)),
+                fraction: None,
             });
         }
         vm.guest_line();
@@ -772,6 +778,7 @@ mod tests {
         let install = BuildStage::Install {
             elapsed_s: 0,
             last_line: String::new(),
+            fraction: None,
         };
         assert_eq!(install.expected(), Some((240, 600)));
         assert_eq!(BuildStage::Settle.expected(), Some((30, 120)));

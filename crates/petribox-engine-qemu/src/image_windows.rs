@@ -186,7 +186,7 @@ impl Answer {
             edition: Edition::First,
             key: None,
             language: "en-US".into(),
-            trim: Trim::Standard,
+            trim: Trim::Super,
         }
     }
 
@@ -476,13 +476,43 @@ fn watch_install(
                      its messages are in qemu.log"
                 )));
             }
+            let tail = read_tail(serial);
+            let written = phase.disk.as_deref().map_or(0, file_size);
+            let fraction = install_fraction(written, &String::from_utf8_lossy(&tail));
             progress(BuildStage::Install {
                 elapsed_s: phase.began.elapsed().as_secs(),
-                last_line: last_console_line(&read_tail(serial)),
+                last_line: last_console_line(&tail),
+                fraction: Some(fraction.max(phase_floor(phase))),
             });
         }
         vm.guest_line();
     }
+}
+
+/// About how much a finished Windows install has written to its new disk.
+const INSTALLED_BYTES: u64 = 10_000_000_000;
+
+/// How far a Windows install is, from 0 to 1: setup filling the disk is the
+/// first 70%, then each step first logon reports.
+fn install_fraction(disk_bytes: u64, console: &str) -> f32 {
+    let copied = (disk_bytes as f32 / INSTALLED_BYTES as f32).min(1.0) * 0.7;
+    let step = [
+        ("PETRI-STEP drivers", 0.75),
+        ("PETRI-STEP agent", 0.8),
+        ("PETRI-STEP trim", 0.85),
+        ("PETRI-STEP cleanup", 0.93),
+    ]
+    .iter()
+    .filter(|(marker, _)| console.contains(marker))
+    .map(|(_, at)| *at)
+    .fold(0.0, f32::max);
+    copied.max(step).min(0.99)
+}
+
+/// Later starts are past setup's copy, which the disk size alone does not
+/// show once Windows reuses space.
+fn phase_floor(phase: &Phase) -> f32 {
+    if phase.first { 0.0 } else { 0.7 }
 }
 
 /// The files a Windows build makes in the image folder.
@@ -844,7 +874,7 @@ mod tests {
         assert!(xml.contains("<Key>/IMAGE/INDEX</Key>") && xml.contains("<Value>1</Value>"));
         assert!(!xml.contains("<ProductKey>"));
         assert!(xml.contains("<UILanguage>en-US</UILanguage>"));
-        assert!(xml.contains("-Trim standard"));
+        assert!(xml.contains("-Trim super"));
     }
 
     #[test]
@@ -948,6 +978,34 @@ mod tests {
         .to_string();
         assert!(error.contains("wrote nothing to the disk"), "{error}");
         assert!(error.contains("edition"), "{error}");
+    }
+
+    /// The evaluation image is for fast throwaway sandboxes, so it gets the
+    /// full trim, and Super makes the desktop quick over the sandbox screen.
+    #[test]
+    fn the_evaluation_image_is_trimmed_super_and_fast() {
+        assert_eq!(Answer::evaluation().trim, Trim::Super);
+        for setting in [
+            "VisualFXSetting",
+            "EnableTransparency",
+            "LetAppsRunInBackground",
+            "StartupDelayInMSec",
+            "SCHEME_MIN",
+        ] {
+            assert!(FIRST_LOGON.contains(setting), "{setting}");
+        }
+    }
+
+    #[test]
+    fn the_install_shows_how_far_it_is() {
+        assert_eq!(install_fraction(0, ""), 0.0);
+        assert!((install_fraction(INSTALLED_BYTES / 2, "") - 0.35).abs() < 0.01);
+        assert!((install_fraction(INSTALLED_BYTES * 2, "") - 0.7).abs() < 0.01);
+        let trim = "PETRI-STEP drivers\nPETRI-STEP agent\nPETRI-STEP trim super\n";
+        assert!((install_fraction(INSTALLED_BYTES, trim) - 0.85).abs() < 0.01);
+        // Never 100% before the build really ends.
+        let all = "PETRI-STEP cleanup\n";
+        assert!(install_fraction(u64::MAX, all) < 1.0);
     }
 
     #[test]
