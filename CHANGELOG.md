@@ -10,7 +10,7 @@ The first version: Ubuntu sandboxes on Windows 11, in the Petribox window.
 
 ### Added
 
-- Your own Windows 7 media: `--kind windows-7`, or "Windows 7" in the app,
+- Your own Windows 7 media: `--kind windows-7`, or "Windows 7 or Vista" in the app,
   installs on an old PC's hardware with a network card and display Windows 7
   has drivers for. Not yet tested with real Windows 7 media.
 - Your own Windows XP media: `--kind windows-xp`, or "Windows XP or older" in
