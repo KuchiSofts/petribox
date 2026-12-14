@@ -8,10 +8,24 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The install stage of a Windows build shows how far it is, in the app's
+  progress bar and in `petri image build`: setup filling the disk, then
+  each step of the first sign-in.
+- A download that drops part way asks for the rest instead of starting
+  over, up to five times, and the whole file is still checked.
+- The Windows 11 image is trimmed to Super, and Super makes the desktop
+  quicker: no animations or transparency, no background apps, no delay for
+  sign-in apps, and the high performance power plan. Rebuild the image to
+  get it.
 - One click from choosing a system to using it: on a system that is not set
   up yet, the main button reads "Set up and start". It downloads and builds
   the system, then opens the sandbox by itself. The Windows 11 license is
   still shown first, and Enter never starts a download.
+
+### Fixed
+
+- The check that the Windows hypervisor works no longer leaves a paused
+  QEMU running when Petribox closes during it.
 
 ## [0.1.0] - 2026-12-14
 

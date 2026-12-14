@@ -5,7 +5,7 @@
 use crate::{Error, Result};
 use sha2::{Digest as _, Sha256, Sha512};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -147,6 +147,20 @@ pub fn download_verified_until(
     result
 }
 
+/// How many times a dropped download asks again for the rest.
+const RETRIES: u32 = 5;
+#[cfg(not(test))]
+const RETRY_PAUSE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const RETRY_PAUSE: Duration = Duration::ZERO;
+
+/// The first byte a `Content-Range: bytes <first>-<last>/<size>` answer holds.
+fn range_start(response: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    let value = response.headers().get("content-range")?.to_str().ok()?;
+    let range = value.trim().strip_prefix("bytes ")?;
+    range.split('-').next()?.trim().parse().ok()
+}
+
 fn download_to(
     url: &str,
     digest: &Digest,
@@ -157,32 +171,72 @@ fn download_to(
 ) -> Result<()> {
     let context = format!("downloading {name}");
     let fail = |e: io::Error| Error::io(context.as_str(), e);
-    let mut response = agent(url)
-        .get(url)
-        .call()
-        .map_err(|e| request_error(&context, e))?;
-    let total = response.body().content_length();
-    let mut reader = response.body_mut().as_reader();
     let mut file = File::create(partial).map_err(fail)?;
     let mut hasher = digest.hasher();
     let mut buffer = vec![0u8; CHUNK];
     let mut done: u64 = 0;
+    let mut total: Option<u64> = None;
+    let mut retries = 0;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
         }
-        let read = reader.read(&mut buffer).map_err(fail)?;
-        if read == 0 {
-            break;
+        let mut request = agent(url).get(url);
+        if done > 0 {
+            request = request.header("Range", format!("bytes={done}-"));
         }
-        file.write_all(&buffer[..read]).map_err(fail)?;
-        hasher.update(&buffer[..read]);
-        done += read as u64;
-        progress(done, total);
-    }
-    if total.is_some_and(|total| done != total) {
-        let reason = "the connection closed before the end of the file";
-        return Err(fail(io::Error::new(io::ErrorKind::UnexpectedEof, reason)));
+        let mut response = match request.call() {
+            Ok(response) => response,
+            Err(_) if done > 0 && retries < RETRIES => {
+                retries += 1;
+                std::thread::sleep(RETRY_PAUSE);
+                continue;
+            }
+            Err(e) => return Err(request_error(&context, e)),
+        };
+        let resumed =
+            done > 0 && response.status().as_u16() == 206 && range_start(&response) == Some(done);
+        if !resumed {
+            // A first answer, or a server that sends the whole file again.
+            if done > 0 {
+                file.set_len(0).map_err(fail)?;
+                file.seek(io::SeekFrom::Start(0)).map_err(fail)?;
+                hasher = digest.hasher();
+                done = 0;
+            }
+            total = response.body().content_length();
+        }
+        let mut reader = response.body_mut().as_reader();
+        let cut = loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(Error::Cancelled);
+            }
+            let read = match reader.read(&mut buffer) {
+                Ok(read) => read,
+                Err(e) => break Some(e),
+            };
+            if read == 0 {
+                break None;
+            }
+            file.write_all(&buffer[..read]).map_err(fail)?;
+            hasher.update(&buffer[..read]);
+            done += read as u64;
+            progress(done, total);
+        };
+        let cut = cut.or_else(|| {
+            total.is_some_and(|total| done != total).then(|| {
+                let reason = "the connection closed before the end of the file";
+                io::Error::new(io::ErrorKind::UnexpectedEof, reason)
+            })
+        });
+        match cut {
+            None => break,
+            Some(_) if retries < RETRIES => {
+                retries += 1;
+                std::thread::sleep(RETRY_PAUSE);
+            }
+            Some(e) => return Err(fail(e)),
+        }
     }
     file.sync_all().map_err(fail)?;
     drop(file);
@@ -373,6 +427,70 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert!(download_verified(&url, &good(), &d.path().join("f"), &mut |_, _| {}).is_err());
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+
+    /// Sends half of `BODY` and drops the connection, then answers a range
+    /// request with the rest, as large file servers do.
+    fn serve_cut_then_rest() -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/f", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (hit_count, seen) = (hits.clone(), requests.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                hit_count.fetch_add(1, Ordering::SeqCst);
+                let head = String::from_utf8_lossy(&head).to_lowercase();
+                seen.lock().unwrap().push(head.clone());
+                let half = BODY.len() / 2;
+                if head.contains(&format!("range: bytes={half}-")) {
+                    let rest = &BODY[half..];
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {half}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len() - 1,
+                        BODY.len(),
+                        rest.len()
+                    );
+                    let _ = stream.write_all(rest);
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        BODY.len()
+                    );
+                    let _ = stream.write_all(&BODY[..half]);
+                }
+            }
+        });
+        Server {
+            url,
+            hits,
+            requests,
+        }
+    }
+
+    /// A dropped connection costs nothing already received: the rest is
+    /// asked for and the file is still checked as a whole.
+    #[test]
+    fn a_dropped_download_carries_on_where_it_stopped() {
+        let server = serve_cut_then_rest();
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("f");
+        download_verified(&server.url, &good(), &dest, &mut |_, _| {}).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), BODY);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+        let requests = server.requests.lock().unwrap();
+        assert!(requests[1].contains(&format!("range: bytes={}-", BODY.len() / 2)));
     }
 
     #[test]

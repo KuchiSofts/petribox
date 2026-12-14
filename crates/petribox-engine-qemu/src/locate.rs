@@ -190,6 +190,11 @@ pub fn check_whpx(q: &QemuInstall) -> Whpx {
         Ok(child) => child,
         Err(error) => return Whpx::Failed(error.to_string()),
     };
+    // The check ends with this program: a Petribox closed during these
+    // seconds left a paused QEMU running for good.
+    let _job = os::KillOnDropJob::new()
+        .and_then(|job| job.assign(&child).map(|()| job))
+        .ok();
     let deadline = Instant::now() + WHPX_PROBE_TIME;
     while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
         sleep(WHPX_POLL);

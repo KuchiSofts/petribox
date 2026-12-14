@@ -580,7 +580,11 @@ pub fn describe_for(os: GuestOs, stage: &BuildStage) -> (&'static str, String, O
             };
             (title, detail, fraction)
         }
-        BuildStage::Install { last_line, .. } => ("Installing the system", last_line.clone(), None),
+        BuildStage::Install {
+            last_line,
+            fraction,
+            ..
+        } => ("Installing the system", last_line.clone(), *fraction),
         BuildStage::Settle => ("Starting it once to measure it", String::new(), None),
         BuildStage::Seal => ("Packing the image", String::new(), None),
     }
@@ -681,11 +685,13 @@ mod tests {
             &BuildStage::Install {
                 elapsed_s: 300,
                 last_line: "PETRI-STEP drivers".into(),
+                fraction: Some(0.75),
             },
         );
         assert_eq!(stage, "Installing the system");
         assert_eq!(detail, "PETRI-STEP drivers");
-        assert_eq!(frac, None);
+        // The card draws a bar for the install too.
+        assert_eq!(frac, Some(0.75));
     }
 
     #[test]
