@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="960" height="420" rx="14" fill="#111318"/>
+<text x="20" y="44" fill="#e6e8ec" font-size="22" font-weight="600">Roadmap</text>
+<text x="940" y="44" fill="#8c929c" font-size="14" text-anchor="end">December 2026</text>
+<rect x="20" y="66" width="296" height="334" rx="10" fill="#1a1d24" stroke="#2a2e37"/>
+<rect x="20" y="66" width="296" height="4" rx="2" fill="#14b8a6"/>
+<text x="38" y="102" fill="#14b8a6" font-size="16" font-weight="600">Shipped in 0.1.0</text>
+<path d="M40 131 l4 4 l8 -9" stroke="#14b8a6" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="62" y="136" fill="#d4d7dd" font-size="14.5">Ubuntu 26.04 sandboxes</text>
+<path d="M40 162 l4 4 l8 -9" stroke="#14b8a6" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="62" y="167" fill="#d4d7dd" font-size="14.5">The Petribox app</text>
+<path d="M40 193 l4 4 l8 -9" stroke="#14b8a6" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="62" y="198" fill="#d4d7dd" font-size="14.5">Windows 11 evaluation</text>
+<path d="M40 224 l4 4 l8 -9" stroke="#14b8a6" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="62" y="229" fill="#d4d7dd" font-size="14.5">Your own ISO, any system</text>
+<path d="M40 255 l4 4 l8 -9" stroke="#14b8a6" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="62" y="260" fill="#d4d7dd" font-size="14.5">Windows 10/11 trimmed for you</text>
+<path d="M40 286 l4 4 l8 -9" stroke="#14b8a6" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="62" y="291" fill="#d4d7dd" font-size="14.5">Windows 7 and XP hardware</text>
+<path d="M40 317 l4 4 l8 -9" stroke="#14b8a6" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="62" y="322" fill="#d4d7dd" font-size="14.5">exec, watch, copy in and out</text>
+<path d="M40 348 l4 4 l8 -9" stroke="#14b8a6" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="62" y="353" fill="#d4d7dd" font-size="14.5">Internet-only network</text>
+<path d="M40 379 l4 4 l8 -9" stroke="#14b8a6" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="62" y="384" fill="#d4d7dd" font-size="14.5">petri update, attested builds</text>
+<rect x="332" y="66" width="296" height="334" rx="10" fill="#1a1d24" stroke="#2a2e37"/>
+<rect x="332" y="66" width="296" height="4" rx="2" fill="#f59e0b"/>
+<text x="350" y="102" fill="#f59e0b" font-size="16" font-weight="600">Next</text>
+<circle cx="357" cy="131" r="4.5" fill="none" stroke="#f59e0b" stroke-width="2"/>
+<text x="374" y="136" fill="#d4d7dd" font-size="14.5">Windows Server 2025 evaluation</text>
+<circle cx="357" cy="162" r="4.5" fill="none" stroke="#f59e0b" stroke-width="2"/>
+<text x="374" y="167" fill="#d4d7dd" font-size="14.5">Debian, Fedora and Alpine</text>
+<circle cx="357" cy="193" r="4.5" fill="none" stroke="#f59e0b" stroke-width="2"/>
+<text x="374" y="198" fill="#d4d7dd" font-size="14.5">Right clock in Windows (#54)</text>
+<circle cx="357" cy="224" r="4.5" fill="none" stroke="#f59e0b" stroke-width="2"/>
+<text x="374" y="229" fill="#d4d7dd" font-size="14.5">Scrolling install dialog (#56)</text>
+<circle cx="357" cy="255" r="4.5" fill="none" stroke="#f59e0b" stroke-width="2"/>
+<text x="374" y="260" fill="#d4d7dd" font-size="14.5">Windows 7 and XP real-media tests</text>
+<rect x="644" y="66" width="296" height="334" rx="10" fill="#1a1d24" stroke="#2a2e37"/>
+<rect x="644" y="66" width="296" height="4" rx="2" fill="#64748b"/>
+<text x="662" y="102" fill="#64748b" font-size="16" font-weight="600">Later</text>
+<circle cx="669" cy="131" r="4.5" fill="none" stroke="#64748b" stroke-width="2"/>
+<text x="686" y="136" fill="#d4d7dd" font-size="14.5">Android (#7)</text>
+<circle cx="669" cy="162" r="4.5" fill="none" stroke="#64748b" stroke-width="2"/>
+<text x="686" y="167" fill="#d4d7dd" font-size="14.5">Linux hosts</text>
+<circle cx="669" cy="193" r="4.5" fill="none" stroke="#64748b" stroke-width="2"/>
+<text x="686" y="198" fill="#d4d7dd" font-size="14.5">macOS hosts, macOS guests</text>
+</svg>

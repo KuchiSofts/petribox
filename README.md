@@ -10,6 +10,7 @@ Sealed, throwaway virtual machines for testing software on Windows 11.
 [![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-14b8a6)](#license)
 [![Host: Windows 11](https://img.shields.io/badge/host-Windows%2011-0891b2)](#what-you-need)
 [![Made with Rust](https://img.shields.io/badge/made%20with-Rust-0e7490)](https://www.rust-lang.org)
+[![Latest release](https://img.shields.io/github/v/release/KuchiSofts/petribox?include_prereleases&color=14b8a6)](https://github.com/KuchiSofts/petribox/releases)
 
 [Quick start](#quick-start) · [The Petribox app](#the-petribox-app) · [Commands](#commands) · [Security](#what-a-sandbox-can-reach) · [Wiki](https://github.com/KuchiSofts/petribox/wiki) · [Roadmap](#roadmap) · [Changelog](CHANGELOG.md)
 
@@ -24,7 +25,7 @@ Petribox starts a clean virtual machine of the system you pick, from its own win
 It is made for developers who need to know how their software behaves on a fresh system: does it install, does it start, does it leak memory, does it pin a CPU core. Every command can answer in JSON, so scripts, CI jobs and AI coding agents can drive it too.
 
 > [!NOTE]
-> Ubuntu 26.04, Windows 11 (90-day evaluation, for testing) and systems you install from your own ISO work today on Windows 11 hosts. Windows XP, Android and macOS are on the [roadmap](#roadmap).
+> Ubuntu 26.04, Windows 11 (90-day evaluation, for testing) and systems you install from your own ISO work today on Windows 11 hosts. Your own Windows 10 or 11 ISO can be installed and trimmed with no clicks. Android and macOS are on the [roadmap](#roadmap).
 
 ## Highlights
 
@@ -32,6 +33,7 @@ It is made for developers who need to know how their software behaves on a fresh
 |---|---|
 | Clean every time | Each sandbox writes to a temporary copy-on-write disk on top of a read-only image. Closing it deletes that disk. Set `persist = true` in a config file (or turn on "Keep my files" in the app) only when you want a sandbox that remembers. |
 | Fast startup | Measured on a desktop PC, Ubuntu reaches a ready desktop in about 15 seconds (median 16.1 s over 10 windowed starts) using direct kernel boot, and Windows 11 reaches a ready desktop in about 30 seconds. |
+| Your Windows, trimmed | Point it at your own Windows 10 or 11 ISO and Petribox installs it with no clicks, then trims it: no telemetry, Copilot, Recall, Widgets or ads, and Defender stays on. In our test run it took about 10 minutes. |
 | Trimmed images | Built locally on your PC: Ubuntu is about 2.1 GB on disk and uses about 690 MB of RAM when idle; Windows 11 is about 10 to 11 GB on disk and uses about 2.7 GB of RAM when idle. |
 | Desktop app and CLI | Open `Petribox.exe` for a native Rust window, or automate everything with `petri.exe` and `--json`. |
 | Safe network by default | `internet` mode lets the guest reach public internet addresses only, blocking your PC, `localhost`, and your local network. |
@@ -42,6 +44,14 @@ It is made for developers who need to know how their software behaves on a fresh
 
 <div align="center">
 <img src="docs/media/desktop.gif" width="760" alt="The Petribox window boots straight into a clean Ubuntu desktop">
+</div>
+
+### Your own Windows, installed and trimmed by itself
+
+<div align="center">
+<img src="docs/media/windows-trim.gif" width="760" alt="Windows 11 setup runs from an ISO with no clicks, signs in once, gets trimmed and shuts down; the timer shows about 10 minutes">
+<br>
+<sub>A real run with the Windows 11 evaluation ISO standing in for your own media, one frame every 15 seconds.</sub>
 </div>
 
 ## What you need
@@ -99,6 +109,17 @@ Inside Ubuntu you are logged in as `tester` (password `tester`), with passwordle
 
 `Petribox.exe` is built in Rust with `eframe` and `egui`, and talks to the sandbox display over a local VNC socket and to the supervisor over a local control socket.
 
+<table>
+<tr>
+<td width="50%"><img src="docs/media/app-home.png" alt="The Petribox home view: Ubuntu 26.04 and Windows 11 cards marked Ready with their disk and idle memory sizes, a Your own system card, and the Hardware, Network and Storage rows"></td>
+<td width="50%"><img src="docs/media/app-trim.png" alt="The Install your own system dialog with Windows 8 or later picked, Trim set to Super, an optional product key field, edition, language, firmware and disk size"></td>
+</tr>
+<tr>
+<td align="center"><sub>Pick a system, check its size, start it.</sub></td>
+<td align="center"><sub>Your own Windows ISO, trimmed to Super.</sub></td>
+</tr>
+</table>
+
 - Pick a system from the home view, inspect disk and idle-memory size, view full build logs, or rebuild and remove images.
 - Configure CPUs, memory, screen resolution, CPU name presets, network mode, and throwaway vs. saved storage per system. Settings save automatically and follow your Windows Light or Dark theme.
 - Manage running and saved sandboxes from the home view: open a window onto any running sandbox, stop one or all sandboxes, start saved sandboxes, or reset their disks.
@@ -111,8 +132,9 @@ Petribox never ships or hosts operating system images. Each system is downloaded
 | System | Status | Where it comes from |
 |---|---|---|
 | Ubuntu 26.04 desktop | Works | Official cloud image from `cloud-images.ubuntu.com`, checked against Ubuntu's `SHA256SUMS` |
-| Windows 11 | Works (test use) | Microsoft's official 90-day Enterprise Evaluation ISO, checked against Microsoft's published SHA-256, built locally with `petri image build windows11`; see [docs/windows11.md](docs/windows11.md). Installing your own Windows media as `custom` is not ready yet; see [docs/own-iso.md](docs/own-iso.md#windows-media) |
-| Windows XP | Planned ([#5](https://github.com/KuchiSofts/petribox/issues/5)) | Your own installation media and license (there is no legal download) |
+| Windows 11 | Works (test use) | Microsoft's official 90-day Enterprise Evaluation ISO, checked against Microsoft's published SHA-256, built locally with `petri image build windows11`; see [docs/windows11.md](docs/windows11.md) |
+| Your own Windows 10 or 11 | Works, trimmed | Your own ISO and license: `petri image build custom --iso <file> --kind windows --trim super` installs it with no clicks and trims it; see [docs/own-iso.md](docs/own-iso.md#trim-your-windows-10-or-11). Tested with the evaluation ISO; Home, Pro and Education media not yet |
+| Windows 7, Vista and XP | Hardware ready, untested ([#5](https://github.com/KuchiSofts/petribox/issues/5)) | Your own installation media and license (there is no legal download): `--kind windows-7` or `--kind windows-xp` give them an old PC they have drivers for |
 | Android | Planned ([#7](https://github.com/KuchiSofts/petribox/issues/7)) | Official open-source builds |
 | macOS | Planned | Mac hosts only; Apple's license allows macOS virtual machines only on Apple hardware |
 | Your own image | Works ([#6](https://github.com/KuchiSofts/petribox/issues/6)) | Any installer ISO you provide, installed by hand and kept as you set it up: `petri image build custom --iso <file>`; see [docs/own-iso.md](docs/own-iso.md) |
@@ -262,18 +284,11 @@ Everything lives in one folder: `%LOCALAPPDATA%\petribox`. It holds the engine, 
 
 ## Roadmap
 
-- [x] Ubuntu 26.04 desktop sandboxes from the command line on Windows 11 ([#1](https://github.com/KuchiSofts/petribox/pull/1))
-- [x] The Petribox window: pick a system, drag files and folders in, close to throw it away ([#28](https://github.com/KuchiSofts/petribox/pull/28))
-- [x] Guest agent with copy-in, CPU and memory readings, and a default network that blocks the host and LAN ([#28](https://github.com/KuchiSofts/petribox/pull/28))
-- [x] Run commands in the guest (`petri exec`) and record a process's CPU and memory over time (`petri watch`) ([#3](https://github.com/KuchiSofts/petribox/issues/3))
-- [x] Safe copy-out of files and folders from the guest (`petri copy-out`) ([#35](https://github.com/KuchiSofts/petribox/pull/35))
-- [x] Windows 11 guests from Microsoft's evaluation ISO, for testing ([#40](https://github.com/KuchiSofts/petribox/pull/40))
-- [ ] Windows 11 with your own ISO ([#4](https://github.com/KuchiSofts/petribox/issues/4)) and Windows XP with your own media ([#5](https://github.com/KuchiSofts/petribox/issues/5))
-- [ ] Android ([#7](https://github.com/KuchiSofts/petribox/issues/7))
-- [x] Your own installer images: install any system once, set it up your way, make it the default ([#6](https://github.com/KuchiSofts/petribox/issues/6))
-- [x] A notice when a newer release is out
-- [x] Updates from this repository's releases, checked against their checksums and, with the GitHub CLI, their build attestation (`petri update`, [#9](https://github.com/KuchiSofts/petribox/issues/9))
-- [ ] macOS hosts, with macOS guests on Apple hardware
+<div align="center">
+<img src="docs/media/roadmap.svg" width="860" alt="Roadmap. Shipped in 0.1.0: Ubuntu 26.04 sandboxes, the Petribox app, Windows 11 evaluation, your own ISO, Windows 10 and 11 trimmed for you, Windows 7 and XP hardware, exec, watch and copy, the internet-only network, petri update. Next: Windows Server 2025 evaluation, Debian, Fedora and Alpine, the Windows clock, a scrolling install dialog, Windows 7 and XP tests. Later: Android, Linux hosts, macOS hosts.">
+</div>
+
+Each item has an issue or pull request, linked in the [changelog](CHANGELOG.md). New systems are only added when they have a free, legal download from their publisher, or when you bring your own media. Ideas go in an [OS request](https://github.com/KuchiSofts/petribox/issues/new?template=os_request.yml).
 
 ## Documentation
 

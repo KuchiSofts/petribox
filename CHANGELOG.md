@@ -6,7 +6,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-The first version: Ubuntu sandboxes on Windows 11, in the Petribox window.
+## [0.1.0] - 2026-12-14
+
+The first version: Ubuntu, Windows 11 and your own systems in throwaway sandboxes on Windows 11, from the Petribox app or the `petri` command line.
 
 ### Added
 
@@ -75,4 +77,5 @@ The first version: Ubuntu sandboxes on Windows 11, in the Petribox window.
 - The data folder and each sandbox's run folder are created with access
   for the current user only.
 
-[Unreleased]: https://github.com/KuchiSofts/petribox/commits/main
+[Unreleased]: https://github.com/KuchiSofts/petribox/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/KuchiSofts/petribox/releases/tag/v0.1.0
