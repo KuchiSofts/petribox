@@ -6,6 +6,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- One click from choosing a system to using it: on a system that is not set
+  up yet, the main button reads "Set up and start". It downloads and builds
+  the system, then opens the sandbox by itself. The Windows 11 license is
+  still shown first, and Enter never starts a download.
+
 ## [0.1.0] - 2026-12-14
 
 The first version: Ubuntu, Windows 11 and your own systems in throwaway sandboxes on Windows 11, from the Petribox app or the `petri` command line.
