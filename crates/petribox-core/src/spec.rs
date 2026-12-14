@@ -63,18 +63,25 @@ pub enum SystemKind {
     /// disk, an RTL8139 network card and a Cirrus display.
     #[serde(rename = "windows-xp")]
     WindowsXp,
+    /// Windows 7, which has no driver for virtio or xHCI USB, and does not
+    /// start reliably from this machine's UEFI.
+    #[serde(rename = "windows-7")]
+    Windows7,
     #[default]
     Other,
 }
 
 impl SystemKind {
     pub fn is_windows(self) -> bool {
-        matches!(self, SystemKind::Windows | SystemKind::WindowsXp)
+        matches!(
+            self,
+            SystemKind::Windows | SystemKind::WindowsXp | SystemKind::Windows7
+        )
     }
 
-    /// The system needs an old PC's hardware.
+    /// The system needs an old PC's hardware, started from BIOS.
     pub fn old_pc(self) -> bool {
-        self == SystemKind::WindowsXp
+        matches!(self, SystemKind::WindowsXp | SystemKind::Windows7)
     }
 }
 
@@ -85,6 +92,7 @@ impl FromStr for SystemKind {
         match s {
             "windows" => Ok(SystemKind::Windows),
             "windows-xp" => Ok(SystemKind::WindowsXp),
+            "windows-7" => Ok(SystemKind::Windows7),
             "other" => Ok(SystemKind::Other),
             _ => Err(()),
         }
@@ -171,5 +179,13 @@ mod tests {
         assert!(SystemKind::WindowsXp.is_windows() && SystemKind::WindowsXp.old_pc());
         assert!(SystemKind::Windows.is_windows() && !SystemKind::Windows.old_pc());
         assert!(!SystemKind::Other.is_windows() && !SystemKind::Other.old_pc());
+    }
+
+    #[test]
+    fn windows_7_is_windows_on_an_old_pc() {
+        assert_eq!("windows-7".parse(), Ok(SystemKind::Windows7));
+        let json = serde_json::to_string(&SystemKind::Windows7).unwrap();
+        assert_eq!(json, "\"windows-7\"");
+        assert!(SystemKind::Windows7.is_windows() && SystemKind::Windows7.old_pc());
     }
 }

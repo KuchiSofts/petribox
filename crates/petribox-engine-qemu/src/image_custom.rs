@@ -159,12 +159,12 @@ pub fn install_outcome(powered_off: bool, stopped: bool) -> Result<()> {
     }
 }
 
-/// Windows XP cannot start from UEFI. Checked here for every front end.
+/// Windows XP and 7 start only from BIOS. Checked here for every front end.
 fn check_firmware(build: &CustomBuild) -> Result<()> {
     if build.kind.old_pc() && build.firmware != "bios" {
         return Err(Error::config(
             "firmware",
-            "Windows XP starts only from bios",
+            "Windows XP and 7 start only from bios",
         ));
     }
     Ok(())
@@ -307,8 +307,10 @@ mod tests {
         };
         check_firmware(&build(SystemKind::WindowsXp, "bios")).unwrap();
         check_firmware(&build(SystemKind::Windows, "uefi")).unwrap();
-        let error = check_firmware(&build(SystemKind::WindowsXp, "uefi")).unwrap_err();
-        assert!(error.to_string().contains("bios"), "{error}");
+        for old in [SystemKind::WindowsXp, SystemKind::Windows7] {
+            let error = check_firmware(&build(old, "uefi")).unwrap_err();
+            assert!(error.to_string().contains("bios"), "{error}");
+        }
     }
 
     #[test]

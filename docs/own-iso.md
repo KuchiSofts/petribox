@@ -13,8 +13,8 @@ petri image build custom --iso D:\isos\alpine-3.21.iso
 | Option | Default | What it does |
 |---|---|---|
 | `--iso <file>` | (needed) | The installer. Only a file whose name ends in `.iso` is taken. It is attached as a read-only CD. |
-| `--kind windows\|windows-xp\|other` | `other` | `windows` gives the CPU setup Windows needs under WHPX, puts the disk on a controller Windows setup can see without extra drivers, and starts a new QEMU for each restart during setup. Not ready yet; see below. `windows-xp` is for Windows XP or older; see below. |
-| `--firmware uefi\|bios` | `uefi` | Use `bios` for older systems that cannot start under UEFI. `windows-xp` always uses `bios`. |
+| `--kind windows\|windows-7\|windows-xp\|other` | `other` | `windows` gives the CPU setup Windows needs under WHPX, puts the disk on a controller Windows setup can see without extra drivers, and starts a new QEMU for each restart during setup. Not ready yet; see below. `windows-7` and `windows-xp` are for Windows 7 and for Windows XP or older; see below. |
+| `--firmware uefi\|bios` | `uefi` | Use `bios` for older systems that cannot start under UEFI. `windows-7` and `windows-xp` always use `bios`. |
 | `--disk <size>` | `64G` | The size of the new disk, from `512M` to `4096G`. The file grows only as the system writes to it. |
 | `--net internet\|none\|host` | `internet` | The network during the install. `internet` reaches the internet but not your PC or your local network. |
 
@@ -38,6 +38,16 @@ There is one `custom` image at a time. To replace it, run `petri image remove cu
 
 - Each restart during Windows setup starts a new QEMU. The Petribox window reconnects to it since #44, but a whole Windows setup by hand has not been tested through those restarts yet.
 - Windows 11 setup checks for a TPM and Secure Boot, which this virtual machine does not have, and stops with "This PC can't run Windows 11". For Windows 11, use `petri image build windows11` (see [windows11.md](windows11.md)).
+
+## Windows 7 media
+
+`--kind windows-7` (in the app: "Windows 7") uses the same old PC as Windows XP below, with an Intel e1000 network card and a standard VGA display, which Windows 7 has drivers for. It always starts from BIOS: 64-bit Windows 7 often stops at "Starting Windows" under this machine's UEFI.
+
+```
+petri image build custom --iso D:\isos\win7.iso --kind windows-7
+```
+
+QEMU 11.1 starts this hardware under WHPX with an empty disk and no errors. An install from real Windows 7 media has not been tested yet. Microsoft no longer offers Windows 7 downloads: you need your own media and key.
 
 ## Windows XP media
 
