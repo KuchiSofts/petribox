@@ -10,6 +10,9 @@ The first version: Ubuntu sandboxes on Windows 11, in the Petribox window.
 
 ### Added
 
+- Your own Windows XP media: `--kind windows-xp`, or "Windows XP or older" in
+  the app, installs on an old PC's hardware that XP has drivers for. Not yet
+  tested with real XP media.
 - Ubuntu sandboxes start about 2.5 s faster: a new image boots its kernel
   without a ramdisk (median 10.2 s, was 12.7 s). Rebuild the image to get it.
 - `petri update` installs a newer release after asking. It downloads each

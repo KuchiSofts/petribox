@@ -71,6 +71,10 @@ pub struct VmFiles<'a> {
     /// The guest is Windows, whatever `spec.os` says: the user's own
     /// Windows image.
     pub windows_cpu: bool,
+    /// An old PC's hardware, for Windows XP: the i440FX machine with IDE
+    /// disks, an RTL8139 network card, a Cirrus display and UHCI USB, and
+    /// no virtio device, which XP would ask a driver for.
+    pub old_pc: bool,
     /// The firmware tries the disk before the CDs: an install, whose
     /// installer restarts into the system it put on the disk.
     pub disk_first: bool,
@@ -97,7 +101,7 @@ pub fn build_args(
     let mut add = |flag: &str, value: String| args.extend([flag.to_string(), value]);
 
     add("-name", escape_opt(title));
-    add("-machine", "q35".into());
+    add("-machine", if files.old_pc { "pc" } else { "q35" }.into());
     add("-accel", tuning.accel.clone());
     // Windows 11 Enterprise starts its own hypervisor for virtualization-
     // based security when the CPU shows VMX. Under WHPX, which has no nested
@@ -149,7 +153,7 @@ pub fn build_args(
     }
     // Windows setup has no virtio driver for the user's own Windows, so
     // that disk is on the AHCI controller, for the install and every run.
-    if files.disk_first || files.windows_cpu {
+    if files.disk_first || files.windows_cpu || files.old_pc {
         add(
             "-drive",
             format!(
@@ -157,7 +161,9 @@ pub fn build_args(
                 escape_path(files.disk)
             ),
         );
-        let device = if files.windows_cpu {
+        let device = if files.old_pc {
+            "ide-hd,drive=hd0,bus=ide.0,unit=0"
+        } else if files.windows_cpu {
             "ide-hd,drive=hd0,bus=ide.5"
         } else {
             "virtio-blk-pci,drive=hd0"
@@ -203,11 +209,19 @@ pub fn build_args(
         } else {
             String::new()
         };
-        add(
-            "-device",
-            format!("ide-cd,drive=cd{index},bus=ide.{index}{boot}"),
-        );
+        // The old PC's first IDE channel holds the disk, its second the CDs.
+        let bus = if files.old_pc {
+            format!("ide.1,unit={index}")
+        } else {
+            format!("ide.{index}")
+        };
+        add("-device", format!("ide-cd,drive=cd{index},bus={bus}{boot}"));
     }
+    let nic = if files.old_pc {
+        "rtl8139,netdev=n0"
+    } else {
+        "virtio-net-pci,netdev=n0"
+    };
     match spec.network {
         NetworkMode::Internet => {
             add(
@@ -217,19 +231,24 @@ pub fn build_args(
                     escape_path(files.net_sock)
                 ),
             );
-            add("-device", "virtio-net-pci,netdev=n0".into());
+            add("-device", nic.into());
         }
         NetworkMode::Host => {
             add("-netdev", "user,id=n0".into());
-            add("-device", "virtio-net-pci,netdev=n0".into());
+            add("-device", nic.into());
         }
         NetworkMode::None => add("-nic", "none".into()),
     }
     let (width, height) = hardware.display;
-    add(
-        "-device",
-        format!("{},xres={width},yres={height}", tuning.display_device),
-    );
+    if files.old_pc {
+        // XP has a driver for this card; the guest picks its own size.
+        add("-device", "cirrus-vga".into());
+    } else {
+        add(
+            "-device",
+            format!("{},xres={width},yres={height}", tuning.display_device),
+        );
+    }
     add(
         "-display",
         if spec.headless || files.vnc_sock.is_some() {
@@ -242,7 +261,15 @@ pub fn build_args(
     if let Some(vnc) = files.vnc_sock {
         add("-vnc", format!("unix:{}", escape_path(vnc)));
     }
-    add("-device", "qemu-xhci".into());
+    add(
+        "-device",
+        if files.old_pc {
+            "piix3-usb-uhci"
+        } else {
+            "qemu-xhci"
+        }
+        .into(),
+    );
     add("-device", "usb-tablet".into());
     if let Some(stick) = files.setup_stick {
         add(
@@ -254,7 +281,11 @@ pub fn build_args(
         );
         add("-device", "usb-storage,drive=stick,removable=on".into());
     }
-    add("-device", "virtio-serial-pci".into());
+    // The socket is there either way: the supervisor connects to it. An old
+    // PC has no agent and no device for it.
+    if !files.old_pc {
+        add("-device", "virtio-serial-pci".into());
+    }
     add(
         "-chardev",
         format!(
@@ -262,10 +293,12 @@ pub fn build_args(
             escape_path(files.agent_sock)
         ),
     );
-    add(
-        "-device",
-        "virtserialport,chardev=agent0,name=petribox.agent".into(),
-    );
+    if !files.old_pc {
+        add(
+            "-device",
+            "virtserialport,chardev=agent0,name=petribox.agent".into(),
+        );
+    }
     add(
         "-qmp",
         format!("unix:{},server=on,wait=off", escape_path(files.qmp_sock)),
@@ -327,6 +360,7 @@ mod tests {
             no_reboot: false,
             no_shutdown: false,
             windows_cpu: false,
+            old_pc: false,
             disk_first: false,
         }
     }
@@ -446,6 +480,56 @@ mod tests {
         );
         assert!(
             !a.iter().any(|x| x.contains("virtio-blk-pci,drive=hd0")),
+            "{a:?}"
+        );
+    }
+
+    /// Windows XP has no driver for AHCI, virtio, xHCI or the newer
+    /// network cards, and stops at a blue screen without a disk it can see.
+    #[test]
+    fn windows_xp_gets_a_pc_it_has_drivers_for() {
+        let iso = [Path::new("D/xp.iso")];
+        let f = VmFiles {
+            windows_cpu: true,
+            old_pc: true,
+            disk_first: true,
+            vars: None,
+            cdroms: &iso,
+            ..files()
+        };
+        let bios = Tuning {
+            firmware: Firmware::Bios,
+            ..tuning()
+        };
+        let a = build_args(&q(), &spec(), &f, &bios, "t");
+        assert!(has(&a, "-machine", "pc"), "{a:?}");
+        assert!(
+            has(
+                &a,
+                "-device",
+                "ide-hd,drive=hd0,bus=ide.0,unit=0,bootindex=0"
+            ),
+            "{a:?}"
+        );
+        assert!(
+            has(
+                &a,
+                "-device",
+                "ide-cd,drive=cd0,bus=ide.1,unit=0,bootindex=1"
+            ),
+            "{a:?}"
+        );
+        assert!(has(&a, "-device", "rtl8139,netdev=n0"), "{a:?}");
+        assert!(has(&a, "-device", "cirrus-vga"), "{a:?}");
+        assert!(has(&a, "-device", "piix3-usb-uhci"), "{a:?}");
+        assert!(has(&a, "-device", "usb-tablet"), "{a:?}");
+        // No device XP would ask a driver for.
+        for x in &a {
+            assert!(!x.contains("virtio") && !x.contains("xhci"), "{x}");
+        }
+        // The guest port's socket is still there for the supervisor.
+        assert!(
+            a.iter().any(|x| x.starts_with("socket,id=agent0,")),
             "{a:?}"
         );
     }
@@ -819,6 +903,7 @@ mod tests {
             no_reboot: false,
             no_shutdown: false,
             windows_cpu: false,
+            old_pc: false,
             disk_first: false,
         };
         let install = QemuInstall {
@@ -928,6 +1013,7 @@ mod tests {
             no_reboot: true,
             no_shutdown: false,
             windows_cpu: false,
+            old_pc: false,
             disk_first: false,
         };
         let mut s = spec();

@@ -13,8 +13,8 @@ petri image build custom --iso D:\isos\alpine-3.21.iso
 | Option | Default | What it does |
 |---|---|---|
 | `--iso <file>` | (needed) | The installer. Only a file whose name ends in `.iso` is taken. It is attached as a read-only CD. |
-| `--kind windows\|other` | `other` | `windows` gives the CPU setup Windows needs under WHPX, puts the disk on a controller Windows setup can see without extra drivers, and starts a new QEMU for each restart during setup. Not ready yet; see below. |
-| `--firmware uefi\|bios` | `uefi` | Use `bios` for older systems that cannot start under UEFI. |
+| `--kind windows\|windows-xp\|other` | `other` | `windows` gives the CPU setup Windows needs under WHPX, puts the disk on a controller Windows setup can see without extra drivers, and starts a new QEMU for each restart during setup. Not ready yet; see below. `windows-xp` is for Windows XP or older; see below. |
+| `--firmware uefi\|bios` | `uefi` | Use `bios` for older systems that cannot start under UEFI. `windows-xp` always uses `bios`. |
 | `--disk <size>` | `64G` | The size of the new disk, from `512M` to `4096G`. The file grows only as the system writes to it. |
 | `--net internet\|none\|host` | `internet` | The network during the install. `internet` reaches the internet but not your PC or your local network. |
 
@@ -38,6 +38,16 @@ There is one `custom` image at a time. To replace it, run `petri image remove cu
 
 - Each restart during Windows setup starts a new QEMU. The Petribox window reconnects to it since #44, but a whole Windows setup by hand has not been tested through those restarts yet.
 - Windows 11 setup checks for a TPM and Secure Boot, which this virtual machine does not have, and stops with "This PC can't run Windows 11". For Windows 11, use `petri image build windows11` (see [windows11.md](windows11.md)).
+
+## Windows XP media
+
+`--kind windows-xp` (in the app: "Windows XP or older") gives the system an old PC it has drivers for: an IDE disk and CD, an RTL8139 network card, a Cirrus display and USB 1.1 for the mouse. It has no virtio device, so XP setup does not stop at a missing disk driver and does not ask for drivers it cannot find. It always starts from BIOS.
+
+```
+petri image build custom --iso D:\isos\xp.iso --kind windows-xp
+```
+
+This is not tested with real XP media yet, and the same restart note as above applies. The hardware starts under WHPX with this QEMU, but whether XP setup finishes on it is still open (#5). Microsoft offers no XP download: you need your own media and key.
 
 ## Use it
 

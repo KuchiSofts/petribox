@@ -59,8 +59,23 @@ impl FromStr for GuestOs {
 #[serde(rename_all = "lowercase")]
 pub enum SystemKind {
     Windows,
+    /// Windows XP or older, which has drivers only for an old PC: an IDE
+    /// disk, an RTL8139 network card and a Cirrus display.
+    #[serde(rename = "windows-xp")]
+    WindowsXp,
     #[default]
     Other,
+}
+
+impl SystemKind {
+    pub fn is_windows(self) -> bool {
+        matches!(self, SystemKind::Windows | SystemKind::WindowsXp)
+    }
+
+    /// The system needs an old PC's hardware.
+    pub fn old_pc(self) -> bool {
+        self == SystemKind::WindowsXp
+    }
 }
 
 impl FromStr for SystemKind {
@@ -69,6 +84,7 @@ impl FromStr for SystemKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "windows" => Ok(SystemKind::Windows),
+            "windows-xp" => Ok(SystemKind::WindowsXp),
             "other" => Ok(SystemKind::Other),
             _ => Err(()),
         }
@@ -145,5 +161,15 @@ mod tests {
         assert_eq!("other".parse(), Ok(SystemKind::Other));
         assert_eq!("Windows".parse::<SystemKind>(), Err(()));
         assert_eq!(SystemKind::default(), SystemKind::Other);
+    }
+
+    #[test]
+    fn windows_xp_is_windows_on_an_old_pc() {
+        assert_eq!("windows-xp".parse(), Ok(SystemKind::WindowsXp));
+        let json = serde_json::to_string(&SystemKind::WindowsXp).unwrap();
+        assert_eq!(json, "\"windows-xp\"");
+        assert!(SystemKind::WindowsXp.is_windows() && SystemKind::WindowsXp.old_pc());
+        assert!(SystemKind::Windows.is_windows() && !SystemKind::Windows.old_pc());
+        assert!(!SystemKind::Other.is_windows() && !SystemKind::Other.old_pc());
     }
 }

@@ -146,6 +146,8 @@ pub const VARS_FILE: &str = "vars.fd";
 pub struct ImageBoot {
     pub firmware: Option<Firmware>,
     pub windows_cpu: bool,
+    /// The system needs an old PC's hardware: Windows XP.
+    pub old_pc: bool,
     /// The UEFI settings each sandbox starts from a copy of.
     pub vars: Option<PathBuf>,
     /// The system has no Petribox agent, so it never reports in.
@@ -166,7 +168,8 @@ pub fn image_boot(image_dir: &Path, manifest: &ImageManifest) -> ImageBoot {
     let vars = image_dir.join(VARS_FILE);
     ImageBoot {
         firmware: Some(firmware),
-        windows_cpu: manifest.kind == Some(SystemKind::Windows),
+        windows_cpu: manifest.kind.is_some_and(SystemKind::is_windows),
+        old_pc: manifest.kind.is_some_and(SystemKind::old_pc),
         vars: vars.is_file().then_some(vars),
         no_agent: true,
     }
@@ -238,6 +241,7 @@ impl QemuEngine {
             no_reboot: extras.no_reboot,
             no_shutdown: extras.no_shutdown,
             windows_cpu: extras.image.windows_cpu,
+            old_pc: extras.image.old_pc,
             disk_first: extras.disk_first,
         };
         let title = format!("petribox {} {}", spec.os, run.id);
@@ -441,7 +445,7 @@ impl QemuEngine {
         if firmware == Firmware::Uefi && !install.vars.exists() {
             copy_writable(&self.install.firmware_vars_template(), &install.vars)?;
         }
-        let windows = install.kind == SystemKind::Windows;
+        let windows = install.kind.is_windows();
         let cdroms = [install.iso.as_path()];
         let extras = BootExtras {
             cdroms: &cdroms,
@@ -452,6 +456,7 @@ impl QemuEngine {
             image: ImageBoot {
                 firmware: Some(firmware),
                 windows_cpu: windows,
+                old_pc: install.kind.old_pc(),
                 vars: None,
                 no_agent: true,
             },
@@ -729,6 +734,18 @@ mod tests {
         );
         assert_eq!(boot.firmware, Some(Firmware::Uefi));
         assert!(boot.windows_cpu);
+        assert!(!boot.old_pc);
+    }
+
+    #[test]
+    fn a_windows_xp_image_starts_on_an_old_pc() {
+        let d = tempfile::tempdir().unwrap();
+        let boot = image_boot(
+            d.path(),
+            &custom_manifest("bios", Some(SystemKind::WindowsXp)),
+        );
+        assert_eq!(boot.firmware, Some(Firmware::Bios));
+        assert!(boot.windows_cpu && boot.old_pc);
     }
 
     #[test]

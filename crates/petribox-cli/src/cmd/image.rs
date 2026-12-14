@@ -4,7 +4,7 @@ use crate::cmd::{data_paths, engine};
 use crate::output;
 use petribox_core::config::Overrides;
 use petribox_core::images::{ImageManifest, check_not_built, list_images, remove_image};
-use petribox_core::spec::{GuestOs, NetworkMode};
+use petribox_core::spec::{GuestOs, NetworkMode, SystemKind};
 use petribox_core::{Error, Result};
 use petribox_engine_qemu::image_custom::{self, CustomBuild};
 use petribox_engine_qemu::image_ubuntu::{
@@ -70,11 +70,12 @@ pub struct CustomFlags {
     /// For custom: the installer ISO to install your own system from
     #[arg(long)]
     iso: Option<PathBuf>,
-    /// For custom: windows or other (the default). Windows needs a
-    /// different CPU and disk setup
+    /// For custom: windows, windows-xp or other (the default). Windows needs
+    /// a different CPU and disk setup, and Windows XP an old PC's hardware
     #[arg(long)]
     kind: Option<String>,
-    /// For custom: uefi (the default), or bios for older systems
+    /// For custom: uefi (the default), or bios for older systems. Windows XP
+    /// always starts from bios
     #[arg(long)]
     firmware: Option<String>,
     /// For custom: the size of the new disk, such as 64G (the default) or 512M
@@ -103,14 +104,21 @@ fn custom_build(os: GuestOs, flags: &CustomFlags) -> Result<Option<CustomBuild>>
             "custom needs --iso <file>, the installer to install your own system from",
         )),
         (GuestOs::Custom, Some(iso)) => {
-            let firmware = flags.firmware.as_deref().unwrap_or("uefi");
             let disk = flags.disk.as_deref().unwrap_or("64G");
-            let kind = flags
+            let kind: SystemKind = flags
                 .kind
                 .as_deref()
                 .unwrap_or("other")
                 .parse()
-                .map_err(|()| Error::config("kind", "expected windows or other"))?;
+                .map_err(|()| Error::config("kind", "expected windows, windows-xp or other"))?;
+            let default_firmware = if kind.old_pc() { "bios" } else { "uefi" };
+            let firmware = flags.firmware.as_deref().unwrap_or(default_firmware);
+            if kind.old_pc() && firmware != "bios" {
+                return Err(Error::config(
+                    "firmware",
+                    "Windows XP starts only from bios",
+                ));
+            }
             if !matches!(firmware, "uefi" | "bios") {
                 return Err(Error::config("firmware", "expected uefi or bios"));
             }
@@ -600,8 +608,6 @@ mod tests {
         assert_eq!(budget_warnings(&manifest(6 * GIB, 1_536_000)).len(), 2);
     }
 
-    use petribox_core::spec::SystemKind;
-
     fn own(iso: Option<&str>) -> CustomFlags {
         CustomFlags {
             iso: iso.map(PathBuf::from),
@@ -674,6 +680,18 @@ mod tests {
             (windows.firmware.as_str(), windows.disk_size.as_str()),
             ("bios", "512M")
         );
+    }
+
+    #[test]
+    fn windows_xp_starts_from_bios() {
+        let mut flags = own(Some("a.iso"));
+        flags.kind = Some("windows-xp".into());
+        let xp = custom_build(GuestOs::Custom, &flags).unwrap().unwrap();
+        assert_eq!(xp.kind, SystemKind::WindowsXp);
+        assert_eq!(xp.firmware, "bios");
+        flags.firmware = Some("uefi".into());
+        let error = custom_build(GuestOs::Custom, &flags).unwrap_err();
+        assert!(error.to_string().contains("bios"), "{error}");
     }
 
     #[test]
