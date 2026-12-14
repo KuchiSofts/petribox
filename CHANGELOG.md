@@ -8,6 +8,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- New Windows 11 and Ubuntu images come with VLC Redesign 0.9.8 as the
+  player for videos and music. The installer and the Ubuntu package are
+  checked against SHA-256 sums pinned in Petribox before they are used.
+  The player checks for no updates and fetches nothing on its own.
 - Share a saved Ubuntu sandbox: **Share...** in the app or `petri export` saves it
   as one `.petribox` file, and **Open shared...** or `petri import` opens
   one on another PC. An opened file is checked before its disk is used: its
