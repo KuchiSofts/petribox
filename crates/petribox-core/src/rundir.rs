@@ -115,7 +115,7 @@ fn random_id() -> String {
 
 /// Only folders with a name `create` could have made are ever listed or
 /// deleted, so a `run` folder that holds other things is left alone.
-fn is_run_id(name: &str) -> bool {
+pub fn is_run_id(name: &str) -> bool {
     name.len() == ID_LEN
         && name
             .bytes()

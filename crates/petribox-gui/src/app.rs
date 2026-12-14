@@ -586,6 +586,12 @@ impl Window {
                     self.starting = None;
                     self.running(status, ctx, paths);
                 }
+                // `petri stop` came first: the window goes with the sandbox.
+                News::Gone => {
+                    self.starting = None;
+                    self.sandbox.display = None;
+                    self.sandbox.phase = Phase::Ended;
+                }
                 News::Failed(why) => {
                     self.starting = None;
                     self.sandbox.display = None;
