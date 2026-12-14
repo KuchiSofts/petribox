@@ -146,6 +146,9 @@ pub const VARS_FILE: &str = "vars.fd";
 pub struct ImageBoot {
     pub firmware: Option<Firmware>,
     pub windows_cpu: bool,
+    /// The disk is on the SATA controller: a Windows Petribox did not
+    /// install, which has no virtio driver.
+    pub sata_disk: bool,
     /// The system needs an old PC's hardware: Windows XP or 7.
     pub old_pc: Option<SystemKind>,
     /// The UEFI settings each sandbox starts from a copy of.
@@ -169,9 +172,12 @@ pub fn image_boot(image_dir: &Path, manifest: &ImageManifest) -> ImageBoot {
     ImageBoot {
         firmware: Some(firmware),
         windows_cpu: manifest.kind.is_some_and(SystemKind::is_windows),
+        // A Windows with Petribox's agent was installed by Petribox, with
+        // the virtio drivers.
+        sata_disk: manifest.kind == Some(SystemKind::Windows) && manifest.agent.is_none(),
         old_pc: manifest.kind.filter(|kind| kind.old_pc()),
         vars: vars.is_file().then_some(vars),
-        no_agent: true,
+        no_agent: manifest.agent.is_none(),
     }
 }
 
@@ -241,6 +247,7 @@ impl QemuEngine {
             no_reboot: extras.no_reboot,
             no_shutdown: extras.no_shutdown,
             windows_cpu: extras.image.windows_cpu,
+            sata_disk: extras.image.sata_disk,
             old_pc: extras.image.old_pc,
             disk_first: extras.disk_first,
         };
@@ -456,6 +463,7 @@ impl QemuEngine {
             image: ImageBoot {
                 firmware: Some(firmware),
                 windows_cpu: windows,
+                sata_disk: install.kind == SystemKind::Windows,
                 old_pc: Some(install.kind).filter(|kind| kind.old_pc()),
                 vars: None,
                 no_agent: true,
@@ -733,8 +741,20 @@ mod tests {
             &custom_manifest("uefi", Some(SystemKind::Windows)),
         );
         assert_eq!(boot.firmware, Some(Firmware::Uefi));
-        assert!(boot.windows_cpu);
+        assert!(boot.windows_cpu && boot.sata_disk && boot.no_agent);
         assert_eq!(boot.old_pc, None);
+    }
+
+    /// Petribox installed the drivers and the agent in a trimmed Windows.
+    #[test]
+    fn a_trimmed_windows_image_boots_like_petribox_windows() {
+        let d = tempfile::tempdir().unwrap();
+        let mut manifest = custom_manifest("uefi", Some(SystemKind::Windows));
+        manifest.agent = Some(petribox_proto::VERSION);
+        let boot = image_boot(d.path(), &manifest);
+        assert!(boot.windows_cpu);
+        assert!(!boot.sata_disk, "the virtio disk driver is installed");
+        assert!(!boot.no_agent, "the agent reports in");
     }
 
     #[test]

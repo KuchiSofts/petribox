@@ -14,12 +14,12 @@ use crate::image_ubuntu::{
 };
 use crate::locate::{QemuInstall, WINDOWS_AGENT, agent_binary};
 use crate::seed::write_setup_stick;
-use crate::vm::{BootExtras, DEAD_STATES, QemuEngine, QemuVm, qemu_img};
+use crate::vm::{BootExtras, DEAD_STATES, ImageBoot, QemuEngine, QemuVm, qemu_img};
 use petribox_core::config::{Overrides, resolve};
 use petribox_core::fetch::{Digest, download_verified_until};
 use petribox_core::images::{ImageManifest, PartialImage, check_not_built, utc_timestamp};
 use petribox_core::paths::DataPaths;
-use petribox_core::spec::{GuestOs, NetworkMode};
+use petribox_core::spec::{GuestOs, NetworkMode, SystemKind};
 use petribox_core::supervisor::lock_sandbox;
 use petribox_core::{Error, Result, os};
 use std::ffi::OsStr;
@@ -43,8 +43,6 @@ const WINDOWS_ISO_FILE: &str = "windows11-enterprise-eval-26h2-en-us.iso";
 /// The size of the file `WINDOWS_ISO_SHA256` pins, for one progress bar
 /// over both downloads.
 const WINDOWS_ISO_BYTES: u64 = 8_225_329_152;
-/// The edition inside the evaluation ISO; it has only this one.
-const IMAGE_INDEX: u32 = 1;
 
 /// The virtio drivers for Windows, at a fixed version, never "latest".
 /// The project publishes no hash, so this one was taken by a maintainer
@@ -61,6 +59,7 @@ const START: &str = include_str!("../assets/windows11-start.ps1");
 const DISK_SIZE: &str = "64G";
 const INSTALL_LIMIT: Duration = Duration::from_secs(90 * 60);
 const BUILD_LOCK: &str = "the windows11 image (a build of it is running)";
+const OWN_BUILD_LOCK: &str = "the custom image (a build of your Windows is running)";
 /// The firmware waits a few seconds for a key before it starts from the
 /// Windows CD. Enter is pressed this often for this long.
 const PRESS_EVERY: Duration = Duration::from_secs(1);
@@ -84,27 +83,197 @@ By going on you accept Microsoft's license terms for it (https://aka.ms/useterms
 Setup's TPM and Secure Boot checks are skipped with registry values Microsoft does
 not document, because QEMU on Windows has no TPM.";
 
-/// The answer file with the edition and the driver folders filled in.
-pub fn autounattend(image_index: u32) -> String {
-    let paths: Vec<String> = LETTERS
-        .chars()
-        .enumerate()
-        .map(|(n, letter)| {
-            format!(
-                "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"{}\">\n          <Path>{letter}:\\viostor\\w11\\amd64</Path>\n        </PathAndCredentials>",
-                n + 1
-            )
-        })
-        .collect();
-    AUTOUNATTEND
-        .replace("@@DRIVER_PATHS@@", &paths.join("\n"))
-        .replace("@@IMAGE_INDEX@@", &image_index.to_string())
+/// How much the first-logon script takes out of Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trim {
+    /// Store apps, web search, OneDrive, consumer features and updates.
+    #[default]
+    Standard,
+    /// Also telemetry services and tasks, Copilot, Recall, Widgets, error
+    /// reporting, location, hibernation, more apps and the component store.
+    Super,
 }
 
-/// Progress over both downloads: `before` bytes of the earlier file and
-/// `received` of this one.
-fn download_stage(before: u64, received: u64) -> BuildStage {
-    BuildStage::Download(before + received, Some(WINDOWS_ISO_BYTES + VIRTIO_BYTES))
+impl Trim {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Trim::Standard => "standard",
+            Trim::Super => "super",
+        }
+    }
+}
+
+impl std::str::FromStr for Trim {
+    type Err = ();
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "standard" => Ok(Trim::Standard),
+            "super" => Ok(Trim::Super),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Which edition of a Windows ISO is installed when the user gives no key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edition {
+    /// The ISO's first edition: right for media with only one, such as the
+    /// evaluation.
+    First,
+    Pro,
+    Education,
+    Enterprise,
+}
+
+impl Edition {
+    /// The KMS client setup key Microsoft publishes for the edition on
+    /// Microsoft Learn ("KMS client activation and product keys"). It picks
+    /// the edition and leaves Windows unactivated.
+    fn setup_key(self) -> Option<&'static str> {
+        match self {
+            Edition::First => None,
+            Edition::Pro => Some("W269N-WFGWX-YVC9B-4J6C9-T83GX"), // privacy-check: allow (published by Microsoft)
+            Edition::Education => Some("NW6C2-QMPVW-D7KKK-3GKT6-VCFB2"), // privacy-check: allow (published by Microsoft)
+            Edition::Enterprise => Some("NPPR9-FWDCX-D2C8J-H872K-2YT43"), // privacy-check: allow (published by Microsoft)
+        }
+    }
+}
+
+impl std::str::FromStr for Edition {
+    type Err = ();
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "first" => Ok(Edition::First),
+            "pro" => Ok(Edition::Pro),
+            "education" => Ok(Edition::Education),
+            "enterprise" => Ok(Edition::Enterprise),
+            _ => Err(()),
+        }
+    }
+}
+
+/// What goes into the answer file. Every value is checked when it is made,
+/// so nothing in it can break the XML.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Answer {
+    edition: Edition,
+    key: Option<String>,
+    language: String,
+    pub trim: Trim,
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answer")
+            .field("edition", &self.edition)
+            .field("key", &self.key.as_ref().map(|_| "(hidden)"))
+            .field("language", &self.language)
+            .field("trim", &self.trim)
+            .finish()
+    }
+}
+
+impl Answer {
+    /// Microsoft's evaluation: its only edition, no key, US English.
+    pub fn evaluation() -> Answer {
+        Answer {
+            edition: Edition::First,
+            key: None,
+            language: "en-US".into(),
+            trim: Trim::Standard,
+        }
+    }
+
+    /// `key`, when given, is the user's own product key and decides the
+    /// edition. `language` is the ISO's language, such as `en-US`.
+    pub fn new(
+        edition: Edition,
+        key: Option<String>,
+        language: &str,
+        trim: Trim,
+    ) -> Result<Answer> {
+        let key = match key {
+            Some(key) => {
+                let key = key.trim().to_ascii_uppercase();
+                if !product_key_ok(&key) {
+                    return Err(Error::config(
+                        "key",
+                        "expected a product key: five groups of five letters or digits",
+                    ));
+                }
+                Some(key)
+            }
+            None => None,
+        };
+        if !language_ok(language) {
+            return Err(Error::config(
+                "language",
+                "expected the ISO's language, such as en-US or de-DE",
+            ));
+        }
+        Ok(Answer {
+            edition,
+            key,
+            language: language.to_string(),
+            trim,
+        })
+    }
+}
+
+/// Five groups of five letters or digits.
+fn product_key_ok(key: &str) -> bool {
+    let groups: Vec<&str> = key.split('-').collect();
+    groups.len() == 5
+        && groups.iter().all(|g| {
+            g.len() == 5
+                && g.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+}
+
+/// A language tag such as `en-US` or `sr-Latn-RS`.
+fn language_ok(language: &str) -> bool {
+    let parts: Vec<&str> = language.split('-').collect();
+    (2..=3).contains(&parts.len())
+        && (2..=3).contains(&parts[0].len())
+        && parts[0].bytes().all(|b| b.is_ascii_lowercase())
+        && parts[1..]
+            .iter()
+            .all(|p| (2..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// The answer file with the language, the edition, the key, the trim and
+/// the driver folders filled in.
+pub fn autounattend(answer: &Answer) -> String {
+    let mut paths = Vec::new();
+    for version in ["w11", "w10"] {
+        for letter in LETTERS.chars() {
+            paths.push(format!(
+                "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"{}\">\n          <Path>{letter}:\\viostor\\{version}\\amd64</Path>\n        </PathAndCredentials>",
+                paths.len() + 1
+            ));
+        }
+    }
+    let key = answer.key.as_deref().or(answer.edition.setup_key());
+    let install_from = match key {
+        // The key decides the edition.
+        Some(_) => String::new(),
+        None => "          <InstallFrom>\n            <MetaData wcm:action=\"add\">\n              <Key>/IMAGE/INDEX</Key>\n              <Value>1</Value>\n            </MetaData>\n          </InstallFrom>\n".to_string(),
+    };
+    let product_key = match key {
+        Some(key) => format!(
+            "        <ProductKey>\n          <Key>{key}</Key>\n          <WillShowUI>OnError</WillShowUI>\n        </ProductKey>"
+        ),
+        None => String::new(),
+    };
+    AUTOUNATTEND
+        .replace("@@DRIVER_PATHS@@", &paths.join("\n"))
+        .replace("@@INSTALL_FROM@@", &install_from)
+        .replace("@@PRODUCT_KEY@@", &product_key)
+        .replace("@@LANGUAGE@@", &answer.language)
+        .replace("@@TRIM@@", answer.trim.as_str())
 }
 
 /// What the first-logon script reported on the serial console.
@@ -314,71 +483,73 @@ impl BuildFiles {
     }
 }
 
-fn begin(paths: &DataPaths) -> Result<File> {
-    let dir = paths.image_dir(OS);
+fn begin(paths: &DataPaths, os: GuestOs, label: &str) -> Result<File> {
+    let dir = paths.image_dir(os);
     paths.create_root()?;
     fs::create_dir_all(&dir).map_err(|e| Error::io("creating the image folder", e))?;
-    let lock = lock_sandbox(&dir, BUILD_LOCK)?;
-    check_not_built(paths, OS)?;
+    let lock = lock_sandbox(&dir, label)?;
+    check_not_built(paths, os)?;
     BuildFiles::new(&dir).remove_leftovers()?;
     Ok(lock)
 }
 
-/// Builds the Windows 11 image under `images/windows11`. The caller has
-/// shown [`LICENSE_NOTICE`] and the person accepted it.
-///
-/// A build that fails leaves the downloads and `last-build.log` and nothing
-/// else. An image that is there already is never replaced.
-pub fn build_windows11(
+/// Progress over all downloads: `before` bytes of the earlier files and
+/// `received` of this one, out of `all`.
+fn download_stage(before: u64, received: u64, all: u64) -> BuildStage {
+    BuildStage::Download(before + received, Some(all))
+}
+
+/// Downloads one file Petribox pins by hash, reporting progress from
+/// `before` bytes over `all`.
+fn fetch(
+    url: &str,
+    sha256: &str,
+    dest: &Path,
+    (before, bytes, all): (u64, u64, u64),
+    progress: &mut dyn FnMut(BuildStage),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let digest = Digest::Sha256(sha256.to_string());
+    download_verified_until(
+        url,
+        &digest,
+        dest,
+        &mut |received, _| progress(download_stage(before, received, all)),
+        cancel,
+    )
+    .map_err(|error| match error {
+        Error::Checksum { .. } if url == WINDOWS_ISO_URL => {
+            Error::Engine("Microsoft published a new Windows 11 build; update Petribox".into())
+        }
+        other => other,
+    })?;
+    // A file already on disk and verified reports no progress of its own.
+    progress(download_stage(before, bytes, all));
+    check_cancel(cancel)
+}
+
+/// One Windows install, from `windows_iso` into the image folder of `os`.
+struct WindowsBuild<'a> {
+    os: GuestOs,
+    windows_iso: &'a Path,
+    virtio_iso: &'a Path,
+    answer: &'a Answer,
+    disk_size: &'a str,
+}
+
+/// Installs and trims Windows, then packs the disk into the image. Returns
+/// the packed size, the idle memory use and the image not yet committed.
+fn install_and_seal(
     q: &QemuInstall,
     tuning: &Tuning,
     paths: &DataPaths,
+    build: &WindowsBuild,
     progress: &mut dyn FnMut(BuildStage),
     cancel: &AtomicBool,
-) -> Result<ImageManifest> {
-    let dir = paths.image_dir(OS);
-    let _lock = begin(paths)?;
+) -> Result<(u64, u64, PartialImage)> {
+    let dir = paths.image_dir(build.os);
     let agent = fs::read(agent_binary(&WINDOWS_AGENT)?)
         .map_err(|e| Error::io("reading the guest agent", e))?;
-
-    let downloads = dir.join("download");
-    let windows_iso = downloads.join(WINDOWS_ISO_FILE);
-    let virtio_iso = downloads.join(VIRTIO_FILE);
-    for (url, sha256, dest, before, bytes) in [
-        (
-            WINDOWS_ISO_URL,
-            WINDOWS_ISO_SHA256,
-            &windows_iso,
-            0,
-            WINDOWS_ISO_BYTES,
-        ),
-        (
-            VIRTIO_URL,
-            VIRTIO_SHA256,
-            &virtio_iso,
-            WINDOWS_ISO_BYTES,
-            VIRTIO_BYTES,
-        ),
-    ] {
-        let digest = Digest::Sha256(sha256.to_string());
-        download_verified_until(
-            url,
-            &digest,
-            dest,
-            &mut |received, _| progress(download_stage(before, received)),
-            cancel,
-        )
-        .map_err(|error| match error {
-            Error::Checksum { .. } if url == WINDOWS_ISO_URL => {
-                Error::Engine("Microsoft published a new Windows 11 build; update Petribox".into())
-            }
-            other => other,
-        })?;
-        // A file already on disk and verified reports no progress of its own.
-        progress(download_stage(before, bytes));
-        check_cancel(cancel)?;
-    }
-
     let files = BuildFiles::new(&dir);
     let mut partial = PartialImage::new(&dir);
     for file in files.all() {
@@ -387,11 +558,13 @@ pub fn build_windows11(
     let create = ["create", "-q", "-f", "qcow2"].map(OsStr::new);
     let create = [
         &create[..],
-        &[files.disk.as_os_str(), OsStr::new(DISK_SIZE)],
+        &[files.disk.as_os_str(), OsStr::new(build.disk_size)],
     ]
     .concat();
     qemu_img(q, &create, "qemu-img could not make the disk")?;
-    let answer = autounattend(IMAGE_INDEX);
+    // The stick may hold the user's product key. It is one of the build's
+    // temporary files, so it is deleted when the build ends either way.
+    let answer = autounattend(build.answer);
     write_setup_stick(
         &files.stick,
         &[
@@ -416,7 +589,7 @@ pub fn build_windows11(
         net: Some(NetworkMode::None),
         ..Overrides::default()
     };
-    let spec = resolve(OS.as_str(), &overrides, os::host_cpus())?;
+    let spec = resolve(build.os.as_str(), &overrides, os::host_cpus())?;
     let boot = Boot {
         engine: &engine,
         spec: &spec,
@@ -424,11 +597,15 @@ pub fn build_windows11(
         disk: &files.disk,
         log: &log,
     };
-    let cdroms = [windows_iso.as_path(), virtio_iso.as_path()];
+    let cdroms = [build.windows_iso, build.virtio_iso];
     let setup = BootExtras {
         cdroms: &cdroms,
         setup_stick: Some(&files.stick),
         no_reboot: true,
+        image: ImageBoot {
+            windows_cpu: true,
+            ..ImageBoot::default()
+        },
         ..BootExtras::default()
     };
     let began = Instant::now();
@@ -455,8 +632,64 @@ pub fn build_windows11(
 
     check_cancel(cancel)?;
     progress(BuildStage::Seal);
-    let golden = paths.golden_disk(OS);
+    let golden = paths.golden_disk(build.os);
     let disk_bytes = seal(q, &files.disk, &files.sealed, &golden, cancel)?;
+    Ok((disk_bytes, idle_used_kb, partial))
+}
+
+/// Writes the manifest, which makes the image count as built.
+fn commit(paths: &DataPaths, partial: PartialImage, manifest: &ImageManifest) -> Result<()> {
+    if let Err(error) = partial.commit(manifest) {
+        let _ = fs::remove_file(paths.golden_disk(manifest.os));
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Builds the Windows 11 image under `images/windows11`. The caller has
+/// shown [`LICENSE_NOTICE`] and the person accepted it.
+///
+/// A build that fails leaves the downloads and `last-build.log` and nothing
+/// else. An image that is there already is never replaced.
+pub fn build_windows11(
+    q: &QemuInstall,
+    tuning: &Tuning,
+    paths: &DataPaths,
+    progress: &mut dyn FnMut(BuildStage),
+    cancel: &AtomicBool,
+) -> Result<ImageManifest> {
+    let dir = paths.image_dir(OS);
+    let _lock = begin(paths, OS, BUILD_LOCK)?;
+    let downloads = dir.join("download");
+    let windows_iso = downloads.join(WINDOWS_ISO_FILE);
+    let virtio_iso = downloads.join(VIRTIO_FILE);
+    let all = WINDOWS_ISO_BYTES + VIRTIO_BYTES;
+    fetch(
+        WINDOWS_ISO_URL,
+        WINDOWS_ISO_SHA256,
+        &windows_iso,
+        (0, WINDOWS_ISO_BYTES, all),
+        progress,
+        cancel,
+    )?;
+    fetch(
+        VIRTIO_URL,
+        VIRTIO_SHA256,
+        &virtio_iso,
+        (WINDOWS_ISO_BYTES, VIRTIO_BYTES, all),
+        progress,
+        cancel,
+    )?;
+
+    let build = WindowsBuild {
+        os: OS,
+        windows_iso: &windows_iso,
+        virtio_iso: &virtio_iso,
+        answer: &Answer::evaluation(),
+        disk_size: DISK_SIZE,
+    };
+    let (disk_bytes, idle_used_kb, partial) =
+        install_and_seal(q, tuning, paths, &build, progress, cancel)?;
     let manifest = ImageManifest {
         os: OS,
         release: WINDOWS_RELEASE.to_string(),
@@ -472,10 +705,73 @@ pub fn build_windows11(
         agent: Some(petribox_proto::VERSION),
         kind: None,
     };
-    if let Err(error) = partial.commit(&manifest) {
-        let _ = fs::remove_file(&golden);
-        return Err(error);
-    }
+    commit(paths, partial, &manifest)?;
+    Ok(manifest)
+}
+
+/// The user's own Windows 10 or 11 ISO, installed with no clicks and
+/// trimmed.
+#[derive(Clone, Debug)]
+pub struct OwnWindows {
+    pub iso: PathBuf,
+    pub answer: Answer,
+    /// The size of the new disk, as qemu-img takes it, such as `64G`.
+    pub disk_size: String,
+}
+
+/// Builds the `custom` image from the user's own Windows ISO: an
+/// unattended install with the virtio drivers, the agent and the trim, as
+/// for the Windows 11 image. Only the virtio drivers are downloaded.
+pub fn build_own_windows(
+    q: &QemuInstall,
+    tuning: &Tuning,
+    paths: &DataPaths,
+    own: &OwnWindows,
+    progress: &mut dyn FnMut(BuildStage),
+    cancel: &AtomicBool,
+) -> Result<ImageManifest> {
+    const CUSTOM: GuestOs = GuestOs::Custom;
+    crate::image_custom::check_iso(&own.iso)?;
+    let dir = paths.image_dir(CUSTOM);
+    let _lock = begin(paths, CUSTOM, OWN_BUILD_LOCK)?;
+    let virtio_iso = dir.join("download").join(VIRTIO_FILE);
+    fetch(
+        VIRTIO_URL,
+        VIRTIO_SHA256,
+        &virtio_iso,
+        (0, VIRTIO_BYTES, VIRTIO_BYTES),
+        progress,
+        cancel,
+    )?;
+    let sha256 = petribox_core::fetch::sha256_file(&own.iso)?;
+    check_cancel(cancel)?;
+
+    let build = WindowsBuild {
+        os: CUSTOM,
+        windows_iso: &own.iso,
+        virtio_iso: &virtio_iso,
+        answer: &own.answer,
+        disk_size: &own.disk_size,
+    };
+    let (disk_bytes, idle_used_kb, partial) =
+        install_and_seal(q, tuning, paths, &build, progress, cancel)?;
+    let release = crate::image_custom::release_name(&own.iso);
+    let manifest = ImageManifest {
+        os: CUSTOM,
+        source_url: format!("file:{release}"),
+        release,
+        source_sha256: sha256,
+        built_utc: utc_timestamp(SystemTime::now()),
+        firmware: "uefi".to_string(),
+        disk_bytes,
+        idle_used_kb,
+        kernel: None,
+        initrd: None,
+        root: None,
+        agent: Some(petribox_proto::VERSION),
+        kind: Some(SystemKind::Windows),
+    };
+    commit(paths, partial, &manifest)?;
     Ok(manifest)
 }
 
@@ -484,9 +780,112 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
+    /// Made at run time, so that no key-shaped text is in the source.
+    fn test_key() -> String {
+        ["ABCDE", "FGHIJ", "KLMNO", "PQRST", "UVW12"].join("-")
+    }
+
+    fn own(edition: Edition, key: Option<&str>, language: &str, trim: Trim) -> Result<Answer> {
+        Answer::new(edition, key.map(str::to_string), language, trim)
+    }
+
+    #[test]
+    fn the_evaluation_installs_its_only_edition_with_no_key() {
+        let xml = autounattend(&Answer::evaluation());
+        assert!(xml.contains("<Key>/IMAGE/INDEX</Key>") && xml.contains("<Value>1</Value>"));
+        assert!(!xml.contains("<ProductKey>"));
+        assert!(xml.contains("<UILanguage>en-US</UILanguage>"));
+        assert!(xml.contains("-Trim standard"));
+    }
+
+    #[test]
+    fn your_key_picks_the_edition() {
+        let answer = own(
+            Edition::First,
+            Some(" abcde-fghij-klmno-pqrst-uvw12 "),
+            "en-US",
+            Trim::Super,
+        )
+        .unwrap();
+        let xml = autounattend(&answer);
+        assert!(xml.contains(&format!("<Key>{}</Key>", test_key())), "{xml}");
+        assert!(!xml.contains("/IMAGE/INDEX"), "the key decides the edition");
+        assert!(xml.contains("-Trim super"));
+    }
+
+    /// Microsoft publishes these KMS client setup keys on Microsoft Learn
+    /// ("KMS client activation and product keys"). Windows installs with
+    /// them and stays unactivated until the user activates it.
+    #[test]
+    fn without_a_key_the_edition_gets_microsofts_setup_key() {
+        for (edition, key) in [
+            (Edition::Pro, "W269N-WFGWX-YVC9B-4J6C9-T83GX"), // privacy-check: allow (published by Microsoft)
+            (Edition::Education, "NW6C2-QMPVW-D7KKK-3GKT6-VCFB2"), // privacy-check: allow (published by Microsoft)
+            (Edition::Enterprise, "NPPR9-FWDCX-D2C8J-H872K-2YT43"), // privacy-check: allow (published by Microsoft)
+        ] {
+            let xml = autounattend(&own(edition, None, "en-US", Trim::Standard).unwrap());
+            assert!(xml.contains(&format!("<Key>{key}</Key>")), "{edition:?}");
+            assert!(!xml.contains("/IMAGE/INDEX"));
+        }
+    }
+
+    #[test]
+    fn the_language_goes_everywhere_setup_reads_one() {
+        let xml = autounattend(&own(Edition::Pro, None, "de-DE", Trim::Standard).unwrap());
+        assert_eq!(xml.matches("de-DE").count(), 9, "{xml}");
+        assert!(!xml.contains("en-US"));
+    }
+
+    #[test]
+    fn values_that_could_break_the_xml_are_refused() {
+        for key in ["<Key>", "AAAAA-BBBBB", "AAAAA-BBBBB-CCCCC-DDDDD-EEEE&", ""] {
+            assert!(
+                own(Edition::First, Some(key), "en-US", Trim::Standard).is_err(),
+                "{key}"
+            );
+        }
+        for language in ["", "en", "en-US<", "en_US", "english-language"] {
+            assert!(
+                own(Edition::Pro, None, language, Trim::Standard).is_err(),
+                "{language}"
+            );
+        }
+        own(Edition::Pro, None, "sr-Latn-RS", Trim::Standard).unwrap();
+    }
+
+    #[test]
+    fn a_key_is_never_shown_in_debug_output() {
+        let answer = own(Edition::First, Some(&test_key()), "en-US", Trim::Standard).unwrap();
+        assert!(!format!("{answer:?}").contains("ABCDE"));
+    }
+
+    #[test]
+    fn drivers_are_listed_for_windows_10_and_11() {
+        let xml = autounattend(&Answer::evaluation());
+        assert!(xml.contains(":\\viostor\\w10\\amd64</Path>"));
+        assert!(xml.contains(":\\viostor\\w11\\amd64</Path>"));
+    }
+
+    #[test]
+    fn the_trim_keeps_defender_and_removes_setups_answer_copy() {
+        assert!(!FIRST_LOGON.contains("DisableRealtimeMonitoring"));
+        assert!(!FIRST_LOGON.contains("DisableAntiSpyware"));
+        assert!(FIRST_LOGON.contains("Panther"));
+        assert!(FIRST_LOGON.contains("$Trim -eq 'super'"));
+        assert!(FIRST_LOGON.contains("w10"));
+    }
+
+    #[test]
+    fn trim_levels_read_and_print_the_same() {
+        for trim in [Trim::Standard, Trim::Super] {
+            assert_eq!(trim.as_str().parse(), Ok(trim));
+        }
+        assert!("off".parse::<Trim>().is_err());
+    }
+
     #[test]
     fn the_answer_file_has_every_blank_filled() {
-        let xml = autounattend(1);
+        let xml = autounattend(&Answer::evaluation());
         assert!(!xml.contains("@@"), "a placeholder is left");
         assert!(xml.contains("<Value>1</Value>"));
         for letter in LETTERS.chars() {
@@ -495,12 +894,12 @@ mod tests {
                 "{letter}"
             );
         }
-        assert_eq!(xml.matches("wcm:keyValue=").count(), LETTERS.len());
+        assert_eq!(xml.matches("wcm:keyValue=").count(), 2 * LETTERS.len());
     }
 
     #[test]
     fn the_answer_file_makes_tester_and_runs_the_first_logon_script() {
-        let xml = autounattend(1);
+        let xml = autounattend(&Answer::evaluation());
         assert!(xml.contains("<Name>tester</Name>"));
         assert!(xml.contains("<HideOnlineAccountScreens>true</HideOnlineAccountScreens>"));
         assert!(xml.contains("first-logon.ps1 -Stick %d:"));
@@ -518,7 +917,7 @@ mod tests {
     #[test]
     fn the_answer_file_is_well_formed_xml() {
         // Every element that opens also closes, in order.
-        let xml = autounattend(1);
+        let xml = autounattend(&Answer::evaluation());
         let mut open: Vec<String> = Vec::new();
         let mut rest = xml.as_str();
         while let Some(start) = rest.find('<') {
@@ -556,15 +955,16 @@ mod tests {
 
     #[test]
     fn both_downloads_fill_one_progress_bar() {
-        let all = Some(WINDOWS_ISO_BYTES + VIRTIO_BYTES);
-        assert_eq!(download_stage(0, 0), BuildStage::Download(0, all));
+        let total = WINDOWS_ISO_BYTES + VIRTIO_BYTES;
+        let all = Some(total);
+        assert_eq!(download_stage(0, 0, total), BuildStage::Download(0, all));
         assert_eq!(
-            download_stage(WINDOWS_ISO_BYTES, 0),
+            download_stage(WINDOWS_ISO_BYTES, 0, total),
             BuildStage::Download(WINDOWS_ISO_BYTES, all),
             "the drivers start where Windows ended"
         );
         assert_eq!(
-            download_stage(WINDOWS_ISO_BYTES, VIRTIO_BYTES),
+            download_stage(WINDOWS_ISO_BYTES, VIRTIO_BYTES, total),
             BuildStage::Download(WINDOWS_ISO_BYTES + VIRTIO_BYTES, all)
         );
     }
