@@ -55,6 +55,8 @@ const VIRTIO_BYTES: u64 = 877_373_440;
 const OS: GuestOs = GuestOs::Windows11;
 const AUTOUNATTEND: &str = include_str!("../assets/windows11-autounattend.xml");
 const FIRST_LOGON: &str = include_str!("../assets/windows11-first-logon.ps1");
+/// Installs the bundled programs before the user exists (specialize pass).
+const APPS: &str = include_str!("../assets/windows11-apps.ps1");
 const START: &str = include_str!("../assets/windows11-start.ps1");
 const DISK_SIZE: &str = "64G";
 const INSTALL_LIMIT: Duration = Duration::from_secs(90 * 60);
@@ -669,6 +671,7 @@ fn install_and_seal(
         (WINDOWS_AGENT.name, build.agent),
     ];
     if let Some(vlc) = build.vlc {
+        stick.push(("apps.ps1", APPS.as_bytes()));
         stick.push((crate::apps::vlc::WINDOWS_FILE, vlc));
     }
     write_setup_stick(&files.stick, &stick)?;
@@ -1141,50 +1144,59 @@ mod tests {
     }
 
     #[test]
+    fn the_media_player_installs_before_the_user_exists() {
+        // Windows gives a new user the defaults imported before the user's
+        // first sign-in, so the player goes in during the specialize pass.
+        let xml = autounattend(&Answer::evaluation());
+        let specialize = &xml[xml.find("pass=\"specialize\"").unwrap()..];
+        let specialize = &specialize[..specialize.find("</settings>").unwrap()];
+        assert!(specialize.contains("RunSynchronous"), "{specialize}");
+        assert!(specialize.contains("apps.ps1 -Stick %d:"), "{specialize}");
+    }
+
+    #[test]
     fn the_media_player_installs_without_going_online() {
-        let script = FIRST_LOGON;
-        let install = script
-            .find(crate::apps::vlc::WINDOWS_FILE)
-            .expect("the first-logon script installs VLC Redesign");
-        let line = &script[install..script[install..].find('\n').unwrap() + install];
-        assert!(script.contains("'/VERYSILENT'"));
+        assert!(APPS.contains(crate::apps::vlc::WINDOWS_FILE));
+        assert!(APPS.contains("'/VERYSILENT'"));
         // No daily update check and no online subtitles: a sandbox sends
         // nothing on its own.
         for switch in ["/NOUPDATECHECK", "/NOONLINESUBS", "/ALLUSERS"] {
-            assert!(script.contains(switch), "{switch} missing near {line}");
+            assert!(APPS.contains(switch), "{switch}");
         }
     }
 
     #[test]
     fn a_media_player_setup_that_hangs_cannot_hold_up_the_build() {
-        let step = &FIRST_LOGON[FIRST_LOGON.find("PETRI-STEP apps").unwrap()..];
-        let step = &step[..step.find("PETRI-STEP trim").unwrap()];
         // Start-Process -Wait also waits for every program setup started,
         // such as the player itself, which never ends.
-        assert!(!step.contains("-Wait"), "{step}");
-        assert!(step.contains(".WaitForExit(600000)"), "{step}");
-        assert!(step.contains("/LOG="), "{step}");
+        assert!(!APPS.contains("-Wait"));
+        assert!(APPS.contains(".WaitForExit(600000)"));
+        assert!(APPS.contains("/LOG="));
         // Nothing setup opened keeps running into the image.
-        assert!(step.contains("Get-Process -Name 'vlc*'"), "{step}");
+        assert!(APPS.contains("Get-Process -Name 'vlc*'"));
     }
 
     #[test]
     fn the_media_player_opens_videos_and_music_by_default() {
-        assert!(FIRST_LOGON.contains("DefaultAssociationsConfiguration"));
+        assert!(APPS.contains("/Import-DefaultAppAssociations:"));
         for ext in [".mp4", ".mkv", ".mp3", ".flac"] {
-            assert!(FIRST_LOGON.contains(&format!("'{ext}'")), "{ext}");
+            assert!(APPS.contains(&format!("'{ext}'")), "{ext}");
         }
-        assert!(FIRST_LOGON.contains("VLCRedesign$ext"));
+        assert!(APPS.contains("VLCRedesign$ext"));
+        // A policy read at sign-in does not replace a choice Windows made.
+        assert!(!FIRST_LOGON.contains("DefaultAssociationsConfiguration"));
     }
 
     #[test]
     fn a_media_player_that_fails_to_install_does_not_fail_the_build() {
-        // The step reports and goes on; only the system itself is required.
+        // The script notes what went wrong and goes on; the first sign-in
+        // reports the notes. Only the system itself is required.
+        assert!(APPS.contains("try {"));
+        assert!(!APPS.contains("throw"));
         let step = &FIRST_LOGON[FIRST_LOGON.find("PETRI-STEP apps").unwrap()..];
         let step = &step[..step.find("PETRI-STEP trim").unwrap()];
-        assert!(step.contains("try {"), "{step}");
+        assert!(step.contains("apps-notes.txt"), "{step}");
         assert!(step.contains("PETRI-NOTE"), "{step}");
-        assert!(!step.contains("throw"), "{step}");
     }
 
     #[test]
