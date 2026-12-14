@@ -198,6 +198,8 @@ pub struct Picker {
     pub installing_update: bool,
     /// The release installed while the app runs; it shows until a restart.
     pub update_installed: Option<String>,
+    /// That release was checked against the checksums only.
+    pub update_unattested: bool,
     /// Redacted data folder path shown in Settings.
     pub data_folder: String,
     /// Whether the Settings modal is open.
@@ -233,6 +235,7 @@ impl Picker {
             update: None,
             installing_update: false,
             update_installed: None,
+            update_unattested: false,
             data_folder: String::new(),
             show_settings: false,
             build_log: None,
@@ -404,17 +407,26 @@ impl Picker {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add(theme::primary_button(
-                                    "Restart now",
-                                    egui::vec2(0.0, 24.0),
-                                    p,
-                                ))
+                                .add_enabled(
+                                    !self.busy,
+                                    theme::primary_button("Restart now", egui::vec2(0.0, 24.0), p),
+                                )
+                                .on_disabled_hover_text("Wait for the setup to finish")
                                 .clicked()
                             {
                                 *action = Some(Action::RestartApp);
                             }
                         });
                     });
+                    if self.update_unattested {
+                        ui.label(
+                            RichText::new(
+                                "It was checked against the release checksums only. Install the GitHub CLI to also check that Petribox's release workflow built it.",
+                            )
+                            .small()
+                            .color(p.text_muted),
+                        );
+                    }
                 });
             ui.add_space(10.0);
             return;
@@ -3311,5 +3323,19 @@ mod tests {
         h.get_by_label("Restart now").click();
         h.run();
         assert_eq!(h.state().2, Some(Action::RestartApp));
+
+        // A running setup would be cut off by the restart.
+        h.state_mut().0.busy = true;
+        h.run();
+        assert!(h.get_by_label("Restart now").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn an_update_without_the_attestation_says_so() {
+        let mut p = picker(ready_ubuntu());
+        p.update_installed = Some("v0.2.0".into());
+        p.update_unattested = true;
+        let h = harness(p);
+        h.get_by_label_contains("checked against the release checksums only");
     }
 }

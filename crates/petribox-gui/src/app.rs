@@ -417,15 +417,27 @@ impl App {
     /// Asks GitHub for a newer release once the window is up, at most once a
     /// day, and only when the settings allow it.
     fn check_for_update(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.update_install
-            && let Ok(outcome) = rx.try_recv()
-        {
+        let finished = match &self.update_install {
+            Some(rx) => match rx.try_recv() {
+                Ok(outcome) => Some(outcome),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                // The worker ended without an answer.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(crate::update::InstallOutcome::Failed(
+                        "The update stopped without a result.".into(),
+                    ))
+                }
+            },
+            None => None,
+        };
+        if let Some(outcome) = finished {
             self.update_install = None;
             self.picker.installing_update = false;
             self.picker.busy = self.job.is_some();
-            if let crate::update::InstallOutcome::Updated { latest } = &outcome {
+            if let crate::update::InstallOutcome::Updated { latest, attested } = &outcome {
                 self.picker.update = None;
                 self.picker.update_installed = Some(latest.clone());
+                self.picker.update_unattested = !attested;
             } else {
                 let (clear_banner, text) = crate::update::install_notice(&outcome);
                 if clear_banner {
