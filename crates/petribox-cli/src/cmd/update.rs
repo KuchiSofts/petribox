@@ -167,7 +167,7 @@ fn download_and_swap(
     let sums = update::release_sums(&fetch::fetch_text_as(&sums_url, CLIENT)?)?;
     let mut progress = progress_printer();
     update::stage(tag, &sums, staging, &mut progress, stop)?;
-    let attestation = match attestation_plan(args.no_attestation, gh().is_some()) {
+    let attestation = match attestation_plan(args.no_attestation, gh_signed_in()) {
         Plan::Check => check_attestation(staging, tag, stop)?,
         Plan::Without(why) => why,
     };
@@ -180,6 +180,21 @@ fn download_and_swap(
 
 fn gh() -> Option<std::path::PathBuf> {
     update::find_gh(std::env::var_os("PATH").as_deref())
+}
+
+/// `gh attestation verify` needs a signed-in GitHub CLI. One that is
+/// installed but signed out counts as missing, so the update still goes
+/// ahead with the checksums instead of failing every time.
+fn gh_signed_in() -> bool {
+    gh().is_some_and(|gh| {
+        Command::new(gh)
+            .args(["auth", "status"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
 }
 
 /// Asks the GitHub CLI to check that each program was built by the Petribox

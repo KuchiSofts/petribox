@@ -58,7 +58,8 @@ pub const UPDATE_ARGS: [&str; 3] = ["update", "--yes", "--json"];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallOutcome {
     /// A newer release was installed; the user must restart Petribox to use it.
-    Updated { latest: String },
+    /// `attested` is false when only the checksums were checked.
+    Updated { latest: String, attested: bool },
     /// Already on the newest release.
     UpToDate { current: String },
     /// The update failed or could not start; the message is ready to show as-is.
@@ -78,6 +79,7 @@ pub fn parse_install_output(stdout: &str, stderr: &str, success: bool) -> Instal
             if updated && let Some(latest) = value["latest"].as_str() {
                 return InstallOutcome::Updated {
                     latest: for_terminal(latest.trim()),
+                    attested: value["attestation"].as_str() == Some("verified"),
                 };
             }
             if !updated && let Some(current) = value["current"].as_str() {
@@ -108,7 +110,7 @@ pub fn parse_install_output(stdout: &str, stderr: &str, success: bool) -> Instal
 /// Returns `(clear_update_banner, notice_text)` for an update install outcome.
 pub fn install_notice(outcome: &InstallOutcome) -> (bool, String) {
     match outcome {
-        InstallOutcome::Updated { latest } => (
+        InstallOutcome::Updated { latest, .. } => (
             true,
             format!(
                 "Updated Petribox to {latest}. Close and reopen the Petribox app to use the new version."
@@ -126,10 +128,6 @@ pub fn install_notice(outcome: &InstallOutcome) -> (bool, String) {
 pub fn still_new(found: Option<Release>, installed: Option<&str>) -> Option<Release> {
     found.filter(|release| Some(release.tag.as_str()) != installed)
 }
-
-/// How long an update may take before it is stopped. The programs are about
-/// 30 MB, so this is only reached when the network hangs.
-const INSTALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// Starts the Petribox app again, from the same place: after an update that
 /// is the new program.
@@ -205,28 +203,17 @@ fn run_install() -> InstallOutcome {
     };
     let out = read(child.stdout.take().map(|p| Box::new(p) as _));
     let err = read(child.stderr.take().map(|p| Box::new(p) as _));
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < INSTALL_DEADLINE => {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
+    // Never killed: petri's downloads already give up on a stalled network,
+    // and a kill during the swap would skip its roll-back.
+    let status = child.wait();
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
     match status {
-        Some(status) => parse_install_output(&stdout, &stderr, status.success()),
-        None => InstallOutcome::Failed(
-            "The update took more than 15 minutes, so it was stopped. Check the network and try again."
-                .into(),
-        ),
+        Ok(status) => parse_install_output(&stdout, &stderr, status.success()),
+        Err(e) => InstallOutcome::Failed(format!(
+            "Could not wait for petri update: {}",
+            scrub(&e.to_string())
+        )),
     }
 }
 
@@ -369,6 +356,16 @@ mod tests {
             outcome,
             InstallOutcome::Updated {
                 latest: "v0.2.0".into(),
+                attested: true,
+            }
+        );
+        let unchecked =
+            r#"{"current":"0.1.0","latest":"v0.2.0","updated":true,"attestation":"unavailable"}"#;
+        assert_eq!(
+            parse_install_output(unchecked, "", true),
+            InstallOutcome::Updated {
+                latest: "v0.2.0".into(),
+                attested: false,
             }
         );
         let (clear, msg) = install_notice(&outcome);
