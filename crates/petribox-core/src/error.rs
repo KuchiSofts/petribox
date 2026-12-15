@@ -50,12 +50,13 @@ pub enum Error {
     #[error("cancelled")]
     Cancelled,
     #[error(
-        "this sandbox's image has no guest agent. Rebuild the image to copy files in: `petri image remove ubuntu`, then `petri image build ubuntu`."
+        "this sandbox's guest agent is not connected, so its image may have none. Rebuild the image: find its name with `petri image list`, then run `petri image remove <name>` and `petri image build <name>`."
     )]
     AgentMissing,
     #[error(
-        "This image was built by an older Petribox that cannot do this. Rebuild it with \
-         `petri image remove ubuntu` and `petri image build ubuntu`."
+        "This image was built by an older Petribox that cannot do this. Rebuild it: find its \
+         name with `petri image list`, then run `petri image remove <name>` and \
+         `petri image build <name>`."
     )]
     OldAgent,
     /// The sandbox runs a system without the Petribox agent, such as one
@@ -173,6 +174,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod remote_tests {
     use super::*;
+
+    /// Windows sandboxes have an agent too; the advice must fit every system.
+    #[test]
+    fn rebuild_advice_names_no_one_system() {
+        for error in [Error::AgentMissing, Error::OldAgent] {
+            let text = error.to_string();
+            assert!(!text.to_lowercase().contains("ubuntu"), "{text}");
+            assert!(text.contains("petri image list"), "{text}");
+        }
+    }
 
     #[test]
     fn a_remote_error_keeps_code_and_text() {

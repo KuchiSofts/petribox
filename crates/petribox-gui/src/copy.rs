@@ -126,7 +126,7 @@ pub fn skipped_line(name: &str, why: SkipReason) -> String {
 }
 
 /// What a sandbox without the guest agent says to a copy.
-pub const NEEDS_REBUILD: &str = "Rebuild the Ubuntu image to copy files in";
+pub const NEEDS_REBUILD: &str = "Rebuild this system's image to copy files in";
 
 /// Why a copy failed, in words.
 pub fn failure(error: &Error) -> String {
@@ -170,6 +170,10 @@ mod tests {
     #[test]
     fn a_missing_agent_asks_for_a_rebuild() {
         assert_eq!(failure(&Error::AgentMissing), NEEDS_REBUILD);
+        assert!(
+            !NEEDS_REBUILD.contains("Ubuntu"),
+            "Windows has an agent too"
+        );
     }
 
     /// What a drop does, on a real sandbox: a folder with a Hebrew name and a
