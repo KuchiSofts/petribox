@@ -25,6 +25,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Windows sandbox stayed on "Display output is not active" (issue #67).
 - The "Install your own system" dialog scrolls in a short window, so
   Start install no longer falls below the window edge (issue #56).
+- A new Windows sandbox no longer gets busy about two minutes after it
+  starts. The Windows Update orchestrator and its repair service woke up
+  then and used one to two CPU cores for about a minute; they and their
+  scheduled tasks are now turned off, along with Store and Edge updates.
+  Rebuild the Windows 11 image to get this.
 - Windows sandboxes no longer offer AVX through CPUID while it cannot be
   used. Programs that check only the AVX2 bit crashed at start; one of
   them was the VLC Redesign installer ("Runtime error 255").

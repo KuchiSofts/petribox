@@ -57,6 +57,8 @@ const AUTOUNATTEND: &str = include_str!("../assets/windows11-autounattend.xml");
 const FIRST_LOGON: &str = include_str!("../assets/windows11-first-logon.ps1");
 /// Installs the bundled programs before the user exists (specialize pass).
 const APPS: &str = include_str!("../assets/windows11-apps.ps1");
+/// Turns Windows Update off for good, as SYSTEM (specialize pass).
+const QUIET: &str = include_str!("../assets/windows11-quiet.ps1");
 const START: &str = include_str!("../assets/windows11-start.ps1");
 const DISK_SIZE: &str = "64G";
 const INSTALL_LIMIT: Duration = Duration::from_secs(90 * 60);
@@ -704,6 +706,7 @@ fn install_and_seal(
         ("Autounattend.xml", answer.as_bytes()),
         ("first-logon.ps1", FIRST_LOGON.as_bytes()),
         ("start.ps1", START.as_bytes()),
+        ("quiet.ps1", QUIET.as_bytes()),
         (WINDOWS_AGENT.name, build.agent),
     ];
     stick.extend(player_files(build.player));
@@ -1157,6 +1160,49 @@ mod tests {
             );
         }
         assert_eq!(xml.matches("wcm:keyValue=").count(), LETTERS.len());
+    }
+
+    /// Windows Update and its helpers busied a new sandbox for a minute,
+    /// two minutes after every start. Only SYSTEM may turn them off for
+    /// good, and Windows setup turns the update service back on, so it is
+    /// done at the first sign-in, after setup.
+    #[test]
+    fn windows_update_is_turned_off_as_system_after_setup() {
+        let xml = autounattend(&Answer::evaluation());
+        assert!(!xml.contains("quiet.ps1"), "setup would undo it");
+        assert!(FIRST_LOGON.contains("\\quiet.ps1"));
+        assert!(FIRST_LOGON.contains("NT AUTHORITY\\SYSTEM"));
+        // It waits for the task, then removes it.
+        assert!(QUIET.contains("quiet.done"));
+        assert!(FIRST_LOGON.contains("quiet.done"));
+        assert!(FIRST_LOGON.contains("Unregister-ScheduledTask -TaskName 'Petribox quiet'"));
+        let run = FIRST_LOGON
+            .find("Start-ScheduledTask -TaskName 'Petribox quiet'")
+            .unwrap();
+        let notes = FIRST_LOGON.find("quiet-notes.txt").unwrap();
+        assert!(run < notes, "its notes are read after it ran");
+        // The component cleanup turns the update service back on.
+        let cleanup = FIRST_LOGON.find("/StartComponentCleanup").unwrap();
+        assert!(cleanup < run, "it runs after the component cleanup");
+        for service in ["UsoSvc", "WaaSMedicSvc"] {
+            assert!(QUIET.contains(&format!("'{service}'")), "{service}");
+        }
+        assert!(QUIET.contains("-Name Start -Value 4"));
+        for tasks in [
+            "\\Microsoft\\Windows\\UpdateOrchestrator\\",
+            "\\Microsoft\\Windows\\WaaSMedic\\",
+        ] {
+            assert!(QUIET.contains(tasks), "{tasks}");
+        }
+        // Optional: a failure is noted, never thrown.
+        assert!(!QUIET.contains("throw"));
+    }
+
+    #[test]
+    fn nothing_updates_itself_after_a_sandbox_starts() {
+        assert!(FIRST_LOGON.contains("Set-Policy 'WindowsStore' 'AutoDownload' 2"));
+        assert!(FIRST_LOGON.contains("'edgeupdate'"));
+        assert!(FIRST_LOGON.contains("MicrosoftEdgeUpdate"));
     }
 
     #[test]
