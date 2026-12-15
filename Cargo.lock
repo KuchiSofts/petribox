@@ -2112,7 +2112,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "petribox-agent"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "petribox-proto",
  "rustix 1.1.6",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "petribox-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "petribox-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "petribox-proto",
  "serde",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "petribox-engine-qemu"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "fatfs",
  "petribox-agent",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "petribox-gui"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "clap",
  "eframe",
@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "petribox-net"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "heapless",
  "smoltcp",
@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "petribox-proto"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3769,7 +3769,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "regex",
  "serde_json",
