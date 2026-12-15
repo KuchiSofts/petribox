@@ -20,6 +20,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The "Install your own system" dialog scrolls in a short window, so
+  Start install no longer falls below the window edge (issue #56).
 - Windows sandboxes no longer offer AVX through CPUID while it cannot be
   used. Programs that check only the AVX2 bit crashed at start; one of
   them was the VLC Redesign installer ("Runtime error 255").
