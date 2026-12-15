@@ -837,7 +837,7 @@ fn an_image_with_an_old_agent_says_to_rebuild_it() {
         let said = run_program(&paths.run().join(&id), &req, &mut |_| true)
             .unwrap_err()
             .to_string();
-        assert!(said.contains("petri image build ubuntu"), "{said}");
+        assert!(said.contains("petri image build <name>"), "{said}");
     });
 }
 
@@ -881,7 +881,7 @@ fn a_copy_out_streams_progress_then_lands() {
         let said = copy_out(&paths.run().join(&id), &req, &mut |_| true)
             .unwrap_err()
             .to_string();
-        assert!(said.contains("petri image build ubuntu"), "{said}");
+        assert!(said.contains("petri image build <name>"), "{said}");
         assert!(!paths.root.join("out2").exists());
     });
 }

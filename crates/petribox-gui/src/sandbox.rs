@@ -990,7 +990,7 @@ mod tests {
             let mut h = harness(running(Role::Owner { keep: false }, NetworkMode::Internet));
             drop_files(&mut h, &["a.txt"]);
             h.run_steps(2);
-            h.get_by_label("Rebuild the Ubuntu image to copy files in");
+            h.get_by_label(crate::copy::NEEDS_REBUILD);
         }
 
         #[test]
