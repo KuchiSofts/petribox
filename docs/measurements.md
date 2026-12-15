@@ -30,7 +30,31 @@ The Ubuntu kernel has the disk, ext4 and virtio drivers built in, so it can moun
 
 Starting from a saved snapshot was tried as well. QEMU 11.1 under the Windows hypervisor refuses to save one ("State blocked due to missing dirty memory tracking support"), so that path is closed for now.
 
+## Windows 11: the agent without PowerShell
+
+Measured on 2026-12-15 with `petri run` on a kept Windows 11 sandbox (`persist = true`), before and after its agent was swapped for the new one.
+
+| Agent started by | Start times |
+|---|---|
+| A Windows PowerShell loop (`start.ps1`) | 22.6 s (first start), 18.4 s |
+| The sign-in task directly | 11.7 s, 12.0 s, 11.6 s, 11.7 s |
+
+Inside the guest, the PowerShell process existed 6.4 s after boot, but its script began only about 14 s after boot: Windows PowerShell is slow to start while the desktop signs in. The agent now has no window and starts again on its own, so the sign-in task runs it directly. A new image is needed to get this.
+
+The first start of the kept sandbox took 4 s longer than the later ones, so Windows does some work once on the first start after the image is made. A throwaway sandbox starts from the image every time.
+
 ## Tried and dropped
+
+Measured on 2026-12-15, starts of the two variants taken in turns in one session:
+
+| Change | Default | With the change |
+|---|---|---|
+| Ubuntu with 8 or 2 CPUs instead of 4 (6 starts each) | 9.2 s median with 4 | 9.5 s with 8, 10.5 s with 2 |
+| Disk writes not flushed (`cache=unsafe`), Ubuntu, 5 starts each | 9.4 s median | 9.5 s |
+| Disk writes not flushed (`cache=unsafe`), Windows 11, 4 starts each | 23.7 s median | 23.6 s |
+
+Four CPUs stay the default, and the disk cache stays as it is.
+
 
 Measured on 2026-12-14 with `cargo xtask bench-start --runs 10 --headless`, one image before and one after each change.
 

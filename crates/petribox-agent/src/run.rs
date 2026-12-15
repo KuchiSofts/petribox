@@ -172,7 +172,15 @@ fn ended(status: ExitStatus, timed_out: bool) -> Event {
 fn own_group(command: &mut Command) {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
-    #[cfg(not(unix))]
+    // The agent has no console of its own on Windows. A console program
+    // it runs gets a hidden one instead of a new window on the desktop.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = command;
 }
 

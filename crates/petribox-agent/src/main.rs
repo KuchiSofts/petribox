@@ -4,6 +4,9 @@
 //! reports CPU and memory use. It only answers; it never asks the host for
 //! anything.
 #![forbid(unsafe_code)]
+// On Windows the sign-in task starts the agent directly, so it must not
+// open a console window on the desktop.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -13,11 +16,21 @@ fn main() {
     }
 }
 
+/// Runs for as long as Windows does. The agent stops when its port is not
+/// there yet early in the sign-in, or when the link breaks, and then starts
+/// again. Each stop is noted on the first serial port, which the host keeps
+/// in the sandbox's serial.log.
 #[cfg(windows)]
 fn main() {
-    if let Err(error) = windows::run() {
-        eprintln!("petribox-agent: {error}");
-        std::process::exit(1);
+    loop {
+        // A panic ends only this round, not the loop.
+        let why = match std::panic::catch_unwind(windows::run) {
+            Ok(Ok(())) => "the link ended".to_string(),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "it panicked".to_string(),
+        };
+        windows::note(&format!("PETRI-AGENT stopped: {why}"));
+        std::thread::sleep(petribox_agent::RESTART_PAUSE);
     }
 }
 
@@ -39,6 +52,13 @@ mod windows {
     /// The virtio serial port named `petribox.agent`, as the vioserial
     /// driver shows it.
     const PORT: &str = r"\\.\Global\petribox.agent";
+
+    /// Writes one line to the first serial port, if it can.
+    pub fn note(line: &str) {
+        if let Ok(mut port) = std::fs::OpenOptions::new().write(true).open(r"\\.\COM1") {
+            let _ = writeln!(port, "{line}\r");
+        }
+    }
 
     fn home() -> PathBuf {
         std::env::var_os("USERPROFILE")

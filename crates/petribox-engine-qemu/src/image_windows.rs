@@ -59,7 +59,6 @@ const FIRST_LOGON: &str = include_str!("../assets/windows11-first-logon.ps1");
 const APPS: &str = include_str!("../assets/windows11-apps.ps1");
 /// Turns the Windows Update scan off, as SYSTEM (first sign-in, after setup).
 const QUIET: &str = include_str!("../assets/windows11-quiet.ps1");
-const START: &str = include_str!("../assets/windows11-start.ps1");
 const DISK_SIZE: &str = "64G";
 const INSTALL_LIMIT: Duration = Duration::from_secs(90 * 60);
 const BUILD_LOCK: &str = "the windows11 image (a build of it is running)";
@@ -705,7 +704,6 @@ fn install_and_seal(
     let mut stick = vec![
         ("Autounattend.xml", answer.as_bytes()),
         ("first-logon.ps1", FIRST_LOGON.as_bytes()),
-        ("start.ps1", START.as_bytes()),
         ("quiet.ps1", QUIET.as_bytes()),
         (WINDOWS_AGENT.name, build.agent),
     ];
@@ -1334,18 +1332,30 @@ mod tests {
     }
 
     #[test]
-    fn the_elevated_task_runs_a_script_only_administrators_can_change() {
+    fn the_elevated_task_runs_a_program_only_administrators_can_change() {
         // ProgramData lets every user add files; Program Files does not.
-        assert!(FIRST_LOGON.contains(r#"Copy-Item "$Stick\start.ps1" "$install\start.ps1""#));
-        assert!(FIRST_LOGON.contains(r#"-File `"$install\start.ps1`""#));
-        assert!(!FIRST_LOGON.contains(r"$home_dir\start.ps1"));
+        assert!(FIRST_LOGON.contains(r"$install = 'C:\Program Files\Petribox'"));
+        assert!(FIRST_LOGON.contains(r#"-Execute "$install\petribox-agent.exe""#));
+    }
+
+    /// Windows PowerShell takes about 8 s to start while the desktop signs
+    /// in, and the sandbox is ready only once the agent says hello. The
+    /// logon task starts the agent itself, which restarts on its own.
+    #[test]
+    fn the_agent_starts_at_sign_in_without_powershell() {
+        let task = FIRST_LOGON
+            .lines()
+            .find(|line| line.contains("New-ScheduledTaskAction") && line.contains("$action"))
+            .expect("the agent's task action");
+        assert!(!task.contains("powershell"), "{task}");
+        assert!(!FIRST_LOGON.contains("start.ps1"));
     }
 
     #[test]
     fn the_scripts_are_plain_ascii() {
         // Windows PowerShell 5.1 reads a file without a byte order mark in
         // the system code page, so anything but ASCII could change meaning.
-        for (name, text) in [("first-logon", FIRST_LOGON), ("start", START)] {
+        for (name, text) in [("first-logon", FIRST_LOGON), ("quiet", QUIET)] {
             assert!(text.is_ascii(), "{name}");
         }
     }
