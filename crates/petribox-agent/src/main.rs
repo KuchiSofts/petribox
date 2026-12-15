@@ -22,7 +22,13 @@ fn main() {
 /// in the sandbox's serial.log.
 #[cfg(windows)]
 fn main() {
+    // There is no console to print a panic to.
+    std::panic::set_hook(Box::new(|info| {
+        windows::note(&format!("PETRI-AGENT panic: {info}"));
+    }));
+    let mut stops: u32 = 0;
     loop {
+        let began = std::time::Instant::now();
         // A panic ends only this round, not the loop.
         let why = match std::panic::catch_unwind(windows::run) {
             Ok(Ok(())) => "the link ended".to_string(),
@@ -30,7 +36,13 @@ fn main() {
             Err(_) => "it panicked".to_string(),
         };
         windows::note(&format!("PETRI-AGENT stopped: {why}"));
-        std::thread::sleep(petribox_agent::RESTART_PAUSE);
+        // A round that ran for a while was not a fault that repeats.
+        stops = if began.elapsed() > std::time::Duration::from_secs(60) {
+            0
+        } else {
+            stops.saturating_add(1)
+        };
+        std::thread::sleep(petribox_agent::restart_pause(stops));
     }
 }
 
@@ -52,6 +64,14 @@ mod windows {
     /// The virtio serial port named `petribox.agent`, as the vioserial
     /// driver shows it.
     const PORT: &str = r"\\.\Global\petribox.agent";
+
+    struct CancelOnEnd(win::Port);
+
+    impl Drop for CancelOnEnd {
+        fn drop(&mut self) {
+            self.0.cancel_io();
+        }
+    }
 
     /// Writes one line to the first serial port, if it can.
     pub fn note(line: &str) {
@@ -112,6 +132,10 @@ mod windows {
     pub fn run() -> io::Result<()> {
         // The port opens once; reading and writing share it (see win::Port).
         let mut port = win::Port::open(PORT)?;
+        // However this round ends, even by a panic, no read is left
+        // waiting: it would keep the port open and the next round could
+        // not open it.
+        let _cancel = CancelOnEnd(port.try_clone());
         let reader = port.try_clone();
         let desktop = desktop();
         port.write_all(format!("{MAGIC_LINE}\n").as_bytes())?;
