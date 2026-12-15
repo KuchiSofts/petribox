@@ -1914,188 +1914,211 @@ impl Picker {
             ui.label(RichText::new(intro).size(12.0).color(p.text_muted));
             ui.add_space(12.0);
 
-            egui::Grid::new("custom_install_grid")
-                .num_columns(2)
-                .spacing([14.0, 10.0])
+            // The options scroll in a short window; the title and the
+            // buttons stay put (issue #56).
+            let options_max_h = (ctx.content_rect().height() - 200.0).max(120.0);
+            let options = egui::ScrollArea::vertical()
+                .id_salt("custom_install_scroll")
+                .max_height(options_max_h)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("ISO file").color(p.text_muted));
-                    ui.horizontal(|ui| {
-                        let shown = match &dialog.iso {
-                            Some(path) => path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| scrub(&path.display().to_string())),
-                            None => "No .iso file chosen".into(),
-                        };
-                        ui.label(RichText::new(shown).monospace().size(12.0));
-                        if ui.button("Choose .iso...").clicked() {
-                            *action = Some(Action::PickCustomIso);
-                        }
-                    });
-                    ui.end_row();
+                egui::Grid::new("custom_install_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("ISO file").color(p.text_muted));
+                        ui.horizontal(|ui| {
+                            let shown = match &dialog.iso {
+                                Some(path) => path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| scrub(&path.display().to_string())),
+                                None => "No .iso file chosen".into(),
+                            };
+                            ui.label(RichText::new(shown).monospace().size(12.0));
+                            if ui.button("Choose .iso...").clicked() {
+                                *action = Some(Action::PickCustomIso);
+                            }
+                        });
+                        ui.end_row();
 
-                    ui.label(RichText::new("Kind").color(p.text_muted));
-                    // Two fixed rows: a wrapped row inside the grid would
-                    // overlap the row under it.
-                    ui.vertical(|ui| {
-                        for pair in [
-                            [
-                                (SystemKind::Other, "Other (Linux, BSD, ...)"),
-                                (SystemKind::Windows, "Windows 8 or later"),
-                            ],
-                            [
-                                (SystemKind::Windows7, "Windows 7 or Vista"),
-                                (SystemKind::WindowsXp, "Windows XP or older"),
-                            ],
-                        ] {
-                            ui.horizontal(|ui| {
-                                for (kind, label) in pair {
-                                    if ui.selectable_label(dialog.kind == kind, label).clicked() {
-                                        dialog.kind = kind;
-                                        if kind.old_pc() {
-                                            dialog.firmware = "bios".into();
+                        ui.label(RichText::new("Kind").color(p.text_muted));
+                        // Two fixed rows: a wrapped row inside the grid would
+                        // overlap the row under it.
+                        ui.vertical(|ui| {
+                            for pair in [
+                                [
+                                    (SystemKind::Other, "Other (Linux, BSD, ...)"),
+                                    (SystemKind::Windows, "Windows 8 or later"),
+                                ],
+                                [
+                                    (SystemKind::Windows7, "Windows 7 or Vista"),
+                                    (SystemKind::WindowsXp, "Windows XP or older"),
+                                ],
+                            ] {
+                                ui.horizontal(|ui| {
+                                    for (kind, label) in pair {
+                                        if ui.selectable_label(dialog.kind == kind, label).clicked() {
+                                            dialog.kind = kind;
+                                            if kind.old_pc() {
+                                                dialog.firmware = "bios".into();
+                                            }
+                                            if dialog.trimmed().is_some() {
+                                                dialog.firmware = "uefi".into();
+                                            }
                                         }
-                                        if dialog.trimmed().is_some() {
+                                    }
+                                });
+                            }
+                        });
+                        ui.end_row();
+
+                        if dialog.kind == SystemKind::Windows {
+                            ui.label(RichText::new("Trim").color(p.text_muted));
+                            ui.horizontal_wrapped(|ui| {
+                                for (trim, label) in [
+                                    (Some(Trim::Super), "Super"),
+                                    (Some(Trim::Standard), "Standard"),
+                                    (None, "Off"),
+                                ] {
+                                    if ui.selectable_label(dialog.trim == trim, label).clicked() {
+                                        dialog.trim = trim;
+                                        if trim.is_some() {
                                             dialog.firmware = "uefi".into();
                                         }
                                     }
                                 }
                             });
+                            ui.end_row();
                         }
-                    });
-                    ui.end_row();
+                        if dialog.trimmed().is_some() {
+                            let key_label = ui.label(RichText::new("Product key").color(p.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dialog.key.0)
+                                    .password(true)
+                                    .hint_text("Optional: your own key")
+                                    .desired_width(260.0)
+                                    .char_limit(29),
+                            )
+                            .labelled_by(key_label.id);
+                            ui.end_row();
 
-                    if dialog.kind == SystemKind::Windows {
-                        ui.label(RichText::new("Trim").color(p.text_muted));
-                        ui.horizontal_wrapped(|ui| {
-                            for (trim, label) in [
-                                (Some(Trim::Super), "Super"),
-                                (Some(Trim::Standard), "Standard"),
-                                (None, "Off"),
-                            ] {
-                                if ui.selectable_label(dialog.trim == trim, label).clicked() {
-                                    dialog.trim = trim;
-                                    if trim.is_some() {
-                                        dialog.firmware = "uefi".into();
+                            if dialog.key.0.trim().is_empty() {
+                                ui.label(RichText::new("Edition").color(p.text_muted));
+                                ui.horizontal_wrapped(|ui| {
+                                    for (edition, label) in [
+                                        (Edition::Pro, "Pro"),
+                                        (Edition::Education, "Education"),
+                                        (Edition::Enterprise, "Enterprise"),
+                                        (Edition::First, "First on the ISO"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(dialog.edition == edition, label)
+                                            .clicked()
+                                        {
+                                            dialog.edition = edition;
+                                        }
                                     }
+                                });
+                                ui.end_row();
+                            }
+
+                            let language_label =
+                                ui.label(RichText::new("Language").color(p.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dialog.language)
+                                    .hint_text("en-US")
+                                    .desired_width(90.0)
+                                    .char_limit(12),
+                            )
+                            .labelled_by(language_label.id);
+                            ui.end_row();
+                        }
+
+                        ui.label(RichText::new("Firmware").color(p.text_muted));
+                        ui.horizontal(|ui| {
+                            for (fw, label) in [("uefi", "UEFI"), ("bios", "BIOS")] {
+                                // Windows 7 and XP start only from BIOS, a
+                                // trimmed Windows only from UEFI.
+                                let allowed = !(dialog.kind.old_pc() && fw == "uefi")
+                                    && !(dialog.trimmed().is_some() && fw == "bios");
+                                if ui
+                                    .add_enabled(
+                                        allowed,
+                                        egui::Button::selectable(dialog.firmware == fw, label),
+                                    )
+                                    .clicked()
+                                {
+                                    dialog.firmware = fw.to_string();
                                 }
                             }
                         });
                         ui.end_row();
-                    }
-                    if dialog.trimmed().is_some() {
-                        let key_label = ui.label(RichText::new("Product key").color(p.text_muted));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dialog.key.0)
-                                .password(true)
-                                .hint_text("Optional: your own key")
-                                .desired_width(260.0)
-                                .char_limit(29),
-                        )
-                        .labelled_by(key_label.id);
-                        ui.end_row();
 
-                        if dialog.key.0.trim().is_empty() {
-                            ui.label(RichText::new("Edition").color(p.text_muted));
-                            ui.horizontal_wrapped(|ui| {
-                                for (edition, label) in [
-                                    (Edition::Pro, "Pro"),
-                                    (Edition::Education, "Education"),
-                                    (Edition::Enterprise, "Enterprise"),
-                                    (Edition::First, "First on the ISO"),
-                                ] {
-                                    if ui
-                                        .selectable_label(dialog.edition == edition, label)
-                                        .clicked()
-                                    {
-                                        dialog.edition = edition;
-                                    }
+                        ui.label(RichText::new("Disk size").color(p.text_muted));
+                        ui.horizontal(|ui| {
+                            for size in CUSTOM_DISK_OPTIONS {
+                                if ui
+                                    .selectable_label(dialog.disk_size == size, size)
+                                    .clicked()
+                                {
+                                    dialog.disk_size = size.to_string();
                                 }
-                            });
-                            ui.end_row();
-                        }
-
-                        let language_label =
-                            ui.label(RichText::new("Language").color(p.text_muted));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dialog.language)
-                                .hint_text("en-US")
-                                .desired_width(90.0)
-                                .char_limit(12),
-                        )
-                        .labelled_by(language_label.id);
+                            }
+                        });
                         ui.end_row();
-                    }
 
-                    ui.label(RichText::new("Firmware").color(p.text_muted));
-                    ui.horizontal(|ui| {
-                        for (fw, label) in [("uefi", "UEFI"), ("bios", "BIOS")] {
-                            // Windows 7 and XP start only from BIOS, a
-                            // trimmed Windows only from UEFI.
-                            let allowed = !(dialog.kind.old_pc() && fw == "uefi")
-                                && !(dialog.trimmed().is_some() && fw == "bios");
-                            if ui
-                                .add_enabled(
-                                    allowed,
-                                    egui::Button::selectable(dialog.firmware == fw, label),
-                                )
-                                .clicked()
-                            {
-                                dialog.firmware = fw.to_string();
+                        ui.label(RichText::new("Network").color(p.text_muted));
+                        ui.horizontal(|ui| {
+                            for (mode, label) in [
+                                (NetworkMode::Internet, "Internet only"),
+                                (NetworkMode::None, "No network"),
+                                (NetworkMode::Host, "Host & LAN"),
+                            ] {
+                                // A trimmed Windows installs with no network.
+                                if ui
+                                    .add_enabled(
+                                        dialog.trimmed().is_none(),
+                                        egui::Button::selectable(dialog.network == mode, label),
+                                    )
+                                    .clicked()
+                                {
+                                    dialog.network = mode;
+                                }
                             }
-                        }
+                        });
+                        ui.end_row();
                     });
-                    ui.end_row();
 
-                    ui.label(RichText::new("Disk size").color(p.text_muted));
-                    ui.horizontal(|ui| {
-                        for size in CUSTOM_DISK_OPTIONS {
-                            if ui
-                                .selectable_label(dialog.disk_size == size, size)
-                                .clicked()
-                            {
-                                dialog.disk_size = size.to_string();
-                            }
-                        }
-                    });
-                    ui.end_row();
+                if dialog.trimmed().is_some() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "It installs with no network and takes about an hour. Without your key, Windows stays unactivated: activate it with your own license. LTSC, Server and single-edition ISOs need your key or \"First on the ISO\". The language must be the ISO's. Defender stays on.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                }
 
-                    ui.label(RichText::new("Network").color(p.text_muted));
-                    ui.horizontal(|ui| {
-                        for (mode, label) in [
-                            (NetworkMode::Internet, "Internet only"),
-                            (NetworkMode::None, "No network"),
-                            (NetworkMode::Host, "Host & LAN"),
-                        ] {
-                            // A trimmed Windows installs with no network.
-                            if ui
-                                .add_enabled(
-                                    dialog.trimmed().is_none(),
-                                    egui::Button::selectable(dialog.network == mode, label),
-                                )
-                                .clicked()
-                            {
-                                dialog.network = mode;
-                            }
-                        }
-                    });
-                    ui.end_row();
-                });
-
-            if dialog.trimmed().is_some() {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(
-                        "It installs with no network and takes about an hour. Without your key, Windows stays unactivated: activate it with your own license. LTSC, Server and single-edition ISOs need your key or \"First on the ISO\". The language must be the ISO's. Defender stays on.",
-                    )
-                    .size(12.0)
-                    .color(p.text_muted),
-                );
-            }
-
-            if let Some(err) = &dialog.error {
-                ui.add_space(8.0);
-                theme::pill(ui, err, p.danger, p.danger_bg, Some(p.danger));
+                if let Some(err) = &dialog.error {
+                    ui.add_space(8.0);
+                    theme::pill(ui, err, p.danger, p.danger_bg, Some(p.danger));
+                }
+            });
+            // The area takes its height from the last frame, and the dialog
+            // is centered by its size in the last frame. Until both settle,
+            // new rows take no clicks and every row sits a little off from
+            // where it is drawn: draw frames until they do.
+            let height = options.inner_rect.height();
+            let last_height: Option<f32> = ui.data_mut(|d| {
+                let last = d.get_temp(options.id);
+                d.insert_temp(options.id, height);
+                last
+            });
+            let growing = options.content_size.y > height + 0.5 && height + 0.5 < options_max_h;
+            if growing || last_height.is_none_or(|h| (h - height).abs() > 0.5) {
+                ctx.request_repaint();
             }
 
             ui.add_space(14.0);
@@ -2373,6 +2396,8 @@ mod tests {
     fn harness(picker: Picker) -> Harness<'static, TestState> {
         let mut harness = Harness::builder()
             .with_size([1024.0, 760.0])
+            // A dialog whose rows change takes about 7 frames to settle.
+            .with_max_steps(10)
             .with_context_setup(|ctx| {
                 crate::theme::install_fonts(ctx);
                 crate::theme::apply(ctx, Theme::Dark);
@@ -3218,6 +3243,54 @@ mod tests {
             bounds.y1 <= 320.0,
             "Accept and build fell off the short window: {bounds:?}"
         );
+    }
+
+    /// Issue #56: at the app's smallest size the dialog scrolls and its
+    /// buttons stay on screen.
+    #[test]
+    fn custom_iso_modal_keeps_start_install_on_screen_in_a_short_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("win11.iso");
+        std::fs::write(&iso, b"iso").unwrap();
+        let mut h = Harness::builder()
+            .with_size([640.0, 420.0])
+            .with_context_setup(|ctx| {
+                crate::theme::install_fonts(ctx);
+                crate::theme::apply(ctx, Theme::Dark);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestState| {
+                    if let Some(action) = state.0.ui(ui, &mut state.1) {
+                        state.2 = Some(action);
+                    }
+                },
+                (picker(catalog(&[])), Settings::default(), None),
+            );
+        h.run();
+        h.get_by_label("Install from ISO...").click();
+        h.run();
+        h.state_mut().0.set_custom_iso(iso);
+        h.run();
+        h.get_by_label("Windows 8 or later").click();
+        h.run_steps(6);
+        for button in ["Start install", "Cancel"] {
+            let bounds = h
+                .get_by_label(button)
+                .accesskit_node()
+                .raw_bounds()
+                .unwrap();
+            assert!(
+                bounds.y1 <= 420.0,
+                "{button} fell off the short window: {bounds:?}"
+            );
+        }
+        // The rows that scroll still take clicks.
+        h.get_by_label("Standard").click();
+        h.run();
+        h.get_by_label("Start install").click();
+        h.run();
+        let expected = Answer::new(Edition::Pro, None, "en-US", Trim::Standard).unwrap();
+        assert_eq!(started_trim(&h), Some(Some(expected)));
     }
 
     fn trimmed_dialog() -> Harness<'static, TestState> {
