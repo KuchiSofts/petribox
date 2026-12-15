@@ -139,8 +139,8 @@ pub fn run(args: &Args) -> Result<bool> {
     update::clean_stale_staging(install, &latest);
     let result = download_and_swap(args, &latest, install, &staging, &stop);
     drop(lock);
-    // A download that stopped part way stays, and the next try goes on
-    // from there.
+    // On a failure the folder stays: the programs that finished
+    // downloading are not downloaded again next time.
     let (attestation, downloaded) = result?;
     let _ = std::fs::remove_dir_all(&staging);
     let mut text =
@@ -176,19 +176,14 @@ fn download_and_swap(
     let sums = update::release_sums(&fetch::fetch_text_as(&sums_url, CLIENT)?)?;
     let todo = update::changed(install, &sums);
     let names: Vec<&str> = todo.iter().map(|(name, _)| *name).collect();
-    update::stage(tag, &todo, staging, &progress_printer(), stop)?;
+    let staged = update::stage(tag, &todo, staging, &progress_printer(todo.len()), stop);
+    if std::io::stderr().is_terminal() && !todo.is_empty() {
+        eprintln!();
+    }
+    staged?;
     let attestation = match attestation_plan(args.no_attestation, gh_signed_in()) {
-        // Every program is checked: the new ones where they were downloaded,
-        // the unchanged ones where they are installed.
         Plan::Check => {
-            let files: Vec<_> = FILES
-                .iter()
-                .map(|name| match names.contains(name) {
-                    true => staging.join(name),
-                    false => install.join(name),
-                })
-                .collect();
-            check_attestation(&files, tag, stop)?
+            check_attestation(&attestation_targets(staging, install, &names), tag, stop)?
         }
         Plan::Without(why) => why,
     };
@@ -197,6 +192,26 @@ fn download_and_swap(
     }
     update::swap(staging, install, &names)?;
     Ok((attestation, names.len()))
+}
+
+/// Where each program is attested: every one of them, the new ones where
+/// they were downloaded and the unchanged ones where they are installed.
+fn attestation_targets(
+    staging: &Path,
+    install: &Path,
+    changed: &[&str],
+) -> Vec<std::path::PathBuf> {
+    FILES
+        .iter()
+        .map(|name| {
+            let folder = if changed.contains(name) {
+                staging
+            } else {
+                install
+            };
+            folder.join(name)
+        })
+        .collect()
 }
 
 fn gh() -> Option<std::path::PathBuf> {
@@ -287,7 +302,7 @@ fn report(json: bool, latest: &str, updated: bool, attestation: Option<&Attestat
 
 /// Shows the downloads, which run side by side, as one percentage on one
 /// line, when someone is watching.
-fn progress_printer() -> impl Fn(&str, u64, Option<u64>) + Sync {
+fn progress_printer(jobs: usize) -> impl Fn(&str, u64, Option<u64>) + Sync {
     let watching = std::io::stderr().is_terminal();
     let state = std::sync::Mutex::new((
         std::collections::BTreeMap::<String, (u64, u64)>::new(),
@@ -302,6 +317,10 @@ fn progress_printer() -> impl Fn(&str, u64, Option<u64>) + Sync {
         };
         let (files, shown) = &mut *state;
         files.insert(name.to_string(), (done, total));
+        // Until every download has its size, the sum would jump around.
+        if files.len() < jobs {
+            return;
+        }
         let (done, total) = files
             .values()
             .fold((0u64, 0u64), |(d, t), (done, total)| (d + done, t + total));
@@ -309,9 +328,6 @@ fn progress_printer() -> impl Fn(&str, u64, Option<u64>) + Sync {
         if *shown != Some(percent) {
             *shown = Some(percent);
             eprint!("\rDownloading the update: {percent}%   ");
-            if percent == 100 {
-                eprintln!();
-            }
         }
     }
 }
@@ -338,6 +354,22 @@ mod tests {
             Plan::Without(Attestation::Skipped)
         );
         assert_eq!(Attestation::Unavailable.code(), "unavailable");
+    }
+
+    #[test]
+    fn every_program_is_attested_where_it_will_be_used() {
+        let staging = Path::new("S");
+        let install = Path::new("I");
+        let files = attestation_targets(staging, install, &["petri.exe", "petribox-agent"]);
+        assert_eq!(
+            files,
+            [
+                install.join("Petribox.exe"),
+                staging.join("petri.exe"),
+                staging.join("petribox-agent"),
+                install.join("petribox-agent.exe"),
+            ]
+        );
     }
 
     #[test]
