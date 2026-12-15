@@ -422,12 +422,12 @@ impl Engine for QemuEngine {
         let image = load_manifest(&self.paths, spec.os)?
             .map(|m| image_boot(&self.paths.image_dir(spec.os), &m))
             .unwrap_or_default();
-        let extras = BootExtras {
-            kernel,
-            image,
-            ..BootExtras::default()
-        };
-        Ok(Box::new(self.start(spec, run, disk, &extras)?))
+        Ok(Box::new(self.start(
+            spec,
+            run,
+            disk,
+            &sandbox_extras(kernel, image),
+        )?))
     }
 
     fn launch_install(
@@ -437,6 +437,23 @@ impl Engine for QemuEngine {
         install: &Install,
     ) -> Result<Box<dyn Vm>> {
         Ok(Box::new(self.start_install(spec, run, install)?))
+    }
+}
+
+/// How a sandbox boots. A restart from inside stops the machine: WHPX does
+/// not reset a guest properly, so the supervisor starts a new QEMU on the
+/// same disk instead. QEMU waits with the machine off, so the supervisor can
+/// read whether the guest restarted or shut down.
+fn sandbox_extras<'a>(
+    kernel: Option<(&'a Path, Option<&'a Path>, &'a str)>,
+    image: ImageBoot,
+) -> BootExtras<'a> {
+    BootExtras {
+        kernel,
+        image,
+        no_reboot: true,
+        no_shutdown: true,
+        ..BootExtras::default()
     }
 }
 
@@ -673,6 +690,26 @@ impl Vm for QemuVm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #67: WHPX does not reset a guest properly, so a restart from
+    /// inside ends QEMU and the supervisor starts a new one, for every
+    /// sandbox.
+    #[test]
+    fn a_sandbox_restart_ends_qemu() {
+        for image in [
+            ImageBoot::default(),
+            ImageBoot {
+                windows_cpu: true,
+                ..ImageBoot::default()
+            },
+        ] {
+            let extras = sandbox_extras(None, image);
+            assert!(extras.no_reboot);
+            // QEMU waits with the machine off, so the supervisor can tell a
+            // restart from a power-off.
+            assert!(extras.no_shutdown);
+        }
+    }
 
     #[test]
     fn firmware_settings_are_copied_writable() {

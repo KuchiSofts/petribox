@@ -51,9 +51,9 @@ pub struct Supervise<'a> {
     pub powered_off: Arc<AtomicBool>,
 }
 
-/// How often an install may restart the machine. Setups restart a few
-/// times; far more means one is going round in circles.
-const MAX_INSTALL_RESTARTS: u32 = 20;
+/// How often a sandbox or an install may restart the machine. Setups
+/// restart a few times; far more means one is going round in circles.
+const MAX_RESTARTS: u32 = 20;
 
 /// Runs the sandbox `job` describes and returns when it has closed and its
 /// run folder is gone. `on_change` is called each time the state changes.
@@ -279,7 +279,7 @@ fn run_sandbox(
             return Err(error);
         }
     };
-    let launched = Instant::now();
+    let mut launched = Instant::now();
     let status = Status {
         id: run.id.clone(),
         os: job.spec.os,
@@ -361,16 +361,23 @@ fn run_sandbox(
             session
                 .log
                 .line(&format!("the engine ended with code {code} ({reason:?})"));
-            if job.install.is_some()
-                && reason == EndReason::Reset
-                && restarts < MAX_INSTALL_RESTARTS
-            {
+            // The engine ends at a restart from inside, as WHPX does not
+            // reset a guest properly: start it again on the same disk. A
+            // guest that keeps restarting ends.
+            if reason == EndReason::Reset && restarts < MAX_RESTARTS {
                 restarts += 1;
                 session
                     .log
                     .line("the guest restarted; starting the engine again");
                 vm = launch()?;
+                launched = Instant::now();
                 session.status.pid = vm.pid();
+                port_works = vm.reports_ready();
+                if port_works {
+                    // Ready again once the guest reports in again.
+                    session.status.facts = None;
+                    session.enter(State::Starting);
+                }
                 continue;
             }
             if reason == EndReason::PowerOff {

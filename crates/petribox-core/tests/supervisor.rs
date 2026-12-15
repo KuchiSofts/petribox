@@ -56,6 +56,8 @@ struct FakeEngine {
     ends: Arc<Mutex<Vec<EndReason>>>,
     /// The disks installs were launched on.
     installs: Arc<Mutex<Vec<std::path::PathBuf>>>,
+    /// The disks sandboxes were launched on.
+    launches: Arc<Mutex<Vec<std::path::PathBuf>>>,
 }
 
 impl FakeEngine {
@@ -142,9 +144,16 @@ impl Engine for FakeEngine {
         if self.fail_launch {
             return Err(Error::Engine("the machine did not start".into()));
         }
+        self.launches.lock().unwrap().push(disk.to_path_buf());
+        let mut ends = self.ends.lock().unwrap();
+        let ending = if ends.is_empty() {
+            EndReason::PowerOff
+        } else {
+            ends.remove(0)
+        };
         self.vms_alive.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeVm {
-            ending: EndReason::PowerOff,
+            ending,
             engine: self.clone(),
             born: Instant::now(),
             reported: false,
@@ -456,6 +465,50 @@ fn an_install_restarts_after_a_guest_reset() {
         "two restarts, then off"
     );
     assert!(powered_off.load(Ordering::SeqCst));
+    assert_eq!(eng.vms_alive.load(Ordering::SeqCst), 0);
+}
+
+/// Issue #67: a restart from inside the guest ends QEMU (WHPX does not
+/// reset a guest properly), and the sandbox starts it again.
+#[test]
+fn a_sandbox_comes_back_after_a_restart_from_inside() {
+    let paths = setup();
+    let eng = FakeEngine {
+        ends: Arc::new(Mutex::new(vec![EndReason::Reset])),
+        ..FakeEngine::ready_then_exit(50, 400)
+    };
+    let mut states = Vec::new();
+    let status = supervise(job(&paths, &eng, spec()), &mut |s| states.push(s.state)).unwrap();
+    let launches = eng.launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 2, "started again once");
+    assert_eq!(launches[0], launches[1], "on the same disk");
+    let ready: Vec<usize> = (0..states.len())
+        .filter(|&i| states[i] == State::Ready)
+        .collect();
+    assert!(
+        ready.len() >= 2,
+        "ready again after the restart: {states:?}"
+    );
+    assert!(
+        states[ready[0]..ready[ready.len() - 1]].contains(&State::Starting),
+        "starting while it restarts: {states:?}"
+    );
+    assert_eq!(status.os, spec().os);
+    assert_eq!(eng.vms_alive.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_sandbox_that_keeps_restarting_ends() {
+    let paths = setup();
+    let eng = FakeEngine {
+        silent: true,
+        exit_after: Some(Duration::from_millis(20)),
+        ends: Arc::new(Mutex::new(vec![EndReason::Reset; 100])),
+        ..Default::default()
+    };
+    supervise(job(&paths, &eng, spec()), &mut |_| {}).unwrap();
+    let launches = eng.launches.lock().unwrap().len();
+    assert!((2..100).contains(&launches), "{launches} starts");
     assert_eq!(eng.vms_alive.load(Ordering::SeqCst), 0);
 }
 

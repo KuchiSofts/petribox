@@ -20,6 +20,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Restarting a sandbox from inside now works: the sandbox comes back with
+  its files, in about 30 seconds for Windows and 12 for Ubuntu. Before, a
+  Windows sandbox stayed on "Display output is not active" (issue #67).
 - The "Install your own system" dialog scrolls in a short window, so
   Start install no longer falls below the window edge (issue #56).
 - Windows sandboxes no longer offer AVX through CPUID while it cannot be
