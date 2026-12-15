@@ -23,6 +23,8 @@ pub const FILES: [&str; 4] = [
     "petribox-agent.exe",
 ];
 const OLD: &str = ".old";
+/// The lock file `petri update` keeps in its download folder.
+const LOCK: &str = "lock";
 
 /// `x.y.z`, with an optional leading `v`; nothing else.
 pub fn version(text: &str) -> Option<(u64, u64, u64)> {
@@ -120,7 +122,9 @@ pub fn staging_dir(install: &Path, tag: &str) -> PathBuf {
 }
 
 /// Removes the folders that updates to other versions left behind. The one
-/// for `tag` stays: a download that stopped part way goes on from there.
+/// for `tag` stays: the programs that finished downloading there are not
+/// downloaded again. Only a real folder with an update's lock file in it is
+/// removed, and not while another update holds that lock.
 pub fn clean_stale_staging(install: &Path, tag: &str) {
     let keep = staging_dir(install, tag);
     let Ok(entries) = fs::read_dir(install) else {
@@ -133,7 +137,13 @@ pub fn clean_stale_staging(install: &Path, tag: &str) {
             .to_str()
             .and_then(|name| name.strip_prefix(".update-"))
             .is_some_and(|tag| version(tag).is_some());
-        if is_update && path != keep && path.is_dir() {
+        // file_type does not follow a link or junction out of the folder.
+        let real_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_update || !real_dir || path == keep || !path.join(LOCK).is_file() {
+            continue;
+        }
+        if let Ok(lock) = crate::supervisor::lock_sandbox(&path, "an update") {
+            drop(lock);
             let _ = fs::remove_dir_all(&path);
         }
     }
@@ -500,10 +510,22 @@ mod tests {
         write_all(&current, "half");
         let other = install.join(".updates-notes");
         fs::create_dir_all(&other).unwrap();
+        // Not left by an update: there is no lock file in it.
+        let foreign = install.join(".update-v0.1.0");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::File::create(older.join("lock")).unwrap();
+        // Another update is still using this one.
+        let busy = staging_dir(&install, "v0.1.8");
+        fs::create_dir_all(&busy).unwrap();
+        let held = crate::supervisor::lock_sandbox(&busy, "test").unwrap();
+        assert!(busy.join(LOCK).is_file(), "the name of the lock file");
 
         clean_stale_staging(&install, "v0.2.0");
 
         assert!(!older.exists());
+        assert!(foreign.exists(), "no lock file, not ours");
+        assert!(busy.exists(), "in use by another update");
+        drop(held);
         assert!(current.join("petri.exe").exists(), "kept to go on from");
         assert!(other.exists(), "not an update folder");
         assert!(install.join("petri.exe").exists());
