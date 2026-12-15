@@ -50,7 +50,7 @@ Only documented policies, set under `HKLM\SOFTWARE\Policies\Microsoft`:
 - no consumer apps, tips or suggestions;
 - no web results or Cortana in search;
 - no OneDrive sync and no widgets;
-- Windows Update off (policies, and the service disabled); rebuild the image to update;
+- Windows Update off: the policies, the update orchestrator and its repair service, and their scheduled tasks, so no update scan wakes up after a sandbox starts. Store apps and Edge do not update themselves either. Rebuild the image to update;
 - Delivery Optimization off, and Defender sends no samples.
 
 Search indexing is turned off, and inbox Store apps are removed except the Store, Calculator, Notepad, Terminal and Windows Security. Defender's real-time protection stays on.

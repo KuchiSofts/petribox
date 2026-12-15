@@ -110,10 +110,14 @@ try {
     Set-Policy 'Windows\DeliveryOptimization' 'DODownloadMode' 99
     Set-Policy 'Windows Defender\Spynet' 'SubmitSamplesConsent' 2
     Set-Policy 'Windows\OOBE' 'DisablePrivacyExperience' 1
-    foreach ($service in 'wuauserv', 'WSearch') {
+    # Store apps and Edge do not update themselves in a sandbox either.
+    Set-Policy 'WindowsStore' 'AutoDownload' 2
+    foreach ($service in 'wuauserv', 'WSearch', 'edgeupdate', 'edgeupdatem') {
         Stop-Service $service -Force -ErrorAction SilentlyContinue
-        Set-Service $service -StartupType Disabled
+        Set-Service $service -StartupType Disabled -ErrorAction SilentlyContinue
     }
+    Get-ScheduledTask -TaskPath '\' -TaskName 'MicrosoftEdgeUpdate*' -ErrorAction SilentlyContinue |
+        Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
     $keep = 'Microsoft.WindowsStore', 'Microsoft.WindowsCalculator', 'Microsoft.WindowsNotepad',
         'Microsoft.WindowsTerminal', 'Microsoft.DesktopAppInstaller', 'Microsoft.StorePurchaseApp',
         'Microsoft.SecHealthUI', 'Microsoft.VCLibs', 'Microsoft.UI.Xaml', 'Microsoft.NET.Native',
@@ -189,6 +193,31 @@ try {
         Say 'PETRI-STEP cleanup'
         & dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase /Quiet | Out-Null
         if ($LASTEXITCODE -ne 0) { Say "PETRI-NOTE component cleanup ended with $LASTEXITCODE" }
+    }
+
+    # Only SYSTEM may turn Windows Update off for good, and setup and the
+    # component cleanup turn it back on: quiet.ps1 runs once as SYSTEM after
+    # both, in a task removed after.
+    if (Test-Path "$Stick\quiet.ps1") {
+        Copy-Item "$Stick\quiet.ps1" "$home_dir\quiet.ps1" -Force
+        $quiet = New-ScheduledTaskAction -Execute 'powershell.exe' `
+            -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$home_dir\quiet.ps1`""
+        Register-ScheduledTask -TaskName 'Petribox quiet' -Action $quiet `
+            -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force | Out-Null
+        Start-ScheduledTask -TaskName 'Petribox quiet'
+        $deadline = (Get-Date).AddMinutes(3)
+        while (-not (Test-Path "$home_dir\quiet.done") -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 1
+        }
+        if (-not (Test-Path "$home_dir\quiet.done")) {
+            Say 'PETRI-NOTE Windows Update may still wake up: turning it off did not finish'
+        }
+        Unregister-ScheduledTask -TaskName 'Petribox quiet' -Confirm:$false
+        Remove-Item "$home_dir\quiet.ps1", "$home_dir\quiet.done" -Force -ErrorAction SilentlyContinue
+    }
+    # What quiet.ps1 could not turn off.
+    foreach ($note in Get-Content "$home_dir\quiet-notes.txt" -ErrorAction SilentlyContinue) {
+        Say "PETRI-NOTE $note"
     }
 
     # Freed blocks go back to the host, so the sealed image is smaller. It
