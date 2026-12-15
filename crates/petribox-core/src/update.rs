@@ -119,42 +119,90 @@ pub fn staging_dir(install: &Path, tag: &str) -> PathBuf {
     install.join(format!(".update-{tag}"))
 }
 
-/// Downloads every program of `tag` into `staging`, each checked against
-/// `sums` before it is kept.
+/// Removes the folders that updates to other versions left behind. The one
+/// for `tag` stays: a download that stopped part way goes on from there.
+pub fn clean_stale_staging(install: &Path, tag: &str) {
+    let keep = staging_dir(install, tag);
+    let Ok(entries) = fs::read_dir(install) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_update = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(".update-"))
+            .is_some_and(|tag| version(tag).is_some());
+        if is_update && path != keep && path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// The programs of the release that differ from those installed in
+/// `install`, or are missing there. Only these are downloaded and replaced.
+pub fn changed(install: &Path, sums: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+    sums.iter()
+        .filter(|(name, hex)| {
+            fetch::sha256_file(&install.join(name))
+                .map_or(true, |have| !have.eq_ignore_ascii_case(hex))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Downloads the programs in `sums` into `staging`, all at once, each checked
+/// against its sum before it is kept. One already there and checked is not
+/// downloaded again.
 pub fn stage(
     tag: &str,
     sums: &[(&'static str, String)],
     staging: &Path,
-    progress: &mut dyn FnMut(&str, u64, Option<u64>),
+    progress: &(dyn Fn(&str, u64, Option<u64>) + Sync),
     cancel: &AtomicBool,
 ) -> Result<()> {
     fs::create_dir_all(staging).map_err(|e| Error::io("making the update folder", e))?;
-    for (name, hex) in sums {
+    let one = |name: &str, hex: &str| -> Result<()> {
         let url = asset_url(tag, name)
             .ok_or_else(|| Error::Engine(format!("{tag} is not a release version")))?;
         fetch::download_verified_until(
             &url,
-            &Digest::Sha256(hex.clone()),
+            &Digest::Sha256(hex.to_string()),
             &staging.join(name),
             &mut |done, total| progress(name, done, total),
             cancel,
-        )?;
-    }
-    Ok(())
+        )
+    };
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = sums
+            .iter()
+            .map(|(name, hex)| scope.spawn(move || one(name, hex)))
+            .collect();
+        let mut first = Ok(());
+        for job in jobs {
+            let result = job
+                .join()
+                .unwrap_or_else(|_| Err(Error::Engine("a download stopped unexpectedly".into())));
+            if first.is_ok() {
+                first = result;
+            }
+        }
+        first
+    })
 }
 
-/// Puts the programs in `staging` in place of those in `install`. Each
-/// current program is renamed to `<name>.old` first, which Windows allows
-/// while it runs. If any step fails, every file moved so far goes back.
-pub fn swap(staging: &Path, install: &Path) -> Result<()> {
+/// Puts the programs `names` from `staging` in place of those in `install`.
+/// Each current program is renamed to `<name>.old` first, which Windows
+/// allows while it runs. If any step fails, every file moved so far goes back.
+pub fn swap(staging: &Path, install: &Path, names: &[&str]) -> Result<()> {
     clean_old(install);
-    if let Some(name) = FILES.iter().find(|name| old_path(install, name).exists()) {
+    if let Some(name) = names.iter().find(|name| old_path(install, name).exists()) {
         return Err(Error::Engine(format!(
             "{name}{OLD} from the last update is still in use. Close the Petribox app and the sandboxes started before that update, then try again"
         )));
     }
     let mut done: Vec<(&str, bool)> = Vec::new();
-    for name in FILES {
+    for &name in names {
         let target = install.join(name);
         let had_old = target.exists();
         let step = (|| {
@@ -308,7 +356,7 @@ mod tests {
         write_all(&install, "old");
         write_all(&staging, "new");
 
-        swap(&staging, &install).unwrap();
+        swap(&staging, &install, &FILES).unwrap();
 
         for name in FILES {
             assert_eq!(read(&install.join(name)), format!("new {name}"));
@@ -328,7 +376,7 @@ mod tests {
         // The third program never arrived.
         fs::remove_file(staging.join(FILES[2])).unwrap();
 
-        assert!(swap(&staging, &install).is_err());
+        assert!(swap(&staging, &install, &FILES).is_err());
 
         for name in FILES {
             assert_eq!(read(&install.join(name)), format!("old {name}"), "{name}");
@@ -347,7 +395,7 @@ mod tests {
         // Something that cannot be removed, as a program that still runs.
         fs::create_dir_all(old_path(&install, "petri.exe").join("busy")).unwrap();
 
-        let error = swap(&staging, &install).unwrap_err().to_string();
+        let error = swap(&staging, &install, &FILES).unwrap_err().to_string();
 
         assert!(error.contains("petri.exe.old"), "{error}");
         for name in FILES {
@@ -365,9 +413,99 @@ mod tests {
         fs::remove_file(install.join("petribox-agent")).unwrap();
         write_all(&staging, "new");
 
-        swap(&staging, &install).unwrap();
+        swap(&staging, &install, &FILES).unwrap();
 
         assert_eq!(read(&install.join("petribox-agent")), "new petribox-agent");
         assert!(!old_path(&install, "petribox-agent").exists());
+    }
+
+    fn sum_of(path: &Path) -> String {
+        fetch::sha256_file(path).unwrap()
+    }
+
+    #[test]
+    fn only_programs_that_differ_from_the_release_are_downloaded() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("app");
+        write_all(&install, "old");
+        fs::remove_file(install.join("petribox-agent")).unwrap();
+        // The release has the same petri.exe as the one installed.
+        let sums: Vec<(&'static str, String)> = FILES
+            .iter()
+            .map(|&name| match name {
+                "petri.exe" => (name, sum_of(&install.join(name))),
+                _ => (name, "a".repeat(64)),
+            })
+            .collect();
+
+        let names: Vec<&str> = changed(&install, &sums).iter().map(|(n, _)| *n).collect();
+
+        assert_eq!(
+            names,
+            ["Petribox.exe", "petribox-agent", "petribox-agent.exe"]
+        );
+    }
+
+    #[test]
+    fn a_swap_leaves_unchanged_programs_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("app");
+        let staging = staging_dir(&install, "v0.2.0");
+        write_all(&install, "old");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("petri.exe"), "new petri.exe").unwrap();
+
+        swap(&staging, &install, &["petri.exe"]).unwrap();
+
+        assert_eq!(read(&install.join("petri.exe")), "new petri.exe");
+        assert_eq!(read(&old_path(&install, "petri.exe")), "old petri.exe");
+        for name in FILES.iter().filter(|n| **n != "petri.exe") {
+            assert_eq!(read(&install.join(name)), format!("old {name}"));
+            assert!(!old_path(&install, name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn programs_already_downloaded_are_not_downloaded_again() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join(".update-v0.2.0");
+        write_all(&staging, "new");
+        let sums: Vec<(&'static str, String)> = FILES
+            .iter()
+            .map(|&name| (name, sum_of(&staging.join(name))))
+            .collect();
+        let asked = std::sync::Mutex::new(Vec::new());
+
+        // No network here: every file is already in place and checked.
+        stage(
+            "v0.2.0",
+            &sums,
+            &staging,
+            &|name, _, _| asked.lock().unwrap().push(name.to_string()),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn folders_of_other_updates_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("app");
+        write_all(&install, "old");
+        let older = staging_dir(&install, "v0.1.9");
+        let current = staging_dir(&install, "v0.2.0");
+        write_all(&older, "half");
+        write_all(&current, "half");
+        let other = install.join(".updates-notes");
+        fs::create_dir_all(&other).unwrap();
+
+        clean_stale_staging(&install, "v0.2.0");
+
+        assert!(!older.exists());
+        assert!(current.join("petri.exe").exists(), "kept to go on from");
+        assert!(other.exists(), "not an update folder");
+        assert!(install.join("petri.exe").exists());
     }
 }
