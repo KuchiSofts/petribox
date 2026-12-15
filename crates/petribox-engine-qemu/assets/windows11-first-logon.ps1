@@ -87,9 +87,9 @@ try {
     # VLC Redesign, when the host put its installer on the stick (the host
     # checked it against the version pinned in Petribox). It plays the media
     # under test. It is optional: a failure is reported and the build goes on.
-    if (Test-Path "$Stick\vlc-setup.exe") {
+    if (Test-Path "$Stick\apps.ps1") {
         # apps.ps1 installed it before this user existed; its notes say
-        # what did not work.
+        # what did not work, the host's included.
         Say 'PETRI-STEP apps'
         foreach ($note in Get-Content "$home_dir\apps-notes.txt" -ErrorAction SilentlyContinue) {
             Say "PETRI-NOTE $note"
