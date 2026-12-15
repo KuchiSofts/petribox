@@ -12,9 +12,9 @@ Sealed, throwaway virtual machines for testing software on Windows 11.
 [![Made with Rust](https://img.shields.io/badge/made%20with-Rust-0e7490)](https://www.rust-lang.org)
 [![Latest release](https://img.shields.io/github/v/release/KuchiSofts/petribox?include_prereleases&color=14b8a6)](https://github.com/KuchiSofts/petribox/releases)
 
-[Quick start](#quick-start) · [The Petribox app](#the-petribox-app) · [Commands](#commands) · [Security](#what-a-sandbox-can-reach) · [Wiki](https://github.com/KuchiSofts/petribox/wiki) · [Roadmap](#roadmap) · [Changelog](CHANGELOG.md)
+[Quick start](#quick-start) · [The Petribox app](#the-petribox-app) · [Compared with Windows Sandbox](#compared-with-windows-sandbox) · [Commands](#commands) · [Security](#what-a-sandbox-can-reach) · [Wiki](https://github.com/KuchiSofts/petribox/wiki) · [Roadmap](#roadmap) · [Changelog](CHANGELOG.md)
 
-<img src="docs/media/quick-start.gif" width="860" alt="A terminal runs petri run ubuntu --detach; the sandbox is ready in about 15 seconds, then petri list and petri stop">
+<img src="docs/media/quick-start.gif" width="860" alt="A terminal runs petri run ubuntu --detach; the sandbox is ready, then petri list and petri stop">
 
 <sub>Recorded on a real PC. The wait for the desktop is shortened in the animation; the output shows the real time.</sub>
 
@@ -32,10 +32,13 @@ It is made for developers who need to know how their software behaves on a fresh
 | | |
 |---|---|
 | Clean every time | Each sandbox writes to a temporary copy-on-write disk on top of a read-only image. Closing it deletes that disk. Set `persist = true` in a config file (or turn on "Keep my files" in the app) only when you want a sandbox that remembers. |
-| Fast startup | Measured on a desktop PC, Ubuntu reaches a ready desktop in about 15 seconds (median 16.1 s over 10 windowed starts) using direct kernel boot, and Windows 11 reaches a ready desktop in about 30 seconds. |
+| Fast startup | Measured on a desktop PC, Ubuntu reaches a ready desktop in about 10 seconds (median 10.2 s over 10 starts, kernel started directly with no ramdisk) and Windows 11 in about 30 seconds. See [docs/measurements.md](docs/measurements.md). |
 | Your Windows, trimmed | Point it at your own Windows 10 or 11 ISO and Petribox installs it with no clicks, then trims it: no telemetry, Copilot, Recall, Widgets or ads, and Defender stays on. In our test run it took about 10 minutes. |
 | Trimmed images | Built locally on your PC: Ubuntu is about 2.1 GB on disk and uses about 690 MB of RAM when idle; Windows 11 is about 10 to 11 GB on disk and uses about 2.7 GB of RAM when idle. |
 | Desktop app and CLI | Open `Petribox.exe` for a native Rust window, or automate everything with `petri.exe` and `--json`. |
+| Quiet after it starts | The Windows 11 image runs no update scans, Store updates or Edge updates. Two minutes after start, a sandbox used to spend a minute at up to 222% of one CPU core; it now stays at or below 25%. |
+| Restart like a real PC | Restart the guest from inside and the sandbox comes back with its files: about 30 seconds for Windows, 12 for Ubuntu. |
+| A media player ready | New Windows 11 and Ubuntu images come with [VLC Redesign](https://github.com/KuchiSofts/vlc-redesign) as the player for videos and music, its installer checked against a pinned SHA-256. |
 | Safe network by default | `internet` mode lets the guest reach public internet addresses only, blocking your PC, `localhost`, and your local network. |
 | Guest control and file transfer | Copy files in by drag-and-drop or `petri copy`, run commands with `petri exec`, track a process with `petri watch`, and pull artifacts out safely with `petri copy-out`. |
 | Custom hardware | Pick CPU count, memory, screen resolution, and even the CPU name that guest software sees. |
@@ -53,6 +56,20 @@ It is made for developers who need to know how their software behaves on a fresh
 <br>
 <sub>A real run with the Windows 11 evaluation ISO standing in for your own media, one frame every 15 seconds.</sub>
 </div>
+
+## Compared with Windows Sandbox
+
+Windows Sandbox is the quickest way to get a throwaway copy of your own Windows. Petribox is for testing on other systems, and for when the sandbox should see less of your PC.
+
+| | Windows Sandbox | Petribox |
+|---|---|---|
+| Systems in the sandbox | A copy of the host's Windows | Ubuntu 26.04, Windows 11 (evaluation), your own Windows 10 or 11 ISO trimmed for you, or any system from your own ISO |
+| Host edition | Windows Pro, Enterprise or Education | Windows 11 with the Windows Hypervisor Platform |
+| Network | On or off; when on, the guest can reach your local network | Internet only by default: your PC, `localhost` and your local network are blocked |
+| Clipboard | Shared with the host by default | Not shared |
+| Keeping a sandbox | Closing it discards everything | Throwaway by default; a saved sandbox when you ask for one, and a saved Ubuntu sandbox can be shared as one file |
+| Scripts and CI | `.wsb` files | Every command answers in JSON: start, copy in, run, watch, copy out, screenshot, stop |
+| Start time | A few seconds | About 10 s for Ubuntu, about 30 s for Windows 11 |
 
 ## What you need
 
@@ -287,7 +304,7 @@ Everything lives in one folder: `%LOCALAPPDATA%\petribox`. It holds the engine, 
 ## Roadmap
 
 <div align="center">
-<img src="docs/media/roadmap.svg" width="860" alt="Roadmap. Shipped in 0.1.0: Ubuntu 26.04 sandboxes, the Petribox app, Windows 11 evaluation, your own ISO, Windows 10 and 11 trimmed for you, Windows 7 and XP hardware, exec, watch and copy, the internet-only network, petri update. Next: Windows Server 2025 evaluation, Debian, Fedora and Alpine, the Windows clock, a scrolling install dialog, Windows 7 and XP tests. Later: Android, Linux hosts, macOS hosts.">
+<img src="docs/media/roadmap.svg" width="860" alt="Roadmap. Shipped from 0.1.0 to 0.1.3: Ubuntu 26.04 sandboxes, the Petribox app, Windows 11 evaluation, your own ISO, Windows 10 and 11 trimmed for you, Windows 7 and XP hardware, exec, watch and copy, the internet-only network, petri update. Next: Windows Server 2025 evaluation, Debian, Fedora and Alpine, Thoron as the Windows browser, starting a sandbox in under 10 seconds, Windows 7 and XP tests. Later: Android, Linux hosts, macOS hosts.">
 </div>
 
 Each item has an issue or pull request, linked in the [changelog](CHANGELOG.md). New systems are only added when they have a free, legal download from their publisher, or when you bring your own media. Ideas go in an [OS request](https://github.com/KuchiSofts/petribox/issues/new?template=os_request.yml).
