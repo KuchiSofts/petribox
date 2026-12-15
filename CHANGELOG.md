@@ -11,9 +11,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Updates are faster: `petri update` and the app's Install button download
   only the programs that changed, all at the same time. If an update
   stops, the programs that finished downloading are not downloaded again
-  the next time. Every program
-  is still checked against the release's checksums and, with the GitHub
-  CLI, its build attestation.
+  the next time. Every program is still checked against the release's
+  checksums and, with the GitHub CLI, its build attestation.
+- Windows 11 sandboxes are ready about 6 s sooner (a kept sandbox went from
+  18.4 s to 11.7 s). The sign-in task now starts the guest agent directly
+  instead of through Windows PowerShell, which was slow to start while the
+  desktop signed in. The agent has no window and starts again on its own.
+  Rebuild the Windows 11 image to get this.
 
 ## [0.1.3] - 2026-12-15
 

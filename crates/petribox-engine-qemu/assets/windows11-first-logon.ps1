@@ -50,9 +50,10 @@ try {
 
     Say 'PETRI-STEP agent'
     Copy-Item "$Stick\petribox-agent.exe" "$install\petribox-agent.exe" -Force
-    Copy-Item "$Stick\start.ps1" "$install\start.ps1" -Force
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-        -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$install\start.ps1`""
+    # The task starts the agent itself. It has no window and starts again on
+    # its own whenever it stops. Windows PowerShell would take about 8 s to
+    # start here while the desktop signs in.
+    $action = New-ScheduledTaskAction -Execute "$install\petribox-agent.exe"
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User 'tester'
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)

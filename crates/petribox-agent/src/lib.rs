@@ -4,6 +4,10 @@
 // needs; every call there says why it is sound.
 #![deny(unsafe_code)]
 
+/// How long the Windows agent waits before it starts again after a stop.
+/// The sandbox is ready only once the agent says hello, so this is short.
+pub const RESTART_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub mod facts;
 pub mod receive;
 pub mod run;
