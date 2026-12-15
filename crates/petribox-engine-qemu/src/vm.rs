@@ -226,7 +226,7 @@ impl QemuEngine {
                     Some(own) => own.clone(),
                     None => self.install.firmware_vars_template(),
                 };
-                copy_writable(&template, &vars)?;
+                run_vars(&template, &vars)?;
                 Some(vars)
             }
             _ => None,
@@ -493,6 +493,15 @@ impl QemuEngine {
     }
 }
 
+/// The firmware settings of a run: a writable copy of `template` the first
+/// time, then what the guest wrote, for the QEMU started after a restart.
+fn run_vars(template: &Path, vars: &Path) -> Result<()> {
+    if vars.exists() {
+        return Ok(());
+    }
+    copy_writable(template, vars)
+}
+
 /// Copies UEFI settings for QEMU to write to. A kept image's settings are
 /// read-only, and a copy keeps that flag on Windows.
 fn copy_writable(from: &Path, to: &Path) -> Result<()> {
@@ -694,6 +703,21 @@ mod tests {
     /// Issue #67: WHPX does not reset a guest properly, so a restart from
     /// inside ends QEMU and the supervisor starts a new one, for every
     /// sandbox.
+    /// A restart starts a new QEMU in the same run folder: the firmware
+    /// settings the guest wrote stay, as on a real PC.
+    #[test]
+    fn a_restart_keeps_the_firmware_settings() {
+        let d = tempfile::tempdir().unwrap();
+        let template = d.path().join("template.fd");
+        fs::write(&template, b"template").unwrap();
+        let vars = d.path().join("vars.fd");
+        run_vars(&template, &vars).unwrap();
+        assert_eq!(fs::read(&vars).unwrap(), b"template");
+        fs::write(&vars, b"written by the guest").unwrap();
+        run_vars(&template, &vars).unwrap();
+        assert_eq!(fs::read(&vars).unwrap(), b"written by the guest");
+    }
+
     #[test]
     fn a_sandbox_restart_ends_qemu() {
         for image in [
