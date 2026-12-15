@@ -57,7 +57,7 @@ const AUTOUNATTEND: &str = include_str!("../assets/windows11-autounattend.xml");
 const FIRST_LOGON: &str = include_str!("../assets/windows11-first-logon.ps1");
 /// Installs the bundled programs before the user exists (specialize pass).
 const APPS: &str = include_str!("../assets/windows11-apps.ps1");
-/// Turns Windows Update off for good, as SYSTEM (specialize pass).
+/// Turns the Windows Update scan off, as SYSTEM (first sign-in, after setup).
 const QUIET: &str = include_str!("../assets/windows11-quiet.ps1");
 const START: &str = include_str!("../assets/windows11-start.ps1");
 const DISK_SIZE: &str = "64G";
@@ -1196,6 +1196,15 @@ mod tests {
         }
         // Optional: a failure is noted, never thrown.
         assert!(!QUIET.contains("throw"));
+        // Running it is optional too, and the SYSTEM task never outlives
+        // the build, even when it fails or overruns.
+        let step = &FIRST_LOGON[run - 600..];
+        let step = &step[..step.find("quiet-notes.txt").unwrap()];
+        assert!(step.contains("try {"), "{step}");
+        assert!(step.contains("PETRI-NOTE"), "{step}");
+        let finally = step.find("} finally {").expect("cleanup in finally");
+        assert!(step[finally..].contains("Stop-ScheduledTask -TaskName 'Petribox quiet'"));
+        assert!(step[finally..].contains("Unregister-ScheduledTask"));
     }
 
     #[test]
