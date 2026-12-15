@@ -130,7 +130,7 @@ The same crate, built for `x86_64-pc-windows-gnu` as one static `.exe` (no MSVC 
   - The stick's USB driver is built into setup, and the virtio disk's driver loads later from the virtio-win CD, so setup numbers the stick disk 0. The answer file installs to disk 1.
   - The virtio-win ISO is attached as a second CD. `DriverPaths` lists its `viostor` folder under the drive letters D to L, since the letter is not fixed. `first-logon.ps1` finds the CD by its volume label.
 - The agent is built for `x86_64-pc-windows-msvc` with the C runtime linked in (`+crt-static`). It needs only DLLs that ship with Windows, and no MinGW toolchain is needed.
-- The agent starts from a scheduled task at sign-in, through a hidden `start.ps1`. On the first start after the install, the same script reports the idle memory and shuts down for sealing.
+- The agent starts from a scheduled task at sign-in. Since 2026-12-15 the task runs the agent directly: it has no window and starts again on its own. Before that it went through a hidden `start.ps1`, and Windows PowerShell made each start about 6 s slower.
 - The owner read the license summary and accepted it on 2026-12-12, with these guards:
   - the build shows the notice and asks before any download;
   - one Windows 11 sandbox runs at a time;

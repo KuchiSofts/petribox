@@ -231,6 +231,15 @@ impl Port {
         self.clone()
     }
 
+    /// Ends every call still waiting on the port, from any clone, with an
+    /// error. A reader then lets go of its clone, so the handle closes.
+    pub fn cancel_io(&self) {
+        use windows_sys::Win32::System::IO::CancelIoEx;
+        // SAFETY: the handle is open while `self` lives; a null OVERLAPPED
+        // cancels all of the calls on it.
+        unsafe { CancelIoEx(self.0.as_raw_handle() as HANDLE, std::ptr::null()) };
+    }
+
     /// Starts one overlapped call with `start` and waits for its result.
     fn wait_for(
         &self,
@@ -366,6 +375,31 @@ mod tests {
         assert_ne!(pipe, windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
         // SAFETY: the pipe was just made and nothing else owns it.
         unsafe { std::fs::File::from_raw_handle(pipe as _) }
+    }
+
+    /// A round of the agent that ends must not leave a read waiting on
+    /// the port: it holds the port open, and vioserial lets it be opened
+    /// only once, so the next round could not open it.
+    #[test]
+    fn a_waiting_read_can_be_cancelled() {
+        use std::io::Read;
+        let name = format!(r"\\.\pipe\petribox-cancel-test-{}", std::process::id());
+        let _host = pipe_server(&name);
+        let port = Port::open(&name).unwrap();
+        let mut reader = port.try_clone();
+        let (ended, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut got = [0u8; 1];
+            let _ = ended.send(reader.read(&mut got).is_err());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        port.cancel_io();
+
+        let failed = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the read still waits");
+        assert!(failed, "a cancelled read is an error, not data");
     }
 
     #[test]
