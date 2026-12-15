@@ -80,4 +80,4 @@ jobs:
         run: |
           gh release create "$env:TAG" "dist/petribox-$env:TAG-windows-x64.zip" dist/SHA256SUMS `
             dist/Petribox.exe dist/petri.exe dist/petribox-agent dist/petribox-agent.exe `
-            --repo "${{ github.repository }}" --draft --generate-notes --title "Petribox $env:TAG"
+            --repo "${{ github.repository }}" --draft --generate-notes --title "Petribox $($env:TAG.TrimStart('v'))"
