@@ -54,7 +54,7 @@ Without a key, Petribox uses the KMS client setup key Microsoft publishes for th
 
 If setup writes nothing to the disk in its first 10 minutes, the build stops: setup is then showing an error or a question nobody can answer, usually because the edition, key or language does not match the ISO. LTSC, Server and single-edition media need your key or `--edition first`.
 
-Windows installs with no network, so setup cannot ask for a Microsoft account. The sandbox gets the Petribox agent, so copying files in and out and running programs work as in the Windows 11 image. Linux, Windows 7, Vista and XP media are not trimmed: their installers differ too much for one script.
+Windows installs with no network, so setup cannot ask for a Microsoft account. Like the Windows 11 image, it gets VLC Redesign as its media player, downloaded by Petribox and checked against a pinned SHA-256 (see [Windows 11 sandboxes](windows11.md#inside-the-sandbox)); if the player does not install, the build goes on without it and its log says why. The sandbox gets the Petribox agent, so copying files in and out and running programs work as in the Windows 11 image. Linux, Windows 7, Vista and XP media are not trimmed: their installers differ too much for one script.
 
 Tested with the Windows 11 Enterprise evaluation ISO standing in for your own media (`--edition first`). Not yet tested with Home, Pro or Education media.
 

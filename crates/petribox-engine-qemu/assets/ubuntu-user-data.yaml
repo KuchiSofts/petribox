@@ -151,7 +151,7 @@ runcmd:
     deb=/var/tmp/vlc-redesign.deb
     if curl -fsSL --retry 3 --max-time 900 -o "$deb" https://github.com/KuchiSofts/vlc-redesign/releases/download/v0.9.8/vlc-redesign_0.9.8_amd64.deb \
       && echo "a0c8fadeb37ff57dce52395497eedc40a1339fc5b6d479eac162d55e75d4f886  /var/tmp/vlc-redesign.deb" | sha256sum -c --quiet \
-      && apt-get -o DPkg::Lock::Timeout=300 install -y /var/tmp/vlc-redesign.deb < /dev/null; then
+      && timeout 900 apt-get -o DPkg::Lock::Timeout=300 install -y /var/tmp/vlc-redesign.deb < /dev/null; then
       # It opens videos and music, for every user.
       desktop=org.kuchisofts.VLCRedesign.desktop
       types=$(sed -n 's/^MimeType=//p' "/usr/share/applications/$desktop" | tr ';' '\n' | grep -E '^(video|audio)/')

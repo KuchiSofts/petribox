@@ -607,8 +607,38 @@ struct WindowsBuild<'a> {
     disk_size: &'a str,
     /// The Windows guest agent, read before anything is downloaded.
     agent: &'a [u8],
-    /// The installer of VLC Redesign, if it could be downloaded.
-    vlc: Option<&'a [u8]>,
+    /// The installer of VLC Redesign, or why it was left out.
+    player: &'a Player,
+}
+
+/// The checked VLC Redesign installer, or the note that says why the image
+/// is built without it.
+type Player = std::result::Result<Vec<u8>, String>;
+
+/// What the stick holds for the bundled programs: `apps.ps1`, and the
+/// installer or the note for the build log.
+fn player_files(player: &Player) -> Vec<(&'static str, &[u8])> {
+    let mut files = vec![("apps.ps1", APPS.as_bytes())];
+    match player {
+        Ok(setup) => files.push((crate::apps::vlc::WINDOWS_FILE, setup)),
+        Err(note) => files.push(("apps-notes.txt", note.as_bytes())),
+    }
+    files
+}
+
+/// `setup` if it is the pinned installer. The file is read after its check,
+/// so the bytes that go on the stick are checked again.
+fn checked_installer(setup: Vec<u8>) -> Player {
+    use sha2::{Digest as _, Sha256};
+    let sum: String = Sha256::digest(&setup)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if sum == crate::apps::vlc::WINDOWS_SHA256 {
+        Ok(setup)
+    } else {
+        Err("VLC Redesign was left out: its setup changed on disk after it was checked".into())
+    }
 }
 
 /// Downloads the pinned VLC Redesign installer into `downloads` and reads
@@ -619,7 +649,7 @@ fn fetch_vlc(
     (before, all): (u64, u64),
     progress: &mut dyn FnMut(BuildStage),
     cancel: &AtomicBool,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Player> {
     use crate::apps::vlc;
     let dest = downloads.join(vlc::WINDOWS_DOWNLOAD);
     let got = fetch(
@@ -631,7 +661,13 @@ fn fetch_vlc(
         cancel,
     );
     check_cancel(cancel)?;
-    Ok(got.ok().and_then(|()| fs::read(&dest).ok()))
+    Ok(match got {
+        Err(e) => Err(format!("VLC Redesign was left out: {e}")),
+        Ok(()) => match fs::read(&dest) {
+            Err(e) => Err(format!("VLC Redesign was left out: reading its setup: {e}")),
+            Ok(setup) => checked_installer(setup),
+        },
+    })
 }
 
 fn read_agent() -> Result<Vec<u8>> {
@@ -670,10 +706,7 @@ fn install_and_seal(
         ("start.ps1", START.as_bytes()),
         (WINDOWS_AGENT.name, build.agent),
     ];
-    if let Some(vlc) = build.vlc {
-        stick.push(("apps.ps1", APPS.as_bytes()));
-        stick.push((crate::apps::vlc::WINDOWS_FILE, vlc));
-    }
+    stick.extend(player_files(build.player));
     write_setup_stick(&files.stick, &stick)?;
 
     let log = dir.join(LOG_FILE);
@@ -785,7 +818,7 @@ pub fn build_windows11(
         progress,
         cancel,
     )?;
-    let vlc = fetch_vlc(
+    let player = fetch_vlc(
         &downloads,
         (WINDOWS_ISO_BYTES + VIRTIO_BYTES, all),
         progress,
@@ -799,7 +832,7 @@ pub fn build_windows11(
         answer: &Answer::evaluation(),
         disk_size: DISK_SIZE,
         agent: &agent,
-        vlc: vlc.as_deref(),
+        player: &player,
     };
     let (disk_bytes, idle_used_kb, partial) =
         install_and_seal(q, tuning, paths, &build, progress, cancel)?;
@@ -862,7 +895,7 @@ pub fn build_own_windows(
         progress,
         cancel,
     )?;
-    let vlc = fetch_vlc(&downloads, (VIRTIO_BYTES, all), progress, cancel)?;
+    let player = fetch_vlc(&downloads, (VIRTIO_BYTES, all), progress, cancel)?;
     let sha256 = petribox_core::fetch::sha256_file(&own.iso)?;
     check_cancel(cancel)?;
 
@@ -873,7 +906,7 @@ pub fn build_own_windows(
         answer: &own.answer,
         disk_size: &own.disk_size,
         agent: &agent,
-        vlc: vlc.as_deref(),
+        player: &player,
     };
     let (disk_bytes, idle_used_kb, partial) =
         install_and_seal(q, tuning, paths, &build, progress, cancel)?;
@@ -1141,6 +1174,30 @@ mod tests {
         for check in ["BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck"] {
             assert!(xml.contains(check), "{check}");
         }
+    }
+
+    /// The setup runs as SYSTEM in the guest: the bytes put on the stick
+    /// are the ones checked, even if the file changed after its check.
+    #[test]
+    fn a_media_player_setup_that_changed_after_its_check_is_left_out() {
+        let note = checked_installer(b"not the pinned setup".to_vec()).unwrap_err();
+        assert!(note.contains("VLC Redesign was left out"), "{note}");
+    }
+
+    #[test]
+    fn a_media_player_left_out_says_why_in_the_build_log() {
+        let left_out: Player = Err("VLC Redesign was left out: no network".into());
+        let files = player_files(&left_out);
+        let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["apps.ps1", "apps-notes.txt"]);
+        assert_eq!(files[1].1, b"VLC Redesign was left out: no network");
+        // apps.ps1 passes the stick's note on, and the first sign-in reports it.
+        assert!(APPS.contains("apps-notes.txt"));
+        assert!(FIRST_LOGON.contains("Test-Path \"$Stick\\apps.ps1\""));
+
+        let ready: Player = Ok(vec![1, 2, 3]);
+        let names: Vec<&str> = player_files(&ready).iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["apps.ps1", crate::apps::vlc::WINDOWS_FILE]);
     }
 
     #[test]

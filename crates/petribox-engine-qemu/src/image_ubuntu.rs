@@ -694,6 +694,8 @@ mod tests {
             .expect("user-data installs the package");
         assert!(fetch < check && check < install);
         assert!(data[check..install].contains("sha256sum -c"));
+        // A package that hangs cannot hold up the build.
+        assert!(data[check..install].contains("timeout 900 apt-get"));
     }
 
     #[test]

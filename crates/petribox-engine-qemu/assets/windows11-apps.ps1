@@ -17,6 +17,11 @@ function Note([string]$line) {
     Add-Content -Path $notes -Value $line
 }
 
+# The host's own note, when it left a program out.
+foreach ($line in Get-Content "$Stick\apps-notes.txt" -ErrorAction SilentlyContinue) {
+    Note $line
+}
+
 if (Test-Path "$Stick\vlc-setup.exe") {
     try {
         # No daily update check and no online subtitles: a sandbox sends
