@@ -51,8 +51,9 @@ pub struct Supervise<'a> {
     pub powered_off: Arc<AtomicBool>,
 }
 
-/// How often a sandbox or an install may restart the machine. Setups
-/// restart a few times; far more means one is going round in circles.
+/// How often a sandbox or an install may restart the machine in a row,
+/// before its guest is ready again. Setups restart a few times; far more
+/// means one is going round in circles.
 const MAX_RESTARTS: u32 = 20;
 
 /// Runs the sandbox `job` describes and returns when it has closed and its
@@ -318,7 +319,7 @@ fn run_sandbox(
     let mut owner_gone = job.spec.owner_pid.is_some() && owner.is_none();
     let mut stop_callers: Vec<Caller> = Vec::new();
     // Stats and copies run on their own threads so the loop stays quick.
-    let cancel_copies = Arc::new(AtomicBool::new(false));
+    let mut cancel_copies = Arc::new(AtomicBool::new(false));
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     // One stats request reaches the guest at a time. A slow or silent agent
     // must not make this process start a thread for every request.
@@ -340,8 +341,14 @@ fn run_sandbox(
         if session.status.facts.is_none() && port_works {
             match vm.poll_ready() {
                 Ok(Some(facts)) => {
+                    // The first start's time: a restart later is no slow start.
                     let since_start = job.started.elapsed().as_millis();
-                    session.status.start_ms = Some(since_start.try_into().unwrap_or(u64::MAX));
+                    session
+                        .status
+                        .start_ms
+                        .get_or_insert(since_start.try_into().unwrap_or(u64::MAX));
+                    // Ready again: only restarts in a row count to the limit.
+                    restarts = 0;
                     session.status.facts = Some(facts);
                     session.status.agent = vm.agent_version();
                     session.enter(State::Ready);
@@ -369,6 +376,10 @@ fn run_sandbox(
                 session
                     .log
                     .line("the guest restarted; starting the engine again");
+                // Copies and programs in progress belonged to the machine
+                // that ended: stop them rather than wait on it.
+                cancel_copies.store(true, Ordering::SeqCst);
+                cancel_copies = Arc::new(AtomicBool::new(false));
                 vm = launch()?;
                 launched = Instant::now();
                 session.status.pid = vm.pid();
@@ -376,6 +387,7 @@ fn run_sandbox(
                 if port_works {
                     // Ready again once the guest reports in again.
                     session.status.facts = None;
+                    session.status.agent = None;
                     session.enter(State::Starting);
                 }
                 continue;

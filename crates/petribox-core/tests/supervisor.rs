@@ -497,6 +497,64 @@ fn a_sandbox_comes_back_after_a_restart_from_inside() {
     assert_eq!(eng.vms_alive.load(Ordering::SeqCst), 0);
 }
 
+/// The start time is the first start's: a restart later on is no slow
+/// start, and a throwaway sandbox keeps no logs for it.
+#[test]
+fn a_restart_keeps_the_first_start_time() {
+    let paths = setup();
+    let eng = FakeEngine {
+        ends: Arc::new(Mutex::new(vec![EndReason::Reset])),
+        ..FakeEngine::ready_then_exit(50, 400)
+    };
+    let mut times = Vec::new();
+    let status = supervise(job(&paths, &eng, spec()), &mut |s| times.push(s.start_ms)).unwrap();
+    let first = status.start_ms.unwrap();
+    assert!(first < 400, "{first} ms, {times:?}");
+    assert_eq!(eng.launches.lock().unwrap().len(), 2);
+}
+
+/// Only a guest that restarts before it is ready again counts towards the
+/// limit: a long session may restart as often as it likes.
+#[test]
+fn a_guest_that_gets_ready_between_restarts_may_restart_often() {
+    let paths = setup();
+    let eng = FakeEngine {
+        ends: Arc::new(Mutex::new(vec![EndReason::Reset; 30])),
+        ..FakeEngine::ready_then_exit(10, 60)
+    };
+    supervise(job(&paths, &eng, spec()), &mut |_| {}).unwrap();
+    assert_eq!(eng.launches.lock().unwrap().len(), 31);
+}
+
+/// A copy that was running when the guest restarted ends with the old
+/// machine, not with the sandbox.
+#[test]
+fn a_restart_cancels_a_copy_in_progress() {
+    let paths = setup();
+    let eng = FakeEngine {
+        agent: Some(1),
+        copy_step_ms: 200,
+        ends: Arc::new(Mutex::new(vec![EndReason::Reset])),
+        ..FakeEngine::ready_then_exit(50, 1500)
+    };
+    let file = paths.root.join("drop.txt");
+    fs::write(&file, "hello").unwrap();
+    thread::scope(|scope| {
+        let job = job(&paths, &eng, spec());
+        scope.spawn(move || supervise(job, &mut |_| {}));
+        let id = wait_for_state(&paths, State::Ready);
+        let began = Instant::now();
+        let answer = copy_in(
+            &paths.run().join(&id),
+            std::slice::from_ref(&file),
+            &mut |_, _| true,
+        );
+        let took = began.elapsed();
+        assert!(answer.is_err(), "the copy cannot finish: {answer:?}");
+        assert!(took < Duration::from_millis(2500), "ended after {took:?}");
+    });
+}
+
 #[test]
 fn a_sandbox_that_keeps_restarting_ends() {
     let paths = setup();
