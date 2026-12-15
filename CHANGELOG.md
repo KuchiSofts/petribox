@@ -6,6 +6,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-15
+
 ### Added
 
 - New Windows 11 and Ubuntu images come with VLC Redesign 0.9.8 as the
@@ -162,7 +164,8 @@ The first version: Ubuntu, Windows 11 and your own systems in throwaway sandboxe
 - The data folder and each sandbox's run folder are created with access
   for the current user only.
 
-[Unreleased]: https://github.com/KuchiSofts/petribox/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/KuchiSofts/petribox/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/KuchiSofts/petribox/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/KuchiSofts/petribox/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/KuchiSofts/petribox/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/KuchiSofts/petribox/releases/tag/v0.1.0
