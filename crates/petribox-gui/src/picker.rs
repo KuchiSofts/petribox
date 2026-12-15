@@ -1898,7 +1898,7 @@ impl Picker {
             return;
         };
         let mut close = false;
-        egui::Modal::new(egui::Id::unique("custom install")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("custom install")).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.label(
                 RichText::new("Install your own system")
@@ -1916,12 +1916,19 @@ impl Picker {
 
             // The options scroll in a short window; the title and the
             // buttons stay put (issue #56).
-            let options_max_h = (ctx.content_rect().height() - 200.0).max(120.0);
-            let options = egui::ScrollArea::vertical()
-                .id_salt("custom_install_scroll")
-                .max_height(options_max_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
+            let options_max_h = (ctx.content_rect().height() - 200.0).max(64.0);
+            // Its own space: the dialog's height comes from the last frame,
+            // which would let the area grow only a little each frame.
+            let space = egui::Rect::from_min_size(
+                ui.cursor().min,
+                egui::vec2(ui.available_width(), options_max_h),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(space), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("custom_install_scroll")
+                    .max_height(options_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 egui::Grid::new("custom_install_grid")
                     .num_columns(2)
                     .spacing([14.0, 10.0])
@@ -2106,21 +2113,7 @@ impl Picker {
                     theme::pill(ui, err, p.danger, p.danger_bg, Some(p.danger));
                 }
             });
-            // The area takes its height from the last frame, and the dialog
-            // is centered by its size in the last frame. Until both settle,
-            // new rows take no clicks and every row sits a little off from
-            // where it is drawn: draw frames until they do.
-            let height = options.inner_rect.height();
-            let last_height: Option<f32> = ui.data_mut(|d| {
-                let last = d.get_temp(options.id);
-                d.insert_temp(options.id, height);
-                last
             });
-            let growing = options.content_size.y > height + 0.5 && height + 0.5 < options_max_h;
-            if growing || last_height.is_none_or(|h| (h - height).abs() > 0.5) {
-                ctx.request_repaint();
-            }
-
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let ready = dialog.iso.is_some() && !self.busy && self.host == Host::Ready;
@@ -2156,6 +2149,19 @@ impl Picker {
                 }
             });
         });
+        // The dialog is centered by its size in the last frame, and egui
+        // draws no new frame when that size changes: after rows come or go
+        // it would stay off center, with clicks landing a row away, until
+        // the next input.
+        let size = modal.response.rect.size();
+        let last_size: Option<egui::Vec2> = ctx.data_mut(|d| {
+            let last = d.get_temp(modal.response.id);
+            d.insert_temp(modal.response.id, size);
+            last
+        });
+        if last_size.is_some_and(|last| (last - size).length() > 0.5) {
+            ctx.request_repaint();
+        }
         self.custom_install = if close { None } else { Some(dialog) };
     }
 
@@ -2396,8 +2402,6 @@ mod tests {
     fn harness(picker: Picker) -> Harness<'static, TestState> {
         let mut harness = Harness::builder()
             .with_size([1024.0, 760.0])
-            // A dialog whose rows change takes about 7 frames to settle.
-            .with_max_steps(10)
             .with_context_setup(|ctx| {
                 crate::theme::install_fonts(ctx);
                 crate::theme::apply(ctx, Theme::Dark);
@@ -3284,13 +3288,23 @@ mod tests {
                 "{button} fell off the short window: {bounds:?}"
             );
         }
-        // The rows that scroll still take clicks.
-        h.get_by_label("Standard").click();
+        // The rows that scroll still take clicks, the last one too.
+        h.get_by_label("Off").click();
+        h.run();
+        let last = h.get_by_label("No network");
+        last.scroll_to_me();
+        h.run();
+        h.get_by_label("No network").click();
         h.run();
         h.get_by_label("Start install").click();
         h.run();
-        let expected = Answer::new(Edition::Pro, None, "en-US", Trim::Standard).unwrap();
-        assert_eq!(started_trim(&h), Some(Some(expected)));
+        match &h.state().2 {
+            Some(Action::Setup(JobKind::InstallCustom(o))) => {
+                assert_eq!(o.trim, None);
+                assert_eq!(o.network, NetworkMode::None);
+            }
+            other => panic!("nothing started: {other:?}"),
+        }
     }
 
     fn trimmed_dialog() -> Harness<'static, TestState> {
