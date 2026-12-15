@@ -43,6 +43,13 @@ Inside the guest, the PowerShell process existed 6.4 s after boot, but its scrip
 
 The first start of the kept sandbox took 4 s longer than the later ones, so Windows does some work once on the first start after the image is made. A throwaway sandbox starts from the image every time.
 
+Throwaway sandboxes, measured on 2026-12-15 on two Windows 11 images built from the same ISO, one before this change and one after, five starts each taken in turns:
+
+| Image | Start times | Median |
+|---|---|---|
+| Before (agent through PowerShell) | 23.8, 22.2, 22.5, 22.5, 23.0 s | 22.5 s |
+| After (agent started directly) | 12.7, 12.6, 12.2, 12.7, 13.4 s | 12.7 s |
+
 ## Tried and dropped
 
 Measured on 2026-12-15, starts of the two variants taken in turns in one session:

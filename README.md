@@ -32,7 +32,7 @@ It is made for developers who need to know how their software behaves on a fresh
 | | |
 |---|---|
 | Clean every time | Each sandbox writes to a temporary copy-on-write disk on top of a read-only image. Closing it deletes that disk. Set `persist = true` in a config file (or turn on "Keep my files" in the app) only when you want a sandbox that remembers. |
-| Fast startup | Measured on a desktop PC, Ubuntu reaches a ready desktop in about 10 seconds (median 10.2 s over 10 starts, kernel started directly with no ramdisk) and Windows 11 in about 30 seconds. See [docs/measurements.md](docs/measurements.md). |
+| Fast startup | Measured on a desktop PC, Ubuntu reaches a ready desktop in about 10 seconds (median 10.2 s over 10 starts, kernel started directly with no ramdisk) and Windows 11 in about 13 seconds (median 12.7 s over 5 starts). See [docs/measurements.md](docs/measurements.md). |
 | Your Windows, trimmed | Point it at your own Windows 10 or 11 ISO and Petribox installs it with no clicks, then trims it: no telemetry, Copilot, Recall, Widgets or ads, and Defender stays on. In our test run it took about 10 minutes. |
 | Trimmed images | Built locally on your PC: Ubuntu is about 2.1 GB on disk and uses about 690 MB of RAM when idle; Windows 11 is about 10 to 11 GB on disk and uses about 2.7 GB of RAM when idle. |
 | Desktop app and CLI | Open `Petribox.exe` for a native Rust window, or automate everything with `petri.exe` and `--json`. |
@@ -69,7 +69,7 @@ Windows Sandbox is the quickest way to get a throwaway copy of your own Windows.
 | Clipboard | Shared with the host by default | Not shared |
 | Keeping a sandbox | Closing it discards everything | Throwaway by default; a saved sandbox when you ask for one, and a saved Ubuntu sandbox can be shared as one file |
 | Scripts and CI | `.wsb` files | Every command answers in JSON: start, copy in, run, watch, copy out, screenshot, stop |
-| Start time | A few seconds | About 10 s for Ubuntu, about 30 s for Windows 11 |
+| Start time | A few seconds | About 10 s for Ubuntu, about 13 s for Windows 11 |
 
 ## What you need
 
