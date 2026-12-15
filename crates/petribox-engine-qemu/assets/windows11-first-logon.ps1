@@ -199,21 +199,29 @@ try {
     # component cleanup turn it back on: quiet.ps1 runs once as SYSTEM after
     # both, in a task removed after.
     if (Test-Path "$Stick\quiet.ps1") {
-        Copy-Item "$Stick\quiet.ps1" "$home_dir\quiet.ps1" -Force
-        $quiet = New-ScheduledTaskAction -Execute 'powershell.exe' `
-            -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$home_dir\quiet.ps1`""
-        Register-ScheduledTask -TaskName 'Petribox quiet' -Action $quiet `
-            -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force | Out-Null
-        Start-ScheduledTask -TaskName 'Petribox quiet'
-        $deadline = (Get-Date).AddMinutes(3)
-        while (-not (Test-Path "$home_dir\quiet.done") -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Seconds 1
+        try {
+            Copy-Item "$Stick\quiet.ps1" "$home_dir\quiet.ps1" -Force
+            $quiet = New-ScheduledTaskAction -Execute 'powershell.exe' `
+                -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$home_dir\quiet.ps1`""
+            $quiet_settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+            Register-ScheduledTask -TaskName 'Petribox quiet' -Action $quiet -Settings $quiet_settings `
+                -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force | Out-Null
+            Start-ScheduledTask -TaskName 'Petribox quiet'
+            $deadline = (Get-Date).AddMinutes(3)
+            while (-not (Test-Path "$home_dir\quiet.done") -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Seconds 1
+            }
+            if (-not (Test-Path "$home_dir\quiet.done")) {
+                Say 'PETRI-NOTE Windows Update may still wake up: turning it off did not finish'
+            }
+        } catch {
+            Say "PETRI-NOTE Windows Update may still wake up: $($_.Exception.Message)"
+        } finally {
+            # Nothing of it stays in the image, even when it overran.
+            Stop-ScheduledTask -TaskName 'Petribox quiet' -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName 'Petribox quiet' -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-Item "$home_dir\quiet.ps1", "$home_dir\quiet.done" -Force -ErrorAction SilentlyContinue
         }
-        if (-not (Test-Path "$home_dir\quiet.done")) {
-            Say 'PETRI-NOTE Windows Update may still wake up: turning it off did not finish'
-        }
-        Unregister-ScheduledTask -TaskName 'Petribox quiet' -Confirm:$false
-        Remove-Item "$home_dir\quiet.ps1", "$home_dir\quiet.done" -Force -ErrorAction SilentlyContinue
     }
     # What quiet.ps1 could not turn off.
     foreach ($note in Get-Content "$home_dir\quiet-notes.txt" -ErrorAction SilentlyContinue) {
