@@ -6,6 +6,14 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Updates are faster: `petri update` and the app's Install button download
+  only the programs that changed, all at the same time. A download that
+  stopped part way goes on from where it was the next time. Every program
+  is still checked against the release's checksums and, with the GitHub
+  CLI, its build attestation.
+
 ## [0.1.3] - 2026-12-15
 
 ### Added

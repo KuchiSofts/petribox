@@ -136,12 +136,21 @@ pub fn run(args: &Args) -> Result<bool> {
     // One update at a time. Only the update that holds the lock may remove
     // the folder.
     let lock = lock_sandbox(&staging, "Petribox (another `petri update` is running)")?;
+    update::clean_stale_staging(install, &latest);
     let result = download_and_swap(args, &latest, install, &staging, &stop);
     drop(lock);
+    // A download that stopped part way stays, and the next try goes on
+    // from there.
+    let (attestation, downloaded) = result?;
     let _ = std::fs::remove_dir_all(&staging);
-    let attestation = result?;
     let mut text =
         format!("Updated Petribox to {latest}. Close and reopen the Petribox app if it is open.\n");
+    if downloaded < FILES.len() {
+        text.push_str(&format!(
+            "{downloaded} of {} programs were downloaded; the others had not changed.\n",
+            FILES.len()
+        ));
+    }
     match attestation {
         Attestation::Verified => {}
         Attestation::Skipped => {
@@ -161,21 +170,33 @@ fn download_and_swap(
     install: &Path,
     staging: &Path,
     stop: &AtomicBool,
-) -> Result<Attestation> {
+) -> Result<(Attestation, usize)> {
     let sums_url = update::asset_url(tag, "SHA256SUMS")
         .ok_or_else(|| Error::Engine(format!("{tag} is not a release version")))?;
     let sums = update::release_sums(&fetch::fetch_text_as(&sums_url, CLIENT)?)?;
-    let mut progress = progress_printer();
-    update::stage(tag, &sums, staging, &mut progress, stop)?;
+    let todo = update::changed(install, &sums);
+    let names: Vec<&str> = todo.iter().map(|(name, _)| *name).collect();
+    update::stage(tag, &todo, staging, &progress_printer(), stop)?;
     let attestation = match attestation_plan(args.no_attestation, gh_signed_in()) {
-        Plan::Check => check_attestation(staging, tag, stop)?,
+        // Every program is checked: the new ones where they were downloaded,
+        // the unchanged ones where they are installed.
+        Plan::Check => {
+            let files: Vec<_> = FILES
+                .iter()
+                .map(|name| match names.contains(name) {
+                    true => staging.join(name),
+                    false => install.join(name),
+                })
+                .collect();
+            check_attestation(&files, tag, stop)?
+        }
         Plan::Without(why) => why,
     };
     if stop.load(Ordering::SeqCst) {
         return Err(Error::Cancelled);
     }
-    update::swap(staging, install)?;
-    Ok(attestation)
+    update::swap(staging, install, &names)?;
+    Ok((attestation, names.len()))
 }
 
 fn gh() -> Option<std::path::PathBuf> {
@@ -199,16 +220,24 @@ fn gh_signed_in() -> bool {
 
 /// Asks the GitHub CLI to check that each program was built by the Petribox
 /// release workflow from the tag being installed.
-fn check_attestation(staging: &Path, tag: &str, stop: &AtomicBool) -> Result<Attestation> {
+fn check_attestation(
+    files: &[std::path::PathBuf],
+    tag: &str,
+    stop: &AtomicBool,
+) -> Result<Attestation> {
     let gh = gh().ok_or_else(|| Error::Engine("the GitHub CLI (gh) is not on PATH".into()))?;
-    for name in FILES {
+    // One at a time: `gh` runs side by side fail on their shared trust
+    // cache ("public good verifier is not available").
+    for file in files {
         let output = Command::new(&gh)
-            .args(attestation_args(&staging.join(name), tag))
-            .output()
-            .map_err(|e| Error::io("running the GitHub CLI", e))?;
+            .args(attestation_args(file, tag))
+            .stdin(std::process::Stdio::null())
+            .output();
         if stop.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
         }
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let output = output.map_err(|e| Error::io("running the GitHub CLI", e))?;
         if !output.status.success() {
             let said = String::from_utf8_lossy(&output.stderr);
             let said = said
@@ -256,23 +285,39 @@ fn report(json: bool, latest: &str, updated: bool, attestation: Option<&Attestat
     }
 }
 
-/// Shows each download as a percentage on one line, when someone is watching.
-fn progress_printer() -> impl FnMut(&str, u64, Option<u64>) {
+/// Shows the downloads, which run side by side, as one percentage on one
+/// line, when someone is watching.
+fn progress_printer() -> impl Fn(&str, u64, Option<u64>) + Sync {
     let watching = std::io::stderr().is_terminal();
-    let mut shown: Option<(String, u64)> = None;
+    let state = std::sync::Mutex::new((
+        std::collections::BTreeMap::<String, (u64, u64)>::new(),
+        None::<u64>,
+    ));
     move |name, done, total| {
         let Some(total) = total.filter(|total| watching && *total > 0) else {
             return;
         };
-        let percent = done.saturating_mul(100) / total;
-        if shown.as_ref() != Some(&(name.to_string(), percent)) {
-            shown = Some((name.to_string(), percent));
-            eprint!("\rDownloading {name}: {percent}%   ");
-            if done >= total {
+        let Ok(mut state) = state.lock() else {
+            return;
+        };
+        let (files, shown) = &mut *state;
+        files.insert(name.to_string(), (done, total));
+        let (done, total) = files
+            .values()
+            .fold((0u64, 0u64), |(d, t), (done, total)| (d + done, t + total));
+        let percent = combined_percent(done, total);
+        if *shown != Some(percent) {
+            *shown = Some(percent);
+            eprint!("\rDownloading the update: {percent}%   ");
+            if percent == 100 {
                 eprintln!();
             }
         }
     }
+}
+
+fn combined_percent(done: u64, total: u64) -> u64 {
+    (done.saturating_mul(100) / total.max(1)).min(100)
 }
 
 #[cfg(test)]
@@ -293,6 +338,14 @@ mod tests {
             Plan::Without(Attestation::Skipped)
         );
         assert_eq!(Attestation::Unavailable.code(), "unavailable");
+    }
+
+    #[test]
+    fn downloads_side_by_side_show_one_percentage() {
+        assert_eq!(combined_percent(0, 0), 0);
+        assert_eq!(combined_percent(50, 200), 25);
+        assert_eq!(combined_percent(200, 200), 100);
+        assert_eq!(combined_percent(250, 200), 100, "never past 100");
     }
 
     #[test]
